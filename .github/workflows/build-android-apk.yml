@@ -27,9 +27,6 @@ jobs:
           distribution: 'temurin'
           java-version: '21'
 
-      - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
-
       - name: Install Dependencies
         run: npm install --legacy-peer-deps
 
@@ -72,3 +69,4 @@ jobs:
           path: FamilyDeenChat.apk
           retention-days: 30
           
+
