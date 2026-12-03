@@ -1,0 +1,1330 @@
+import { deleteApp, getApp, getApps, initializeApp } from 'firebase/app';
+import {
+  getMessaging,
+  getToken,
+  isSupported,
+  MessagePayload,
+  onMessage,
+} from 'firebase/messaging';
+import {
+  isNativeAndroidApk,
+  isWebPwaStandalone,
+  registerNativeAndroidPushToken,
+} from './capacitorBridge';
+import { supabase } from './supabase';
+
+declare global {
+  interface Window {
+    __FIREBASE_CONFIG__?: Partial<FirebaseWebConfig>;
+  }
+}
+
+export interface FirebaseWebConfig {
+  apiKey: string;
+  authDomain: string;
+  projectId: string;
+  storageBucket: string;
+  messagingSenderId: string;
+  appId: string;
+  vapidKey: string;
+}
+
+const LAST_FCM_TOKEN_STORAGE_KEY = 'fdc_last_fcm_token';
+const FCM_SW_URL = '/firebase-messaging-sw.js';
+const FCM_SW_SCOPE = '/firebase-cloud-messaging-push-scope';
+
+function cleanConfigVal(val: string | undefined | null): string {
+  if (!val) return '';
+  return String(val)
+    .replace(/[\r\n\t]+/g, '')
+    .replace(/\\r|\\n/g, '')
+    .trim()
+    .replace(/^["'`]+|["'`,;]+$/g, '')
+    .trim();
+}
+
+export function getFirebaseWebConfig(): FirebaseWebConfig {
+  const runtimeCfg =
+    typeof window !== 'undefined' ? window.__FIREBASE_CONFIG__ : undefined;
+
+  return {
+    apiKey:
+      cleanConfigVal(runtimeCfg?.apiKey) ||
+      cleanConfigVal(import.meta.env.VITE_FIREBASE_API_KEY),
+    authDomain:
+      cleanConfigVal(runtimeCfg?.authDomain) ||
+      cleanConfigVal(import.meta.env.VITE_FIREBASE_AUTH_DOMAIN),
+    projectId:
+      cleanConfigVal(runtimeCfg?.projectId) ||
+      cleanConfigVal(import.meta.env.VITE_FIREBASE_PROJECT_ID),
+    storageBucket:
+      cleanConfigVal(runtimeCfg?.storageBucket) ||
+      cleanConfigVal(import.meta.env.VITE_FIREBASE_STORAGE_BUCKET),
+    messagingSenderId:
+      cleanConfigVal(runtimeCfg?.messagingSenderId) ||
+      cleanConfigVal(import.meta.env.VITE_FIREBASE_MESSAGING_SENDER_ID),
+    appId:
+      cleanConfigVal(runtimeCfg?.appId) ||
+      cleanConfigVal(import.meta.env.VITE_FIREBASE_APP_ID),
+    vapidKey:
+      cleanConfigVal(runtimeCfg?.vapidKey) ||
+      cleanConfigVal(import.meta.env.VITE_FIREBASE_VAPID_KEY),
+  };
+}
+
+export function isFirebaseClientConfigured(): boolean {
+  const cfg = getFirebaseWebConfig();
+  return Boolean(
+    cfg.apiKey &&
+      cfg.projectId &&
+      cfg.messagingSenderId &&
+      cfg.appId &&
+      cfg.vapidKey
+  );
+}
+
+export async function ensureRuntimeFirebaseConfig(): Promise<FirebaseWebConfig> {
+  if (typeof window !== 'undefined') {
+    try {
+      const resp = await fetch('/api/firebase-config', {
+        cache: 'no-store',
+        signal: AbortSignal.timeout(4000),
+      });
+      if (resp.ok) {
+        const json = (await resp.json()) as Partial<FirebaseWebConfig>;
+        if (json && typeof json === 'object') {
+          const merged: Partial<FirebaseWebConfig> = {
+            ...(window.__FIREBASE_CONFIG__ || {}),
+          };
+          for (const key of [
+            'apiKey',
+            'authDomain',
+            'projectId',
+            'storageBucket',
+            'messagingSenderId',
+            'appId',
+            'vapidKey',
+          ] as const) {
+            const val = cleanConfigVal(json[key]);
+            if (val) merged[key] = val;
+          }
+          window.__FIREBASE_CONFIG__ = merged;
+        }
+      }
+    } catch {
+      // Non-fatal fallback to existing window.__FIREBASE_CONFIG__ or Vite build-time env
+    }
+  }
+  return getFirebaseWebConfig();
+}
+
+export type PushPermissionState =
+  | 'unsupported'
+  | 'unconfigured'
+  | 'default'
+  | 'granted'
+  | 'denied';
+
+export function getPushPermissionState(): PushPermissionState {
+  if (
+    typeof window === 'undefined' ||
+    !('Notification' in window) ||
+    !('serviceWorker' in navigator)
+  ) {
+    return 'unsupported';
+  }
+  if (!isFirebaseClientConfigured()) {
+    return 'unconfigured';
+  }
+  if (Notification.permission === 'granted') return 'granted';
+  if (Notification.permission === 'denied') return 'denied';
+  return 'default';
+}
+
+async function getOrInitFirebaseApp() {
+  const cfg = getFirebaseWebConfig();
+  if (getApps().length > 0) {
+    const existing = getApp();
+    const opts = existing.options || {};
+    const matchesCurrent =
+      opts.apiKey === cfg.apiKey &&
+      opts.projectId === cfg.projectId &&
+      opts.messagingSenderId === cfg.messagingSenderId &&
+      opts.appId === cfg.appId;
+    if (matchesCurrent) {
+      return existing;
+    }
+    await deleteApp(existing).catch(() => undefined);
+  }
+  return initializeApp({
+    apiKey: cfg.apiKey,
+    authDomain: cfg.authDomain || undefined,
+    projectId: cfg.projectId,
+    storageBucket: cfg.storageBucket || undefined,
+    messagingSenderId: cfg.messagingSenderId,
+    appId: cfg.appId,
+  });
+}
+
+async function waitForActiveServiceWorker(
+  registration: ServiceWorkerRegistration,
+  timeoutMs = 12000
+): Promise<ServiceWorker> {
+  if (registration.active && registration.active.state === 'activated') {
+    return registration.active;
+  }
+
+  const candidate =
+    registration.active || registration.waiting || registration.installing;
+
+  if (!candidate) {
+    throw new Error(
+      'Push notification Service Worker could not be initialized. Please refresh the page and try again.'
+    );
+  }
+
+  if (candidate.state === 'activated') {
+    return candidate;
+  }
+
+  await new Promise<void>((resolve, reject) => {
+    let settled = false;
+    const finish = (err?: Error) => {
+      if (settled) return;
+      settled = true;
+      window.clearTimeout(timer);
+      candidate.removeEventListener('statechange', onStateChange);
+      if (err) reject(err);
+      else resolve();
+    };
+
+    const onStateChange = () => {
+      if (registration.active && registration.active.state === 'activated') {
+        finish();
+        return;
+      }
+      if (candidate.state === 'activated') {
+        finish();
+      } else if (candidate.state === 'redundant') {
+        finish(
+          new Error(
+            'Notification Service Worker became redundant. Please reload the app and try again.'
+          )
+        );
+      }
+    };
+
+    const timer = window.setTimeout(() => {
+      if (registration.active) {
+        finish();
+      } else {
+        finish(
+          new Error(
+            'Timed out waiting for the notification Service Worker to activate.'
+          )
+        );
+      }
+    }, timeoutMs);
+
+    candidate.addEventListener('statechange', onStateChange);
+    // Re-check immediately in case state transitioned before listener attached
+    onStateChange();
+  });
+
+  const activeWorker = registration.active || candidate;
+  if (!activeWorker || activeWorker.state !== 'activated') {
+    throw new Error(
+      'Notification Service Worker is not active yet. Please refresh and try again.'
+    );
+  }
+  return activeWorker;
+}
+
+async function registerFcmServiceWorker(): Promise<ServiceWorkerRegistration> {
+  const registration = await navigator.serviceWorker.register(FCM_SW_URL, {
+    scope: FCM_SW_SCOPE,
+  });
+
+  // Trigger update check silently in case a newer SW script was deployed
+  void registration.update().catch(() => undefined);
+
+  const activeWorker = await waitForActiveServiceWorker(registration);
+
+  const cfg = getFirebaseWebConfig();
+  const payload = {
+    type: 'SET_FIREBASE_CONFIG',
+    config: {
+      apiKey: cfg.apiKey,
+      authDomain: cfg.authDomain,
+      projectId: cfg.projectId,
+      storageBucket: cfg.storageBucket,
+      messagingSenderId: cfg.messagingSenderId,
+      appId: cfg.appId,
+    },
+  };
+
+  activeWorker.postMessage(payload);
+  return registration;
+}
+
+function getDevicePlatform(): string {
+  if (isNativeAndroidApk()) return 'android-apk';
+  if (typeof navigator === 'undefined') return 'web';
+  if (/iphone|ipad|ipod/i.test(navigator.userAgent)) return 'ios-pwa';
+  if (/android/i.test(navigator.userAgent)) {
+    return isWebPwaStandalone() ? 'android-pwa' : 'android-web';
+  }
+  return 'desktop-web';
+}
+
+export async function supersedeWebPushTokensForUser(
+  userId: string
+): Promise<void> {
+  if (!userId || !isNativeAndroidApk()) return;
+  try {
+    await supabase
+      .from('user_push_tokens')
+      .delete()
+      .eq('user_id', userId)
+      .in('device_platform', ['android-web', 'android-pwa', 'web', 'web-pwa']);
+  } catch {
+    // Non-fatal token cleanup
+  }
+}
+
+function persistLocalFcmToken(token: string) {
+  try {
+    window.localStorage.setItem(LAST_FCM_TOKEN_STORAGE_KEY, token);
+  } catch {
+    // ignore storage errors
+  }
+}
+
+export interface EnablePushResult {
+  enabled: boolean;
+  permission: PushPermissionState;
+  token?: string;
+  message: string;
+}
+
+export async function enablePushNotificationsForUser(
+  userId: string
+): Promise<EnablePushResult> {
+  if (isNativeAndroidApk()) {
+    const nativeRes = await registerNativeAndroidPushToken();
+    if (nativeRes.token) {
+      persistLocalFcmToken(nativeRes.token);
+      const { error } = await supabase.from('user_push_tokens').upsert(
+        {
+          user_id: userId,
+          token: nativeRes.token,
+          device_platform: 'android-apk',
+          updated_at: new Date().toISOString(),
+        },
+        { onConflict: 'token' }
+      );
+      await supersedeWebPushTokensForUser(userId);
+      if (!error) {
+        try {
+          window.localStorage.setItem('fdc_push_enabled', 'true');
+        } catch {
+          // ignore
+        }
+      }
+      return {
+        enabled: true,
+        permission: 'granted',
+        token: nativeRes.token,
+        message: error
+          ? `Notifications allowed, token save warning: ${error.message}`
+          : 'Android APK push notifications enabled!',
+      };
+    }
+    return {
+      enabled: false,
+      permission: nativeRes.permission,
+      message:
+        nativeRes.error ||
+        'Could not register native Android push token on this build.',
+    };
+  }
+
+  if (
+    typeof window === 'undefined' ||
+    !('Notification' in window) ||
+    !('serviceWorker' in navigator)
+  ) {
+    return {
+      enabled: false,
+      permission: 'unsupported',
+      message: 'Push notifications are not supported in this browser.',
+    };
+  }
+
+  await ensureRuntimeFirebaseConfig();
+
+  if (!isFirebaseClientConfigured()) {
+    return {
+      enabled: false,
+      permission: 'unconfigured',
+      message:
+        'Firebase Spark Web Push keys are not configured yet. Add VITE_FIREBASE_* keys in Secrets (see Super Admin Dashboard -> Database & SQL).',
+    };
+  }
+
+  const supported = await isSupported().catch(() => false);
+  if (!supported) {
+    return {
+      enabled: false,
+      permission: 'unsupported',
+      message:
+        'This browser requires installing the app to your Home Screen first (iOS Safari 16.4+) to enable push notifications.',
+    };
+  }
+
+  const permission = await Notification.requestPermission();
+  if (permission !== 'granted') {
+    return {
+      enabled: false,
+      permission: permission === 'denied' ? 'denied' : 'default',
+      message:
+        permission === 'denied'
+          ? 'Notifications are blocked in browser settings. Enable notifications in your site permissions to receive lock-screen alerts.'
+          : 'Notification permission was dismissed.',
+    };
+  }
+
+  try {
+    const app = await getOrInitFirebaseApp();
+    const messaging = getMessaging(app);
+    const swRegistration = await registerFcmServiceWorker();
+    const cfg = getFirebaseWebConfig();
+
+    const fcmToken = await getToken(messaging, {
+      vapidKey: cfg.vapidKey,
+      serviceWorkerRegistration: swRegistration,
+    });
+
+    if (!fcmToken) {
+      console.warn(
+        '[push] enablePushNotificationsForUser: getToken() returned empty token.'
+      );
+      return {
+        enabled: false,
+        permission: 'granted',
+        message: 'Could not retrieve FCM device token. Please try again.',
+      };
+    }
+
+    persistLocalFcmToken(fcmToken);
+
+    const { error } = await supabase.from('user_push_tokens').upsert(
+      {
+        user_id: userId,
+        token: fcmToken,
+        device_platform: getDevicePlatform(),
+        updated_at: new Date().toISOString(),
+      },
+      { onConflict: 'token' }
+    );
+
+    if (error) {
+      console.warn(
+        '[push] enablePushNotificationsForUser: user_push_tokens upsert failed:',
+        error.code,
+        error.message
+      );
+      const tableMissing =
+        error.code === '42P01' ||
+        error.code === 'PGRST205' ||
+        error.message.includes('user_push_tokens');
+      return {
+        enabled: true,
+        permission: 'granted',
+        token: fcmToken,
+        message: tableMissing
+          ? 'Browser notifications allowed, but user_push_tokens table is missing. Run Presence & Push Notifications SQL.'
+          : `Notifications allowed, token save warning: ${error.message}`,
+      };
+    }
+
+    try {
+      window.localStorage.setItem('fdc_push_enabled', 'true');
+    } catch {
+      // ignore storage errors
+    }
+
+    return {
+      enabled: true,
+      permission: 'granted',
+      token: fcmToken,
+      message: 'Lock-screen push notifications enabled for this device!',
+    };
+  } catch (err) {
+    console.warn('[push] enablePushNotificationsForUser failed:', err);
+    const rawMsg =
+      err instanceof Error
+        ? err.message
+        : 'Unable to register for push notifications.';
+    const friendlyMsg =
+      rawMsg.includes('API key not valid') ||
+      rawMsg.includes('installations/request-failed')
+        ? 'Firebase API key rejected (400 INVALID_ARGUMENT). Verify VITE_FIREBASE_API_KEY in Secrets matches your Firebase Web App and permits Firebase Installations + FCM APIs.'
+        : rawMsg;
+    return {
+      enabled: false,
+      permission: getPushPermissionState(),
+      message: friendlyMsg,
+    };
+  }
+}
+
+export async function syncExistingPushTokenIfGranted(
+  userId: string
+): Promise<void> {
+  if (isNativeAndroidApk()) {
+    await supersedeWebPushTokensForUser(userId);
+    const nativeRes = await registerNativeAndroidPushToken();
+    if (nativeRes.token) {
+      persistLocalFcmToken(nativeRes.token);
+      await supabase.from('user_push_tokens').upsert(
+        {
+          user_id: userId,
+          token: nativeRes.token,
+          device_platform: 'android-apk',
+          updated_at: new Date().toISOString(),
+        },
+        { onConflict: 'token' }
+      );
+    }
+    return;
+  }
+
+  if (
+    typeof window === 'undefined' ||
+    !('Notification' in window) ||
+    !('serviceWorker' in navigator) ||
+    Notification.permission !== 'granted'
+  ) {
+    return;
+  }
+
+  await ensureRuntimeFirebaseConfig();
+  if (!isFirebaseClientConfigured()) return;
+
+  try {
+    const supported = await isSupported().catch(() => false);
+    if (!supported) return;
+    const app = await getOrInitFirebaseApp();
+    const messaging = getMessaging(app);
+    const swRegistration = await registerFcmServiceWorker();
+    const cfg = getFirebaseWebConfig();
+    const token = await getToken(messaging, {
+      vapidKey: cfg.vapidKey,
+      serviceWorkerRegistration: swRegistration,
+    });
+    if (!token) {
+      console.warn(
+        '[push] syncExistingPushTokenIfGranted: getToken() returned empty token.'
+      );
+      return;
+    }
+
+    persistLocalFcmToken(token);
+
+    const { error: upsertError } = await supabase
+      .from('user_push_tokens')
+      .upsert(
+        {
+          user_id: userId,
+          token,
+          device_platform: getDevicePlatform(),
+          updated_at: new Date().toISOString(),
+        },
+        { onConflict: 'token' }
+      );
+
+    if (upsertError) {
+      console.warn(
+        '[push] syncExistingPushTokenIfGranted: user_push_tokens upsert failed:',
+        upsertError.code,
+        upsertError.message
+      );
+    }
+  } catch (err) {
+    console.warn(
+      '[push] syncExistingPushTokenIfGranted: getToken() or SW sync failed:',
+      err
+    );
+  }
+}
+
+export async function unregisterFcmTokenForUser(userId: string): Promise<void> {
+  if (typeof window === 'undefined') return;
+  try {
+    let tokenToRemove: string | null = null;
+    try {
+      tokenToRemove = window.localStorage.getItem(LAST_FCM_TOKEN_STORAGE_KEY);
+    } catch {
+      tokenToRemove = null;
+    }
+
+    if (!tokenToRemove && 'serviceWorker' in navigator && Notification.permission === 'granted') {
+      await ensureRuntimeFirebaseConfig();
+      if (isFirebaseClientConfigured()) {
+        const reg = await navigator.serviceWorker.getRegistration(FCM_SW_SCOPE);
+        if (reg?.active && reg.active.state === 'activated') {
+          const app = await getOrInitFirebaseApp();
+          const messaging = getMessaging(app);
+          const cfg = getFirebaseWebConfig();
+          tokenToRemove = await getToken(messaging, {
+            vapidKey: cfg.vapidKey,
+            serviceWorkerRegistration: reg,
+          }).catch(() => null);
+        }
+      }
+    }
+
+    if (tokenToRemove) {
+      await supabase
+        .from('user_push_tokens')
+        .delete()
+        .eq('user_id', userId)
+        .eq('token', tokenToRemove)
+        .then(() => undefined, () => undefined);
+    }
+
+    try {
+      window.localStorage.removeItem(LAST_FCM_TOKEN_STORAGE_KEY);
+    } catch {
+      // ignore storage errors
+    }
+  } catch {
+    // Non-fatal cleanup on sign out
+  }
+}
+
+export function subscribeForegroundPushMessages(
+  handler: (payload: MessagePayload) => void
+): () => void {
+  let unsubscribeFcm: (() => void) | null = null;
+  let cancelled = false;
+
+  void ensureRuntimeFirebaseConfig()
+    .then(async () => {
+      if (cancelled || !isFirebaseClientConfigured()) return;
+      const supported = await isSupported().catch(() => false);
+      if (!supported || cancelled) return;
+      const app = await getOrInitFirebaseApp();
+      const messaging = getMessaging(app);
+      unsubscribeFcm = onMessage(messaging, handler);
+    })
+    .catch(() => undefined);
+
+  return () => {
+    cancelled = true;
+    if (unsubscribeFcm) unsubscribeFcm();
+  };
+}
+
+export async function dismissCallNotificationInSw(
+  callId: string
+): Promise<void> {
+  if (
+    typeof window === 'undefined' ||
+    !('serviceWorker' in navigator) ||
+    !callId
+  ) {
+    return;
+  }
+  try {
+    const payload = {
+      type: 'DISMISS_CALL_NOTIFICATION',
+      callId,
+    };
+    const fcmReg = await navigator.serviceWorker
+      .getRegistration(FCM_SW_SCOPE)
+      .catch(() => undefined);
+    fcmReg?.active?.postMessage(payload);
+    navigator.serviceWorker.controller?.postMessage(payload);
+  } catch {
+    // Non-fatal SW dismissal failure
+  }
+}
+
+export async function triggerServerPushNotification(params: {
+  receiverId: string;
+  senderId: string;
+  senderName: string;
+  senderAvatar?: string | null;
+  title?: string;
+  body?: string;
+  eventType:
+    | 'message'
+    | 'chat_request'
+    | 'call'
+    | 'call_cancel'
+    | 'sos_emergency'
+    | 'safe_checkin';
+  url?: string;
+  alertId?: string;
+  callId?: string;
+  callType?: 'video' | 'voice';
+}): Promise<void> {
+  try {
+    const {
+      data: { session },
+    } = await supabase.auth.getSession();
+    const token = session?.access_token;
+    if (!token) return;
+
+    const resp = await fetch('/api/send-push', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify({
+        ...params,
+        body: params.body ?? '',
+      }),
+    });
+
+    if (!resp.ok) {
+      const errBody = await resp.text().catch(() => '');
+      console.warn('[push] /api/send-push HTTP error:', resp.status, errBody);
+      return;
+    }
+
+    const result = (await resp.json().catch(() => null)) as {
+      sent?: boolean;
+      reason?: string;
+      errors?: Array<{ code?: string; message?: string }>;
+    } | null;
+
+    if (result && !result.sent) {
+      console.warn(
+        '[push] /api/send-push did not deliver:',
+        result.reason || result.errors || result
+      );
+    }
+  } catch (err) {
+    console.warn('[push] triggerServerPushNotification failed:', err);
+  }
+}
+
+export interface ServiceWorkerRegistrationSummary {
+  scope: string;
+  scriptURL: string | null;
+  activeState: string | null;
+  installingState: string | null;
+  waitingState: string | null;
+}
+
+export interface FirebaseConfigFieldCheck {
+  key: 'apiKey' | 'projectId' | 'messagingSenderId' | 'appId' | 'vapidKey';
+  present: boolean;
+  preview: string;
+}
+
+export interface PushDiagnosticsReport {
+  checkedAt: string;
+  origin: string;
+  platform: string;
+  userAgent: string;
+  notificationSupported: boolean;
+  notificationPermission: 'default' | 'granted' | 'denied' | 'unsupported';
+  serviceWorkerSupported: boolean;
+  fcmSupported: boolean;
+  isStandalone: boolean;
+  swRegistered: boolean;
+  swScope: string | null;
+  swScriptUrl: string | null;
+  swActiveState: string | null;
+  swInstallingState: string | null;
+  swWaitingState: string | null;
+  swError: string | null;
+  allSwRegistrations: ServiceWorkerRegistrationSummary[];
+  windowFirebaseConfigPresent: boolean;
+  runtimeFetchOk: boolean;
+  runtimeFetchError: string | null;
+  serverAdminConfigured: boolean | null;
+  configFields: FirebaseConfigFieldCheck[];
+  missingConfigKeys: string[];
+  fcmTokenMasked: string | null;
+  fcmTokenLength: number | null;
+  fcmTokenError: string | null;
+  dbTokenSaved: boolean | null;
+  dbCurrentTokenMatch: boolean | null;
+  dbTokenCountForUser: number | null;
+  dbError: string | null;
+}
+
+export interface TestPushResult {
+  testedAt: string;
+  ok: boolean;
+  httpStatus: number | null;
+  fcmTokenMasked: string | null;
+  getTokenError: string | null;
+  upsertOk: boolean;
+  upsertError: string | null;
+  serverResponse: unknown;
+  error: string | null;
+}
+
+export function maskPushToken(token: string | null | undefined): string | null {
+  if (!token) return null;
+  const trimmed = token.trim();
+  if (trimmed.length <= 16) return `${trimmed.slice(0, 4)}...`;
+  return `${trimmed.slice(0, 10)}...${trimmed.slice(-8)}`;
+}
+
+function maskConfigPreview(
+  key: FirebaseConfigFieldCheck['key'],
+  val: string
+): string {
+  if (!val) return 'MISSING';
+  if (key === 'projectId' || key === 'messagingSenderId') {
+    return val;
+  }
+  if (val.length <= 12) return `${val.slice(0, 4)}*** (len ${val.length})`;
+  return `${val.slice(0, 8)}...${val.slice(-4)} (len ${val.length})`;
+}
+
+export function isPwaStandaloneMode(): boolean {
+  if (typeof window === 'undefined') return false;
+  const displayModeStandalone =
+    typeof window.matchMedia === 'function' &&
+    window.matchMedia('(display-mode: standalone)').matches;
+  const iosStandalone =
+    (window.navigator as Navigator & { standalone?: boolean }).standalone ===
+    true;
+  return Boolean(displayModeStandalone || iosStandalone);
+}
+
+export async function runPushDiagnostics(
+  userId?: string | null
+): Promise<PushDiagnosticsReport> {
+  const checkedAt = new Date().toISOString();
+  const origin = typeof window !== 'undefined' ? window.location.origin : '';
+  const platform = getDevicePlatform();
+  const userAgent =
+    typeof navigator !== 'undefined' ? navigator.userAgent : 'unknown';
+  const notificationSupported =
+    typeof window !== 'undefined' && 'Notification' in window;
+  const serviceWorkerSupported =
+    typeof navigator !== 'undefined' && 'serviceWorker' in navigator;
+  const notificationPermission: PushDiagnosticsReport['notificationPermission'] =
+    !notificationSupported
+      ? 'unsupported'
+      : Notification.permission === 'granted'
+        ? 'granted'
+        : Notification.permission === 'denied'
+          ? 'denied'
+          : 'default';
+  const isStandalone = isPwaStandaloneMode();
+
+  let runtimeFetchOk = false;
+  let runtimeFetchError: string | null = null;
+  let serverAdminConfigured: boolean | null = null;
+  if (typeof window !== 'undefined') {
+    try {
+      const resp = await fetch('/api/firebase-config', {
+        cache: 'no-store',
+        signal: AbortSignal.timeout(4000),
+      });
+      if (!resp.ok) {
+        runtimeFetchError = `HTTP ${resp.status} ${resp.statusText}`;
+      } else {
+        const json = (await resp.json()) as Partial<FirebaseWebConfig> & {
+          adminConfigured?: boolean;
+        };
+        if (json && typeof json === 'object') {
+          if (typeof json.adminConfigured === 'boolean') {
+            serverAdminConfigured = json.adminConfigured;
+          }
+          const merged: Partial<FirebaseWebConfig> = {
+            ...(window.__FIREBASE_CONFIG__ || {}),
+          };
+          for (const key of [
+            'apiKey',
+            'authDomain',
+            'projectId',
+            'storageBucket',
+            'messagingSenderId',
+            'appId',
+            'vapidKey',
+          ] as const) {
+            const val = cleanConfigVal(json[key]);
+            if (val) merged[key] = val;
+          }
+          window.__FIREBASE_CONFIG__ = merged;
+          runtimeFetchOk = true;
+        }
+      }
+    } catch (err) {
+      runtimeFetchError =
+        err instanceof Error ? err.message : 'Failed to fetch /api/firebase-config';
+    }
+  }
+
+  const windowFirebaseConfigPresent =
+    typeof window !== 'undefined' && Boolean(window.__FIREBASE_CONFIG__);
+  const windowCfg =
+    typeof window !== 'undefined' ? window.__FIREBASE_CONFIG__ || {} : {};
+  const resolvedCfg = getFirebaseWebConfig();
+
+  const requiredKeys: FirebaseConfigFieldCheck['key'][] = [
+    'apiKey',
+    'projectId',
+    'messagingSenderId',
+    'appId',
+    'vapidKey',
+  ];
+
+  const configFields: FirebaseConfigFieldCheck[] = requiredKeys.map((key) => {
+    const windowVal = cleanConfigVal(windowCfg[key]);
+    const finalVal = windowVal || resolvedCfg[key];
+    return {
+      key,
+      present: Boolean(finalVal),
+      preview: maskConfigPreview(key, finalVal),
+    };
+  });
+
+  const missingConfigKeys = configFields
+    .filter((f) => !f.present)
+    .map((f) => f.key);
+
+  const fcmSupported = await isSupported().catch(() => false);
+
+  let swRegistered = false;
+  let swScope: string | null = null;
+  let swScriptUrl: string | null = null;
+  let swActiveState: string | null = null;
+  let swInstallingState: string | null = null;
+  let swWaitingState: string | null = null;
+  let swError: string | null = null;
+  let allSwRegistrations: ServiceWorkerRegistrationSummary[] = [];
+  let fcmRegistration: ServiceWorkerRegistration | undefined;
+
+  if (serviceWorkerSupported) {
+    try {
+      fcmRegistration = await navigator.serviceWorker.getRegistration(
+        FCM_SW_SCOPE
+      );
+      if (!fcmRegistration && notificationPermission === 'granted') {
+        fcmRegistration = await registerFcmServiceWorker();
+      }
+      const regs = await navigator.serviceWorker.getRegistrations();
+      allSwRegistrations = regs.map((reg) => ({
+        scope: reg.scope,
+        scriptURL:
+          reg.active?.scriptURL ||
+          reg.waiting?.scriptURL ||
+          reg.installing?.scriptURL ||
+          null,
+        activeState: reg.active?.state ?? null,
+        installingState: reg.installing?.state ?? null,
+        waitingState: reg.waiting?.state ?? null,
+      }));
+
+      const matchedFcmReg =
+        fcmRegistration ||
+        regs.find((reg) => {
+          const url =
+            reg.active?.scriptURL ||
+            reg.waiting?.scriptURL ||
+            reg.installing?.scriptURL ||
+            '';
+          return url.includes('firebase-messaging-sw.js');
+        });
+
+      if (matchedFcmReg) {
+        fcmRegistration = matchedFcmReg;
+        swRegistered = true;
+        swScope = matchedFcmReg.scope;
+        swScriptUrl =
+          matchedFcmReg.active?.scriptURL ||
+          matchedFcmReg.waiting?.scriptURL ||
+          matchedFcmReg.installing?.scriptURL ||
+          null;
+        swActiveState = matchedFcmReg.active?.state ?? null;
+        swInstallingState = matchedFcmReg.installing?.state ?? null;
+        swWaitingState = matchedFcmReg.waiting?.state ?? null;
+      }
+    } catch (err) {
+      swError =
+        err instanceof Error
+          ? err.message
+          : 'Failed to inspect Service Worker registration.';
+    }
+  } else {
+    swError = 'Service Worker API is not supported in this browser.';
+  }
+
+  let liveToken: string | null = null;
+  let fcmTokenError: string | null = null;
+
+  if (!fcmSupported) {
+    fcmTokenError =
+      'Firebase Messaging is not supported in this browser context (on iOS, install to Home Screen first).';
+  } else if (!isFirebaseClientConfigured()) {
+    fcmTokenError = `Missing Firebase config keys: ${missingConfigKeys.join(', ') || 'unknown'}`;
+  } else if (notificationPermission !== 'granted') {
+    fcmTokenError = `Notification permission is '${notificationPermission}' (must be 'granted' to issue FCM token).`;
+  } else {
+    try {
+      const reg = fcmRegistration || (await registerFcmServiceWorker());
+      swRegistered = true;
+      swScope = reg.scope;
+      swScriptUrl =
+        reg.active?.scriptURL ||
+        reg.waiting?.scriptURL ||
+        reg.installing?.scriptURL ||
+        swScriptUrl;
+      swActiveState = reg.active?.state ?? swActiveState;
+      swInstallingState = reg.installing?.state ?? swInstallingState;
+      swWaitingState = reg.waiting?.state ?? swWaitingState;
+
+      const app = await getOrInitFirebaseApp();
+      const messaging = getMessaging(app);
+      const token = await getToken(messaging, {
+        vapidKey: resolvedCfg.vapidKey,
+        serviceWorkerRegistration: reg,
+      });
+
+      if (!token) {
+        fcmTokenError = 'getToken() returned an empty value.';
+      } else {
+        liveToken = token;
+        persistLocalFcmToken(token);
+      }
+    } catch (err) {
+      fcmTokenError =
+        err instanceof Error ? err.message : 'getToken() failed unexpectedly.';
+    }
+  }
+
+  let dbTokenSaved: boolean | null = null;
+  let dbCurrentTokenMatch: boolean | null = null;
+  let dbTokenCountForUser: number | null = null;
+  let dbError: string | null = null;
+
+  if (userId) {
+    try {
+      const { data, error } = await supabase
+        .from('user_push_tokens')
+        .select('token, device_platform, updated_at')
+        .eq('user_id', userId);
+
+      if (error) {
+        dbError = `${error.code ? `[${error.code}] ` : ''}${error.message}`;
+        dbTokenSaved = false;
+      } else {
+        const rows = Array.isArray(data) ? data : [];
+        dbTokenCountForUser = rows.length;
+        dbTokenSaved = rows.length > 0;
+        if (liveToken) {
+          dbCurrentTokenMatch = rows.some((r) => r.token === liveToken);
+        } else {
+          dbCurrentTokenMatch = null;
+        }
+      }
+    } catch (err) {
+      dbError =
+        err instanceof Error
+          ? err.message
+          : 'Failed to query user_push_tokens table.';
+      dbTokenSaved = false;
+    }
+  } else {
+    dbError = 'No authenticated user session.';
+  }
+
+  return {
+    checkedAt,
+    origin,
+    platform,
+    userAgent,
+    notificationSupported,
+    notificationPermission,
+    serviceWorkerSupported,
+    fcmSupported,
+    isStandalone,
+    swRegistered,
+    swScope,
+    swScriptUrl,
+    swActiveState,
+    swInstallingState,
+    swWaitingState,
+    swError,
+    allSwRegistrations,
+    windowFirebaseConfigPresent,
+    runtimeFetchOk,
+    runtimeFetchError,
+    serverAdminConfigured,
+    configFields,
+    missingConfigKeys,
+    fcmTokenMasked: maskPushToken(liveToken),
+    fcmTokenLength: liveToken ? liveToken.length : null,
+    fcmTokenError,
+    dbTokenSaved,
+    dbCurrentTokenMatch,
+    dbTokenCountForUser,
+    dbError,
+  };
+}
+
+export async function testTokenAndSendSamplePush(params: {
+  userId: string;
+  senderName: string;
+}): Promise<TestPushResult> {
+  const testedAt = new Date().toISOString();
+  let fcmToken: string | null = null;
+  let getTokenError: string | null = null;
+  let upsertOk = false;
+  let upsertError: string | null = null;
+
+  try {
+    await ensureRuntimeFirebaseConfig();
+    if (!isFirebaseClientConfigured()) {
+      throw new Error('Firebase Web configuration is incomplete.');
+    }
+    if (
+      typeof window === 'undefined' ||
+      !('Notification' in window) ||
+      Notification.permission !== 'granted'
+    ) {
+      throw new Error(
+        `Notification permission is '${
+          typeof window !== 'undefined' && 'Notification' in window
+            ? Notification.permission
+            : 'unsupported'
+        }'. Grant permission first.`
+      );
+    }
+
+    const supported = await isSupported().catch(() => false);
+    if (!supported) {
+      throw new Error('Firebase Messaging is not supported on this browser.');
+    }
+
+    const swRegistration = await registerFcmServiceWorker();
+    const app = await getOrInitFirebaseApp();
+    const messaging = getMessaging(app);
+    const cfg = getFirebaseWebConfig();
+    fcmToken = await getToken(messaging, {
+      vapidKey: cfg.vapidKey,
+      serviceWorkerRegistration: swRegistration,
+    });
+
+    if (!fcmToken) {
+      throw new Error('getToken() returned an empty token.');
+    }
+    persistLocalFcmToken(fcmToken);
+  } catch (err) {
+    getTokenError =
+      err instanceof Error ? err.message : 'Unable to obtain FCM token.';
+    return {
+      testedAt,
+      ok: false,
+      httpStatus: null,
+      fcmTokenMasked: maskPushToken(fcmToken),
+      getTokenError,
+      upsertOk: false,
+      upsertError: null,
+      serverResponse: null,
+      error: getTokenError,
+    };
+  }
+
+  try {
+    const { error } = await supabase.from('user_push_tokens').upsert(
+      {
+        user_id: params.userId,
+        token: fcmToken,
+        device_platform: getDevicePlatform(),
+        updated_at: new Date().toISOString(),
+      },
+      { onConflict: 'token' }
+    );
+    if (error) {
+      upsertError = `${error.code ? `[${error.code}] ` : ''}${error.message}`;
+    } else {
+      upsertOk = true;
+    }
+  } catch (err) {
+    upsertError =
+      err instanceof Error ? err.message : 'Supabase user_push_tokens upsert failed.';
+  }
+
+  try {
+    const {
+      data: { session },
+    } = await supabase.auth.getSession();
+    const accessToken = session?.access_token;
+    if (!accessToken) {
+      return {
+        testedAt,
+        ok: false,
+        httpStatus: 401,
+        fcmTokenMasked: maskPushToken(fcmToken),
+        getTokenError: null,
+        upsertOk,
+        upsertError,
+        serverResponse: null,
+        error: 'Missing Supabase session access token.',
+      };
+    }
+
+    const resp = await fetch('/api/send-push', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${accessToken}`,
+      },
+      body: JSON.stringify({
+        receiverId: params.userId,
+        senderId: params.userId,
+        senderName: params.senderName,
+        title: 'Family Deen Chat · Test Push',
+        body: `Test notification delivered at ${new Date().toLocaleTimeString()}`,
+        eventType: 'message',
+      }),
+    });
+
+    const rawText = await resp.text();
+    let parsed: unknown = rawText;
+    try {
+      parsed = JSON.parse(rawText);
+    } catch {
+      // Keep raw text when response is not JSON
+    }
+
+    const sentOk =
+      resp.ok &&
+      typeof parsed === 'object' &&
+      parsed !== null &&
+      (parsed as { sent?: boolean }).sent === true;
+
+    return {
+      testedAt,
+      ok: sentOk,
+      httpStatus: resp.status,
+      fcmTokenMasked: maskPushToken(fcmToken),
+      getTokenError: null,
+      upsertOk,
+      upsertError,
+      serverResponse: parsed,
+      error: sentOk
+        ? null
+        : typeof parsed === 'object' &&
+            parsed !== null &&
+            ((parsed as { reason?: string }).reason ||
+              (parsed as { error?: string }).error)
+          ? String(
+              (parsed as { reason?: string }).reason ||
+                (parsed as { error?: string }).error
+            )
+          : !resp.ok
+            ? `HTTP ${resp.status}`
+            : 'Server reported sent: false',
+    };
+  } catch (err) {
+    const message =
+      err instanceof Error ? err.message : 'Failed to call /api/send-push.';
+    return {
+      testedAt,
+      ok: false,
+      httpStatus: null,
+      fcmTokenMasked: maskPushToken(fcmToken),
+      getTokenError: null,
+      upsertOk,
+      upsertError,
+      serverResponse: null,
+      error: message,
+    };
+  }
+}
+
+export function formatPushDiagnosticsText(
+  report: PushDiagnosticsReport,
+  testResult?: TestPushResult | null
+): string {
+  const lines: string[] = [
+    '=== Family Deen Chat · Push & SW Diagnostics ===',
+    `Checked At: ${report.checkedAt}`,
+    `Origin: ${report.origin}`,
+    `Platform: ${report.platform}`,
+    `PWA Standalone Mode: ${report.isStandalone ? 'Yes (Installed)' : 'No (Browser Tab)'}`,
+    `Notification.permission: ${report.notificationPermission}`,
+    `FCM Browser Support (isSupported): ${report.fcmSupported ? 'Yes' : 'No'}`,
+    '',
+    '--- Service Worker (/firebase-messaging-sw.js) ---',
+    `Registered: ${report.swRegistered ? 'Yes' : 'No'}`,
+    `Scope: ${report.swScope || 'N/A'}`,
+    `Script URL: ${report.swScriptUrl || 'N/A'}`,
+    `States: active=${report.swActiveState || 'none'}, installing=${report.swInstallingState || 'none'}, waiting=${report.swWaitingState || 'none'}`,
+    `SW Error: ${report.swError || 'None'}`,
+    `All Registered SW Scopes (${report.allSwRegistrations.length}): ${
+      report.allSwRegistrations.length > 0
+        ? report.allSwRegistrations
+            .map(
+              (r) =>
+                `${r.scope} [active=${r.activeState || 'none'}, script=${r.scriptURL || 'unknown'}]`
+            )
+            .join('; ')
+        : 'None'
+    }`,
+    '',
+    '--- Runtime Firebase Config (window.__FIREBASE_CONFIG__) ---',
+    `window.__FIREBASE_CONFIG__ present: ${report.windowFirebaseConfigPresent ? 'Yes' : 'No'}`,
+    `/api/firebase-config fetch: ${report.runtimeFetchOk ? 'OK' : `Failed (${report.runtimeFetchError || 'unknown'})`}`,
+    `Server Firebase Admin (FIREBASE_SERVICE_ACCOUNT): ${
+      report.serverAdminConfigured === null
+        ? 'Unknown'
+        : report.serverAdminConfigured
+          ? 'Configured'
+          : 'Missing or Invalid JSON'
+    }`,
+    ...report.configFields.map(
+      (f) => `  ${f.key}: ${f.present ? `LOADED (${f.preview})` : 'MISSING'}`
+    ),
+    '',
+    '--- Live FCM Token & Supabase user_push_tokens ---',
+    `FCM Token: ${report.fcmTokenMasked || 'Unavailable'}${report.fcmTokenLength ? ` (len ${report.fcmTokenLength})` : ''}`,
+    `getToken() Error: ${report.fcmTokenError || 'None'}`,
+    `Saved in Supabase user_push_tokens: ${
+      report.dbTokenSaved === null ? 'Unknown' : report.dbTokenSaved ? 'Yes' : 'No'
+    }`,
+    `Current Device Token Matches DB: ${
+      report.dbCurrentTokenMatch === null
+        ? 'N/A'
+        : report.dbCurrentTokenMatch
+          ? 'Yes'
+          : 'No'
+    }`,
+    `Total Tokens Saved for User: ${report.dbTokenCountForUser ?? 'N/A'}`,
+    `Supabase Token Query Error: ${report.dbError || 'None'}`,
+  ];
+
+  if (testResult) {
+    lines.push(
+      '',
+      '--- Test Token & Sample Push (/api/send-push) ---',
+      `Tested At: ${testResult.testedAt}`,
+      `Overall Success: ${testResult.ok ? 'Yes' : 'No'}`,
+      `HTTP Status: ${testResult.httpStatus ?? 'N/A'}`,
+      `FCM Token: ${testResult.fcmTokenMasked || 'N/A'}`,
+      `getToken Error: ${testResult.getTokenError || 'None'}`,
+      `DB Upsert OK: ${testResult.upsertOk ? 'Yes' : `No (${testResult.upsertError || 'N/A'})`}`,
+      `Error Summary: ${testResult.error || 'None'}`,
+      `Server JSON Response: ${JSON.stringify(testResult.serverResponse, null, 2)}`
+    );
+  }
+
+  lines.push('', `User-Agent: ${report.userAgent}`);
+  return lines.join('\n');
+}
+

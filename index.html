@@ -1,0 +1,280 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover, interactive-widget=resizes-content" />
+    <title>Family Deen Chat — Saddam Family</title>
+    <meta name="description" content="A private, peaceful green-and-white Islamic family messaging application with 3-button chat request controls and 5-second live video identity verification." />
+    <meta property="og:title" content="Family Deen Chat — Saddam Family" />
+    <meta property="og:description" content="Private, verified family messaging for the Saddam Family." />
+    <meta property="og:type" content="website" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <meta name="theme-color" content="#081E15" />
+    <meta name="mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+    <meta name="apple-mobile-web-app-title" content="Deen Chat" />
+    <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
+    <link rel="icon" type="image/svg+xml" href="/icon.svg" />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link href="https://fonts.googleapis.com/css2?family=Amiri:wght@400;700&family=JetBrains+Mono:wght@500;600;700&family=Lora:ital,wght@0,500;0,600;0,700;1,400&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap" rel="stylesheet" />
+    <style>
+      #app-loading {
+        position: fixed;
+        inset: 0;
+        z-index: 9999;
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        justify-content: center;
+        overflow: hidden;
+        background: radial-gradient(circle at 50% 38%, #103A29 0%, #0A251A 52%, #081E15 100%);
+        color: #E6C675;
+        opacity: 1;
+        transition: opacity 0.45s ease-out;
+        user-select: none;
+        -webkit-user-select: none;
+      }
+      #app-loading.fdc-splash-hidden {
+        opacity: 0;
+        pointer-events: none;
+      }
+      #app-loading-scene {
+        position: absolute;
+        inset: 0;
+        width: 100%;
+        height: 100%;
+        pointer-events: none;
+      }
+      #app-loading-center {
+        position: relative;
+        z-index: 2;
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        text-align: center;
+        padding: 0 24px 56px;
+        animation: fdcSplashFloat 2.4s ease-in-out infinite alternate;
+      }
+      #app-loading-emblem {
+        width: 88px;
+        height: 88px;
+        border-radius: 26px;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        background: linear-gradient(145deg, rgba(21, 128, 61, 0.92), rgba(8, 30, 21, 0.96));
+        border: 1.5px solid rgba(230, 198, 117, 0.55);
+        box-shadow: 0 18px 44px rgba(0, 0, 0, 0.42), 0 0 36px rgba(230, 198, 117, 0.18);
+        margin-bottom: 18px;
+      }
+      #app-loading-title {
+        margin: 0;
+        font-family: 'Lora', 'Amiri', Georgia, serif;
+        font-size: 28px;
+        font-weight: 700;
+        letter-spacing: 0.015em;
+        color: #E6C675;
+        text-shadow: 0 2px 16px rgba(0, 0, 0, 0.45);
+      }
+      #app-loading-subtitle {
+        margin: 6px 0 0;
+        font-family: 'Plus Jakarta Sans', system-ui, -apple-system, sans-serif;
+        font-size: 12px;
+        font-weight: 500;
+        letter-spacing: 0.16em;
+        text-transform: uppercase;
+        color: rgba(230, 198, 117, 0.72);
+      }
+      @keyframes fdcSplashFloat {
+        0% { transform: translateY(0px); }
+        100% { transform: translateY(-4px); }
+      }
+    </style>
+  </head>
+  <body class="bg-[#FAFBF9] text-[#0F2419] antialiased selection:bg-[#15803D]/15 selection:text-[#14532D]">
+    <div id="app-loading" role="status" aria-label="Loading Family Deen Chat">
+      <svg id="app-loading-scene" viewBox="0 0 430 932" preserveAspectRatio="xMidYMid slice" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+        <defs>
+          <radialGradient id="fdcLanternGlow" cx="50%" cy="50%" r="50%">
+            <stop offset="0%" stop-color="#FDE68A" stop-opacity="0.48" />
+            <stop offset="100%" stop-color="#E6C675" stop-opacity="0" />
+          </radialGradient>
+          <radialGradient id="fdcCenterHalo" cx="50%" cy="42%" r="48%">
+            <stop offset="0%" stop-color="#E6C675" stop-opacity="0.16" />
+            <stop offset="65%" stop-color="#15803D" stop-opacity="0.06" />
+            <stop offset="100%" stop-color="#081E15" stop-opacity="0" />
+          </radialGradient>
+          <linearGradient id="fdcGoldStroke" x1="0" y1="0" x2="0" y2="1">
+            <stop offset="0%" stop-color="#F6DF9B" stop-opacity="0.72" />
+            <stop offset="100%" stop-color="#C89F45" stop-opacity="0.28" />
+          </linearGradient>
+          <linearGradient id="fdcSanctuarySil" x1="0" y1="0" x2="0" y2="1">
+            <stop offset="0%" stop-color="#061810" stop-opacity="0.88" />
+            <stop offset="100%" stop-color="#04110B" stop-opacity="0.98" />
+          </linearGradient>
+        </defs>
+
+        <!-- Ambient Center Halo -->
+        <rect width="430" height="932" fill="url(#fdcCenterHalo)" />
+
+        <!-- Subtle Islamic Mihrab Arch Framing -->
+        <path d="M26 932 V295 C26 172 118 92 215 44 C312 92 404 172 404 295 V932" stroke="url(#fdcGoldStroke)" stroke-width="1.3" stroke-opacity="0.52" />
+        <path d="M44 932 V304 C44 190 126 114 215 70 C304 114 386 190 386 304 V932" stroke="#E6C675" stroke-width="0.9" stroke-opacity="0.24" stroke-dasharray="4 6" />
+
+        <!-- Subtle Geometric Twinkling Stars -->
+        <g fill="#F6DF9B" fill-opacity="0.55">
+          <path d="M112 118 L114.5 124.5 L121 127 L114.5 129.5 L112 136 L109.5 129.5 L103 127 L109.5 124.5 Z" />
+          <path d="M318 110 L320.5 116.5 L327 119 L320.5 121.5 L318 128 L315.5 121.5 L309 119 L315.5 116.5 Z" />
+          <circle cx="164" cy="88" r="1.6" fill-opacity="0.45" />
+          <circle cx="268" cy="92" r="1.6" fill-opacity="0.45" />
+          <circle cx="215" cy="28" r="2" fill-opacity="0.6" />
+        </g>
+
+        <!-- Hanging Golden Masjid Lanterns (Top Left & Right) -->
+        <g>
+          <line x1="78" y1="0" x2="78" y2="112" stroke="#E6C675" stroke-width="1.3" stroke-opacity="0.65" />
+          <circle cx="78" cy="142" r="34" fill="url(#fdcLanternGlow)" />
+          <path d="M72 112 H84 L89 124 H67 Z" fill="#E6C675" fill-opacity="0.85" />
+          <path d="M67 124 L64 147 L78 164 L92 147 L89 124 Z" fill="#E6C675" fill-opacity="0.22" stroke="#E6C675" stroke-width="1.4" />
+          <path d="M74 128 V154 M82 128 V154" stroke="#FDE68A" stroke-width="0.9" stroke-opacity="0.7" />
+          <circle cx="78" cy="142" r="4" fill="#FDE68A" fill-opacity="0.9" />
+          <path d="M75 164 L78 172 L81 164 Z" fill="#E6C675" fill-opacity="0.8" />
+        </g>
+
+        <g>
+          <line x1="138" y1="0" x2="138" y2="74" stroke="#E6C675" stroke-width="1.1" stroke-opacity="0.52" />
+          <circle cx="138" cy="96" r="24" fill="url(#fdcLanternGlow)" />
+          <path d="M134 74 H142 L146 83 H130 Z" fill="#E6C675" fill-opacity="0.75" />
+          <path d="M130 83 L128 99 L138 111 L148 99 L146 83 Z" fill="#E6C675" fill-opacity="0.18" stroke="#E6C675" stroke-width="1.15" />
+          <circle cx="138" cy="96" r="3" fill="#FDE68A" fill-opacity="0.85" />
+        </g>
+
+        <g>
+          <line x1="292" y1="0" x2="292" y2="78" stroke="#E6C675" stroke-width="1.1" stroke-opacity="0.52" />
+          <circle cx="292" cy="100" r="24" fill="url(#fdcLanternGlow)" />
+          <path d="M288 78 H296 L300 87 H284 Z" fill="#E6C675" fill-opacity="0.75" />
+          <path d="M284 87 L282 103 L292 115 L302 103 L300 87 Z" fill="#E6C675" fill-opacity="0.18" stroke="#E6C675" stroke-width="1.15" />
+          <circle cx="292" cy="100" r="3" fill="#FDE68A" fill-opacity="0.85" />
+        </g>
+
+        <g>
+          <line x1="352" y1="0" x2="352" y2="116" stroke="#E6C675" stroke-width="1.3" stroke-opacity="0.65" />
+          <circle cx="352" cy="146" r="34" fill="url(#fdcLanternGlow)" />
+          <path d="M346 116 H358 L363 128 H341 Z" fill="#E6C675" fill-opacity="0.85" />
+          <path d="M341 128 L338 151 L352 168 L366 151 L363 128 Z" fill="#E6C675" fill-opacity="0.22" stroke="#E6C675" stroke-width="1.4" />
+          <path d="M348 132 V158 M356 132 V158" stroke="#FDE68A" stroke-width="0.9" stroke-opacity="0.7" />
+          <circle cx="352" cy="146" r="4" fill="#FDE68A" fill-opacity="0.9" />
+          <path d="M349 168 L352 176 L355 168 Z" fill="#E6C675" fill-opacity="0.8" />
+        </g>
+
+        <!-- Upper Horizon: Makkah (Kaaba & Masjid al-Haram Minarets) on Left & Madinah (Green Dome & Minarets) on Right -->
+        <g opacity="0.72">
+          <!-- Makkah Silhouette (Left) -->
+          <rect x="44" y="198" width="5" height="62" fill="#061911" stroke="#E6C675" stroke-opacity="0.35" stroke-width="0.8" />
+          <path d="M43 198 L46.5 186 L50 198 Z" fill="#E6C675" fill-opacity="0.55" />
+          <rect x="132" y="204" width="5" height="56" fill="#061911" stroke="#E6C675" stroke-opacity="0.35" stroke-width="0.8" />
+          <path d="M131 204 L134.5 193 L138 204 Z" fill="#E6C675" fill-opacity="0.55" />
+          <!-- Kaaba -->
+          <rect x="64" y="218" width="52" height="42" rx="1.5" fill="#05130C" stroke="#E6C675" stroke-opacity="0.48" stroke-width="1" />
+          <rect x="64" y="226" width="52" height="4.5" fill="#E6C675" fill-opacity="0.65" />
+          <rect x="96" y="236" width="8" height="14" rx="1" fill="#E6C675" fill-opacity="0.48" />
+          <!-- Subtle Masjid Arches Base -->
+          <path d="M24 260 H164" stroke="#E6C675" stroke-opacity="0.28" stroke-width="1" />
+
+          <!-- Madinah Silhouette (Right) -->
+          <rect x="292" y="202" width="5" height="58" fill="#061911" stroke="#E6C675" stroke-opacity="0.35" stroke-width="0.8" />
+          <path d="M291 202 L294.5 190 L298 202 Z" fill="#E6C675" fill-opacity="0.55" />
+          <rect x="379" y="198" width="5" height="62" fill="#061911" stroke="#E6C675" stroke-opacity="0.35" stroke-width="0.8" />
+          <path d="M378 198 L381.5 186 L385 198 Z" fill="#E6C675" fill-opacity="0.55" />
+          <!-- Al-Masjid an-Nabawi Green Dome -->
+          <path d="M312 246 C312 220 326 206 338 198 C350 206 364 220 364 246 Z" fill="#136038" fill-opacity="0.82" stroke="#E6C675" stroke-opacity="0.55" stroke-width="1" />
+          <line x1="338" y1="198" x2="338" y2="188" stroke="#E6C675" stroke-width="1.2" stroke-opacity="0.7" />
+          <circle cx="338" cy="187" r="2" fill="#E6C675" fill-opacity="0.8" />
+          <rect x="304" y="246" width="68" height="14" fill="#05130C" stroke="#E6C675" stroke-opacity="0.35" stroke-width="0.8" />
+          <path d="M266 260 H406" stroke="#E6C675" stroke-opacity="0.28" stroke-width="1" />
+        </g>
+
+        <!-- Bottom Sanctuary Islamic Geometric Arches & Loving Muslim Family in Dua Posture -->
+        <g>
+          <!-- Background Subtle Sanctuary Arches -->
+          <path d="M0 932 V736 C0 698 34 676 70 658 C106 676 140 698 140 736 V932" fill="#061911" fill-opacity="0.45" stroke="#E6C675" stroke-opacity="0.22" stroke-width="1" />
+          <path d="M140 932 V718 C140 676 178 650 215 628 C252 650 290 676 290 718 V932" fill="#061911" fill-opacity="0.52" stroke="#E6C675" stroke-opacity="0.28" stroke-width="1.1" />
+          <path d="M290 932 V736 C290 698 324 676 360 658 C396 676 430 698 430 736 V932" fill="#061911" fill-opacity="0.45" stroke="#E6C675" stroke-opacity="0.22" stroke-width="1" />
+
+          <!-- Prayer Mat / Ground Sanctuary Band -->
+          <path d="M0 874 Q215 860 430 874 V932 H0 Z" fill="url(#fdcSanctuarySil)" />
+          <path d="M36 878 Q215 864 394 878" stroke="#E6C675" stroke-opacity="0.4" stroke-width="1.2" />
+
+          <!-- Father Silhouette (Left-Center, Kufi cap, hands gently raised in Dua) -->
+          <g fill="url(#fdcSanctuarySil)" stroke="#E6C675" stroke-opacity="0.32" stroke-width="1">
+            <!-- Kufi / Cap & Head -->
+            <path d="M138 728 C138 718 145 712 153 712 C161 712 168 718 168 728 Z" />
+            <ellipse cx="153" cy="735" rx="13" ry="15" />
+            <!-- Shoulders, Thobe & Raised Dua Hands -->
+            <path d="M122 874 L126 782 C127 762 138 754 153 754 C168 754 179 762 180 782 L185 874 Z" />
+            <path d="M168 784 C178 782 186 774 189 764 C191 759 186 756 182 761 C178 767 173 771 164 774" fill="#061911" stroke="#E6C675" stroke-opacity="0.45" stroke-width="1.1" stroke-linecap="round" />
+          </g>
+
+          <!-- Young Son Silhouette (Between Parents, hands raised in Dua) -->
+          <g fill="url(#fdcSanctuarySil)" stroke="#E6C675" stroke-opacity="0.32" stroke-width="1">
+            <path d="M186 776 C186 769 191 765 197 765 C203 765 208 769 208 776 Z" />
+            <circle cx="197" cy="783" r="10" />
+            <path d="M178 874 L181 809 C182 798 189 795 197 795 C205 795 212 798 213 809 L216 874 Z" />
+            <path d="M190 812 C193 803 197 799 203 802 C207 804 208 810 205 814" fill="none" stroke="#E6C675" stroke-opacity="0.45" stroke-width="1.1" stroke-linecap="round" />
+          </g>
+
+          <!-- Young Daughter Silhouette (Center-Right, modest headscarf, hands in Dua) -->
+          <g fill="url(#fdcSanctuarySil)" stroke="#E6C675" stroke-opacity="0.32" stroke-width="1">
+            <path d="M225 776 C225 766 232 762 239 762 C246 762 253 768 253 778 L256 802 L222 802 Z" />
+            <path d="M219 874 L223 808 C224 798 231 795 239 795 C247 795 254 798 255 808 L259 874 Z" />
+            <path d="M232 813 C235 804 240 801 246 804 C249 806 249 811 246 815" fill="none" stroke="#E6C675" stroke-opacity="0.45" stroke-width="1.1" stroke-linecap="round" />
+          </g>
+
+          <!-- Mother Silhouette (Right-Center, flowing modest Hijab/Abaya, hands in Dua) -->
+          <g fill="url(#fdcSanctuarySil)" stroke="#E6C675" stroke-opacity="0.32" stroke-width="1">
+            <path d="M265 734 C265 720 274 714 284 714 C295 714 304 723 305 738 L314 812 L256 806 Z" />
+            <path d="M254 874 L261 782 C263 764 272 758 284 758 C296 758 306 765 308 784 L317 874 Z" />
+            <path d="M266 786 C257 782 250 774 248 765 C246 760 251 757 255 762 C259 768 264 772 271 775" fill="#061911" stroke="#E6C675" stroke-opacity="0.45" stroke-width="1.1" stroke-linecap="round" />
+          </g>
+        </g>
+      </svg>
+
+      <div id="app-loading-center">
+        <div id="app-loading-emblem">
+          <svg width="52" height="52" viewBox="0 0 512 512" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+            <path
+              d="M306 116C222 122 156 192 156 278C156 368 228 440 318 440C362 440 402 422 431 392C398 402 363 402 329 389C256 362 218 281 245 208C257 175 279 144 306 116Z"
+              fill="#FFFFFF"
+            />
+            <path
+              d="M352 146L364 176L394 188L364 200L352 230L340 200L310 188L340 176L352 146Z"
+              fill="#E6C675"
+            />
+          </svg>
+        </div>
+        <h1 id="app-loading-title">Family Deen Chat</h1>
+        <p id="app-loading-subtitle">Private · Peaceful · Family</p>
+      </div>
+    </div>
+
+    <div id="root"></div>
+    <script>
+      (function () {
+        try {
+          var q = window.location.search || '';
+          if (q.indexOf('callAction=') !== -1 || q.indexOf('incomingCallId=') !== -1) {
+            var el = document.getElementById('app-loading');
+            if (el) {
+              el.classList.add('fdc-splash-hidden');
+              el.style.display = 'none';
+            }
+          }
+        } catch (e) {}
+      })();
+    </script>
+    <script src="/firebase-config.js"></script>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>

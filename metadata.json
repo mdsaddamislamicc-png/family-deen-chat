@@ -1,0 +1,11 @@
+{
+  "name": "Family Deen Chat",
+  "description": "A private, peaceful green-and-white Islamic family messaging application for the Saddam Family with 3-button chat request controls and 5-second live video identity verification.",
+  "requestFramePermissions": [
+    "camera",
+    "microphone"
+  ],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
