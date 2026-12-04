@@ -920,7 +920,7 @@ public class KeepAliveForegroundService extends Service {
             int cut = -1;
             for (int i = maxLen; i >= Math.max(0, maxLen - 500); i--) {
                 char c = remaining.charAt(i);
-                if (c == '।' || c == '.' || c == '?' || c == '!' || c == '\n' || c == ' ') {
+                if (c == '\\u0964' || c == '.' || c == '?' || c == '!' || c == '\\n' || c == ' ') {
                     cut = i + 1;
                     break;
                 }
