@@ -56,13 +56,16 @@ import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.content.pm.ServiceInfo;
 import android.media.AudioAttributes;
+import android.media.AudioDeviceInfo;
 import android.media.AudioFocusRequest;
 import android.media.AudioManager;
 import android.media.MediaMetadata;
 import android.media.MediaPlayer;
 import android.media.PlaybackParams;
+import android.media.RingtoneManager;
 import android.media.session.MediaSession;
 import android.media.session.PlaybackState;
+import android.net.Uri;
 import android.net.wifi.WifiManager;
 import android.os.Build;
 import android.os.Bundle;
@@ -70,6 +73,9 @@ import android.os.Handler;
 import android.os.IBinder;
 import android.os.Looper;
 import android.os.PowerManager;
+import android.os.VibrationEffect;
+import android.os.Vibrator;
+import android.os.VibratorManager;
 import android.speech.tts.TextToSpeech;
 import android.speech.tts.UtteranceProgressListener;
 import androidx.annotation.Nullable;
@@ -92,6 +98,7 @@ public class KeepAliveForegroundService extends Service {
     public static final String ACTION_STOP = "${APP_PACKAGE}.ACTION_KEEP_ALIVE_STOP";
     public static final String ACTION_START_TTS_KEEPALIVE = "${APP_PACKAGE}.ACTION_START_TTS_KEEPALIVE";
     public static final String ACTION_STOP_TTS_KEEPALIVE = "${APP_PACKAGE}.ACTION_STOP_TTS_KEEPALIVE";
+    public static final String ACTION_SET_CALL_AUDIO_ROUTE = "${APP_PACKAGE}.ACTION_SET_CALL_AUDIO_ROUTE";
 
     public static final String ACTION_PLAY_PLAYLIST = "${APP_PACKAGE}.ACTION_PLAY_PLAYLIST";
     public static final String ACTION_PAUSE_PLAYLIST = "${APP_PACKAGE}.ACTION_PAUSE_PLAYLIST";
@@ -109,11 +116,14 @@ public class KeepAliveForegroundService extends Service {
     public static final String EXTRA_SUBTITLE = "subtitle";
     public static final String EXTRA_CALL_TYPE = "callType";
     public static final String EXTRA_RINGING = "ringing";
+    public static final String EXTRA_INCOMING_RINGING = "incomingRinging";
+    public static final String EXTRA_SPEAKER = "speaker";
     public static final String EXTRA_AYAH_INDEX = "ayahIndex";
     public static final String EXTRA_RATE = "rate";
     public static final String EXTRA_LOOP_MODE = "loopMode";
 
     private static final String CHANNEL_ID = "family_deen_background_session";
+    private static final String INCOMING_CALL_CHANNEL_ID = "family_deen_incoming_call_v2";
     private static final int NOTIFICATION_ID = 41088;
     private static final String PLAYLIST_CACHE_FILE = "quran_playlist_queue.json";
 
@@ -288,10 +298,17 @@ public class KeepAliveForegroundService extends Service {
 
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private PowerManager.WakeLock partialWakeLock;
+    private PowerManager.WakeLock screenWakeLock;
     private WifiManager.WifiLock wifiLock;
     private AudioManager audioManager;
     private AudioFocusRequest audioFocusRequest;
     private boolean hasAudioFocus = false;
+
+    // Dedicated incoming call ringtone + vibrator (strictly isolated from Quran mediaPlayer)
+    private MediaPlayer callRingtonePlayer;
+    private boolean callRingtonePlaying = false;
+    private Vibrator callVibrator;
+    private boolean callVibrating = false;
 
     private MediaPlayer mediaPlayer;
     private boolean mediaPlayerPrepared = false;
@@ -338,12 +355,21 @@ public class KeepAliveForegroundService extends Service {
 
         if (ACTION_STOP.equals(action)) {
             manualSessionActive = false;
+            stopIncomingCallRingtoneAndVibration();
+            releaseScreenWakeLock();
+            clearCallAudioRoute();
             if (!playlistActive && !ttsKeepAliveActive) {
                 releaseLocksAndAudioFocus();
                 stopForegroundCompat();
                 stopSelf();
                 return START_NOT_STICKY;
             }
+            return START_STICKY;
+        }
+
+        if (ACTION_SET_CALL_AUDIO_ROUTE.equals(action) && intent != null) {
+            boolean speaker = intent.getBooleanExtra(EXTRA_SPEAKER, false);
+            applyCallAudioRoute(speaker, true);
             return START_STICKY;
         }
 
@@ -494,16 +520,35 @@ public class KeepAliveForegroundService extends Service {
             ? intent.getStringExtra(EXTRA_CALL_TYPE)
             : "voice";
         boolean ringing = intent != null && intent.getBooleanExtra(EXTRA_RINGING, false);
+        boolean incomingRinging = intent != null && intent.getBooleanExtra(EXTRA_INCOMING_RINGING, false);
+        boolean defaultSpeaker = "video".equals(callType);
+        boolean speaker = intent != null ? intent.getBooleanExtra(EXTRA_SPEAKER, defaultSpeaker) : defaultSpeaker;
 
         acquireLocks();
         configureAudioFocus(mode, ringing);
-        Notification notification = buildOngoingNotification(mode, title, subtitle, false, false);
-        startForegroundCompat(notification, mode, callType);
+
+        if ("call".equals(mode) && incomingRinging) {
+            acquireScreenWakeLock();
+            startIncomingCallRingtoneAndVibration();
+            Notification callNotif = buildIncomingCallNotification(title, subtitle, callType);
+            startForegroundCompat(callNotif, mode, callType);
+        } else {
+            stopIncomingCallRingtoneAndVibration();
+            releaseScreenWakeLock();
+            if ("call".equals(mode)) {
+                applyCallAudioRoute(speaker, false);
+            }
+            Notification notification = buildOngoingNotification(mode, title, subtitle, false, false);
+            startForegroundCompat(notification, mode, callType);
+        }
         return START_STICKY;
     }
 
     @Override
     public void onDestroy() {
+        stopIncomingCallRingtoneAndVibration();
+        releaseScreenWakeLock();
+        clearCallAudioRoute();
         stopActiveTrackEngines();
         releaseMediaSession();
         shutdownTtsEngine();
@@ -1131,6 +1176,266 @@ public class KeepAliveForegroundService extends Service {
                 channel.setSound(null, null);
                 nm.createNotificationChannel(channel);
             }
+            if (nm != null && nm.getNotificationChannel(INCOMING_CALL_CHANNEL_ID) == null) {
+                NotificationChannel callChannel = new NotificationChannel(
+                    INCOMING_CALL_CHANNEL_ID,
+                    "Incoming Voice & Video Calls",
+                    NotificationManager.IMPORTANCE_HIGH
+                );
+                callChannel.setDescription("Full-screen high-priority alerts for incoming family calls on lock screen.");
+                callChannel.setLockscreenVisibility(Notification.VISIBILITY_PUBLIC);
+                callChannel.enableLights(true);
+                callChannel.enableVibration(false);
+                callChannel.setSound(null, null);
+                callChannel.setShowBadge(true);
+                nm.createNotificationChannel(callChannel);
+            }
+        }
+    }
+
+    private Notification buildIncomingCallNotification(String title, String subtitle, String callType) {
+        Intent launchIntent = new Intent(this, MainActivity.class);
+        launchIntent.addFlags(
+            Intent.FLAG_ACTIVITY_NEW_TASK
+                | Intent.FLAG_ACTIVITY_SINGLE_TOP
+                | Intent.FLAG_ACTIVITY_CLEAR_TOP
+                | Intent.FLAG_ACTIVITY_REORDER_TO_FRONT
+        );
+        int piFlags = PendingIntent.FLAG_UPDATE_CURRENT;
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            piFlags |= PendingIntent.FLAG_IMMUTABLE;
+        }
+        PendingIntent pendingIntent = PendingIntent.getActivity(this, 41089, launchIntent, piFlags);
+
+        int iconRes = getApplicationInfo().icon;
+        if (iconRes == 0) {
+            iconRes = android.R.drawable.sym_call_incoming;
+        }
+
+        String displaySub = subtitle != null && !subtitle.trim().isEmpty()
+            ? subtitle
+            : ("video".equals(callType) ? "Incoming Video Call - Tap to answer" : "Incoming Voice Call - Tap to answer");
+
+        return new NotificationCompat.Builder(this, INCOMING_CALL_CHANNEL_ID)
+            .setSmallIcon(iconRes)
+            .setContentTitle(title)
+            .setContentText(displaySub)
+            .setContentIntent(pendingIntent)
+            .setFullScreenIntent(pendingIntent, true)
+            .setOngoing(true)
+            .setAutoCancel(false)
+            .setSilent(true)
+            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+            .setCategory(NotificationCompat.CATEGORY_CALL)
+            .setPriority(NotificationCompat.PRIORITY_MAX)
+            .addAction(android.R.drawable.ic_menu_call, "Open Call", pendingIntent)
+            .build();
+    }
+
+    @SuppressWarnings("deprecation")
+    private void acquireScreenWakeLock() {
+        try {
+            PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
+            if (pm == null) return;
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.KITKAT_WATCH && pm.isInteractive()) {
+                return;
+            }
+            if (screenWakeLock == null) {
+                screenWakeLock = pm.newWakeLock(
+                    PowerManager.FULL_WAKE_LOCK
+                        | PowerManager.ACQUIRE_CAUSES_WAKEUP
+                        | PowerManager.ON_AFTER_RELEASE,
+                    "${APP_PACKAGE}:IncomingCallScreenWake"
+                );
+                screenWakeLock.setReferenceCounted(false);
+            }
+            if (!screenWakeLock.isHeld()) {
+                screenWakeLock.acquire(48_000L);
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private void releaseScreenWakeLock() {
+        try {
+            if (screenWakeLock != null && screenWakeLock.isHeld()) {
+                screenWakeLock.release();
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private void startIncomingCallRingtoneAndVibration() {
+        int ringerMode = AudioManager.RINGER_MODE_NORMAL;
+        try {
+            if (audioManager != null) {
+                ringerMode = audioManager.getRingerMode();
+            }
+        } catch (Throwable ignored) {
+        }
+
+        // Start looping native system ringtone only in NORMAL ringer mode
+        if (ringerMode == AudioManager.RINGER_MODE_NORMAL && !callRingtonePlaying) {
+            try {
+                Uri ringUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE);
+                if (ringUri == null) {
+                    ringUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION);
+                }
+                if (ringUri != null) {
+                    if (callRingtonePlayer != null) {
+                        try {
+                            callRingtonePlayer.stop();
+                            callRingtonePlayer.release();
+                        } catch (Throwable ignored) {
+                        }
+                        callRingtonePlayer = null;
+                    }
+                    MediaPlayer mp = new MediaPlayer();
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+                        mp.setAudioAttributes(
+                            new AudioAttributes.Builder()
+                                .setUsage(AudioAttributes.USAGE_NOTIFICATION_RINGTONE)
+                                .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                                .build()
+                        );
+                    } else {
+                        @SuppressWarnings("deprecation")
+                        int streamType = AudioManager.STREAM_RING;
+                        mp.setAudioStreamType(streamType);
+                    }
+                    mp.setDataSource(getApplicationContext(), ringUri);
+                    mp.setLooping(true);
+                    mp.prepare();
+                    mp.start();
+                    callRingtonePlayer = mp;
+                    callRingtonePlaying = true;
+                }
+            } catch (Throwable ignored) {
+                callRingtonePlaying = false;
+            }
+        }
+
+        // Start repeating WhatsApp-style vibration in NORMAL or VIBRATE ringer mode
+        if (ringerMode != AudioManager.RINGER_MODE_SILENT && !callVibrating) {
+            try {
+                if (callVibrator == null) {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                        VibratorManager vm = (VibratorManager) getSystemService(Context.VIBRATOR_MANAGER_SERVICE);
+                        if (vm != null) {
+                            callVibrator = vm.getDefaultVibrator();
+                        }
+                    } else {
+                        @SuppressWarnings("deprecation")
+                        Vibrator v = (Vibrator) getSystemService(Context.VIBRATOR_SERVICE);
+                        callVibrator = v;
+                    }
+                }
+                if (callVibrator != null && callVibrator.hasVibrator()) {
+                    long[] pattern = new long[]{0L, 800L, 1200L};
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                        AudioAttributes vibAttrs = new AudioAttributes.Builder()
+                            .setUsage(AudioAttributes.USAGE_NOTIFICATION_RINGTONE)
+                            .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                            .build();
+                        @SuppressWarnings("deprecation")
+                        VibrationEffect effect = VibrationEffect.createWaveform(pattern, 0);
+                        callVibrator.vibrate(effect, vibAttrs);
+                    } else {
+                        @SuppressWarnings("deprecation")
+                        int repeatIdx = 0;
+                        callVibrator.vibrate(pattern, repeatIdx);
+                    }
+                    callVibrating = true;
+                }
+            } catch (Throwable ignored) {
+                callVibrating = false;
+            }
+        }
+    }
+
+    private void stopIncomingCallRingtoneAndVibration() {
+        callRingtonePlaying = false;
+        if (callRingtonePlayer != null) {
+            try {
+                if (callRingtonePlayer.isPlaying()) {
+                    callRingtonePlayer.stop();
+                }
+            } catch (Throwable ignored) {
+            }
+            try {
+                callRingtonePlayer.release();
+            } catch (Throwable ignored) {
+            }
+            callRingtonePlayer = null;
+        }
+        callVibrating = false;
+        if (callVibrator != null) {
+            try {
+                callVibrator.cancel();
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
+    private void applyCallAudioRoute(boolean speaker, boolean forceExplicit) {
+        if (audioManager == null) return;
+        try {
+            audioManager.setMode(AudioManager.MODE_IN_COMMUNICATION);
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                List<AudioDeviceInfo> devices = audioManager.getAvailableCommunicationDevices();
+                if (devices != null && !devices.isEmpty()) {
+                    // When not explicitly overridden, prefer connected Bluetooth / wired headset automatically
+                    if (!forceExplicit) {
+                        for (AudioDeviceInfo dev : devices) {
+                            int type = dev.getType();
+                            if (
+                                type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO
+                                    || type == AudioDeviceInfo.TYPE_BLE_HEADSET
+                                    || type == AudioDeviceInfo.TYPE_WIRED_HEADSET
+                                    || type == AudioDeviceInfo.TYPE_WIRED_HEADPHONES
+                                    || type == AudioDeviceInfo.TYPE_USB_HEADSET
+                            ) {
+                                audioManager.setCommunicationDevice(dev);
+                                return;
+                            }
+                        }
+                    }
+                    int desiredType = speaker
+                        ? AudioDeviceInfo.TYPE_BUILTIN_SPEAKER
+                        : AudioDeviceInfo.TYPE_BUILTIN_EARPIECE;
+                    for (AudioDeviceInfo dev : devices) {
+                        if (dev.getType() == desiredType) {
+                            audioManager.setCommunicationDevice(dev);
+                            return;
+                        }
+                    }
+                }
+            }
+            @SuppressWarnings("deprecation")
+            boolean hasBt = audioManager.isBluetoothScoOn() || audioManager.isWiredHeadsetOn();
+            if (!forceExplicit && hasBt) {
+                return;
+            }
+            @SuppressWarnings("deprecation")
+            boolean target = speaker;
+            audioManager.setSpeakerphoneOn(target);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private void clearCallAudioRoute() {
+        if (audioManager == null) return;
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                audioManager.clearCommunicationDevice();
+            }
+            @SuppressWarnings("deprecation")
+            boolean off = false;
+            audioManager.setSpeakerphoneOn(off);
+            if (!playlistActive && !ttsKeepAliveActive) {
+                audioManager.setMode(AudioManager.MODE_NORMAL);
+            }
+        } catch (Throwable ignored) {
         }
     }
 
@@ -1338,6 +1643,8 @@ public class KeepAliveForegroundService extends Service {
     }
 
     private void releaseLocksAndAudioFocus() {
+        stopIncomingCallRingtoneAndVibration();
+        releaseScreenWakeLock();
         try {
             if (partialWakeLock != null && partialWakeLock.isHeld()) {
                 partialWakeLock.release();
@@ -1352,6 +1659,12 @@ public class KeepAliveForegroundService extends Service {
         }
         try {
             if (audioManager != null) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    audioManager.clearCommunicationDevice();
+                }
+                @SuppressWarnings("deprecation")
+                boolean spkOff = false;
+                audioManager.setSpeakerphoneOn(spkOff);
                 audioManager.setMode(AudioManager.MODE_NORMAL);
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                     if (audioFocusRequest != null) {
@@ -1950,6 +2263,8 @@ import android.content.ContentValues;
 import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageManager;
+import android.media.AudioDeviceInfo;
+import android.media.AudioManager;
 import android.media.MediaScannerConnection;
 import android.net.Uri;
 import android.os.Build;
@@ -2052,8 +2367,12 @@ public class ScreenSecurityPlugin extends Plugin {
         String subtitle = call.getString("subtitle", "Active in background");
         String callType = call.getString("callType", "voice");
         boolean ringing = Boolean.TRUE.equals(call.getBoolean("ringing", false));
+        boolean incomingRinging = Boolean.TRUE.equals(call.getBoolean("incomingRinging", false));
+        boolean defaultSpeaker = "video".equals(callType);
+        boolean speaker = Boolean.TRUE.equals(call.getBoolean("speaker", defaultSpeaker));
 
         boolean isCall = "call".equals(mode);
+        boolean serviceStarted = false;
         Activity activity = getActivity();
         if (activity instanceof MainActivity) {
             ((MainActivity) activity).setKeepWebViewAliveState(active, isCall);
@@ -2070,7 +2389,10 @@ public class ScreenSecurityPlugin extends Plugin {
                     serviceIntent.putExtra(KeepAliveForegroundService.EXTRA_SUBTITLE, subtitle);
                     serviceIntent.putExtra(KeepAliveForegroundService.EXTRA_CALL_TYPE, callType);
                     serviceIntent.putExtra(KeepAliveForegroundService.EXTRA_RINGING, ringing);
+                    serviceIntent.putExtra(KeepAliveForegroundService.EXTRA_INCOMING_RINGING, incomingRinging);
+                    serviceIntent.putExtra(KeepAliveForegroundService.EXTRA_SPEAKER, speaker);
                     ContextCompat.startForegroundService(ctx, serviceIntent);
+                    serviceStarted = true;
                 } else {
                     serviceIntent.setAction(KeepAliveForegroundService.ACTION_STOP);
                     ctx.startService(serviceIntent);
@@ -2082,6 +2404,51 @@ public class ScreenSecurityPlugin extends Plugin {
 
         JSObject result = new JSObject();
         result.put("active", active);
+        result.put("nativeRingtoneActive", active && isCall && incomingRinging && serviceStarted);
+        call.resolve(result);
+    }
+
+    @PluginMethod
+    public void setCallAudioRoute(PluginCall call) {
+        boolean speaker = Boolean.TRUE.equals(call.getBoolean("speaker", false));
+        boolean applied = false;
+        Context ctx = getContext();
+        if (ctx != null) {
+            try {
+                AudioManager am = (AudioManager) ctx.getSystemService(Context.AUDIO_SERVICE);
+                if (am != null) {
+                    am.setMode(AudioManager.MODE_IN_COMMUNICATION);
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                        List<AudioDeviceInfo> devices = am.getAvailableCommunicationDevices();
+                        int desiredType = speaker
+                            ? AudioDeviceInfo.TYPE_BUILTIN_SPEAKER
+                            : AudioDeviceInfo.TYPE_BUILTIN_EARPIECE;
+                        if (devices != null) {
+                            for (AudioDeviceInfo dev : devices) {
+                                if (dev.getType() == desiredType) {
+                                    applied = am.setCommunicationDevice(dev);
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if (!applied) {
+                        @SuppressWarnings("deprecation")
+                        boolean target = speaker;
+                        am.setSpeakerphoneOn(target);
+                        applied = true;
+                    }
+                }
+                Intent routeIntent = new Intent(ctx, KeepAliveForegroundService.class);
+                routeIntent.setAction(KeepAliveForegroundService.ACTION_SET_CALL_AUDIO_ROUTE);
+                routeIntent.putExtra(KeepAliveForegroundService.EXTRA_SPEAKER, speaker);
+                ctx.startService(routeIntent);
+            } catch (Throwable ignored) {
+            }
+        }
+        JSObject result = new JSObject();
+        result.put("speaker", speaker);
+        result.put("applied", applied);
         call.resolve(result);
     }
 
@@ -2543,6 +2910,11 @@ public class MainActivity extends BridgeActivity {
                             | WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON
                     );
                 }
+                if (showOnLock) {
+                    getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+                } else {
+                    getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+                }
             } catch (Throwable ignored) {
             }
         });
@@ -2832,6 +3204,11 @@ class MainActivity : BridgeActivity() {
                         WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED or
                             WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON
                     )
+                }
+                if (showOnLock) {
+                    window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                } else {
+                    window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
                 }
             } catch (_: Throwable) {
             }

@@ -227,10 +227,18 @@ import {
 import {
   acquireCallMediaStream,
   ActiveCallSession,
+  CALL_INBOX_SIGNAL_EVENT,
+  CALL_SIGNAL_POLL_INTERVAL_MS,
   CallKind,
+  CallPhase,
+  CallsTableStatus,
+  classifyCallsTableError,
   formatMissedCallBubble,
   IncomingCallInvitePayload,
+  isCallsTableMissing,
+  markCallsTableMissing,
   parseCallHistoryContent,
+  sendRealtimeBroadcastReliable,
   stopMediaStream,
   WaitingCallSession,
 } from './lib/webrtcCall';
@@ -1244,6 +1252,7 @@ export default function App() {
   const polledCallIdsRef = useRef<Set<string>>(new Set());
   const dismissedCallIdsRef = useRef<Set<string>>(new Set());
   const nativeFastPollRef = useRef<(() => Promise<void>) | null>(null);
+  const [callInboxRetryKey, setCallInboxRetryKey] = useState(0);
   const everVerifiedUidsRef = useRef<Set<string>>(
     new Set(
       initialBootstrap.currentUser?.verification_status === 'verified'
@@ -4120,23 +4129,98 @@ export default function App() {
     };
   }, [sessionUserId, updateOwnLastSeen, refreshPeerLastSeenHeartbeats]);
 
+  const rememberDismissedCallId = useCallback((callId: string) => {
+    if (!callId) return;
+    const set = dismissedCallIdsRef.current;
+    set.add(callId);
+    if (set.size > 200) {
+      const oldest = set.values().next().value;
+      if (oldest) set.delete(oldest);
+    }
+  }, []);
+
+  const sendOneShotCallRoomSignal = useCallback(
+    (
+      callId: string,
+      peerId: string | null | undefined,
+      event: string,
+      payload: Record<string, unknown>
+    ) => {
+      if (!callId) return;
+      const roomCh = supabase.channel(`call-room:${callId}`, {
+        config: { broadcast: { self: false } },
+      });
+      void sendRealtimeBroadcastReliable(
+        roomCh as unknown as Parameters<typeof sendRealtimeBroadcastReliable>[0],
+        event,
+        { callId, ...payload },
+        { isSubscribed: false, preferHttpAlso: true }
+      ).finally(() => {
+        window.setTimeout(() => {
+          void supabase.removeChannel(roomCh);
+        }, 400);
+      });
+
+      if (peerId) {
+        const peerInboxCh = supabase.channel(`call-inbox:${peerId}`, {
+          config: { broadcast: { self: false } },
+        });
+        void sendRealtimeBroadcastReliable(
+          peerInboxCh as unknown as Parameters<
+            typeof sendRealtimeBroadcastReliable
+          >[0],
+          'call_signal',
+          { callId, signalEvent: event, ...payload },
+          { isSubscribed: false, preferHttpAlso: true }
+        ).finally(() => {
+          window.setTimeout(() => {
+            void supabase.removeChannel(peerInboxCh);
+          }, 400);
+        });
+      }
+    },
+    []
+  );
+
   // Optional non-blocking sync helper for Supabase `calls` table (when present in DB schema)
   const syncCallsTableRow = useCallback(
     async (
-      mode: 'insert' | 'update',
+      mode: 'insert' | 'update' | 'expire_stale_for_caller',
       params: {
-        callId: string;
+        callId?: string;
         roomId?: string;
         callerId?: string;
         receiverId?: string;
+        callerName?: string | null;
+        callerAvatar?: string | null;
         callType?: CallKind;
-        status: 'ringing' | 'accepted' | 'rejected' | 'ended' | 'missed';
+        status?: CallsTableStatus;
       }
     ) => {
-      if (callsTableMissingRef.current || callsTableWriteUnsupportedRef.current) {
+      if (
+        callsTableMissingRef.current ||
+        isCallsTableMissing() ||
+        callsTableWriteUnsupportedRef.current
+      ) {
         return;
       }
       try {
+        if (mode === 'expire_stale_for_caller') {
+          if (!params.callerId) return;
+          const { error } = await supabase
+            .from('calls')
+            .update({ status: 'ended' })
+            .eq('caller_id', params.callerId)
+            .eq('status', 'ringing');
+          const kind = classifyCallsTableError(error);
+          if (kind === 'table_missing') {
+            callsTableMissingRef.current = true;
+            markCallsTableMissing();
+          }
+          return;
+        }
+
+        if (!params.callId || !params.status) return;
         const res =
           mode === 'insert'
             ? await supabase.from('calls').insert({
@@ -4144,6 +4228,8 @@ export default function App() {
                 room_id: params.roomId,
                 caller_id: params.callerId,
                 receiver_id: params.receiverId,
+                caller_name: params.callerName ?? null,
+                caller_avatar: params.callerAvatar ?? null,
                 call_type: params.callType ?? 'voice',
                 status: params.status,
               })
@@ -4152,27 +4238,34 @@ export default function App() {
                 .update({ status: params.status })
                 .eq('id', params.callId);
 
-        const err = res.error;
-        if (err) {
-          const msg = (err.message || '').toLowerCase();
-          if (
-            err.code === '42P01' ||
-            err.code === 'PGRST205' ||
-            msg.includes('could not find the table') ||
-            (msg.includes('relation') && msg.includes('does not exist'))
-          ) {
-            callsTableMissingRef.current = true;
-          } else if (
-            err.code === '42703' ||
-            err.code === 'PGRST204' ||
-            err.code === '22P02' ||
-            err.code === '42501'
-          ) {
+        const kind = classifyCallsTableError(res.error);
+        if (kind === 'table_missing') {
+          callsTableMissingRef.current = true;
+          markCallsTableMissing();
+        } else if (kind === 'column_or_rls') {
+          // Retry minimal insert without optional caller_name/caller_avatar before marking unsupported
+          if (mode === 'insert') {
+            const retry = await supabase.from('calls').insert({
+              id: params.callId,
+              room_id: params.roomId,
+              caller_id: params.callerId,
+              receiver_id: params.receiverId,
+              call_type: params.callType ?? 'voice',
+              status: params.status,
+            });
+            const retryKind = classifyCallsTableError(retry.error);
+            if (retryKind === 'table_missing') {
+              callsTableMissingRef.current = true;
+              markCallsTableMissing();
+            } else if (retryKind === 'column_or_rls') {
+              callsTableWriteUnsupportedRef.current = true;
+            }
+          } else {
             callsTableWriteUnsupportedRef.current = true;
           }
         }
       } catch {
-        // Non-fatal: WebRTC broadcast remains active
+        // Non-fatal: WebRTC broadcast + REST httpSend remain active
       }
     },
     []
@@ -4195,7 +4288,8 @@ export default function App() {
     }
 
     let disposed = false;
-    let inFlight = false;
+    let callPollInFlight = false;
+    let msgPollInFlight = false;
     const uid = sessionUserId;
 
     const triggerIncomingCallIfNew = (params: {
@@ -4267,115 +4361,130 @@ export default function App() {
           };
           waitingCallRef.current = nextWaiting;
           setWaitingCall(nextWaiting);
+          sendOneShotCallRoomSignal(params.callId, params.callerId, 'call_waiting', {
+            receiverId: uid,
+          });
         }
         return;
       }
 
       activeCallLocalStreamRef.current = null;
-      setActiveCallSession({
+      const nextSession: ActiveCallSession = {
         callId: params.callId,
         roomId: targetRoom,
         peer: callerProfile,
         callType: resolvedCallType,
         direction: 'incoming',
         phase: 'incoming_ringing',
-      });
+      };
+      activeCallSessionRef.current = nextSession;
+      setActiveCallSession(nextSession);
     };
 
-    const runFastNativePoll = async () => {
-      if (disposed || inFlight) return;
+    // 1.5-second fast incoming call detector (`public.calls` table + Realtime Presence `active_call`)
+    const runFastIncomingCallPoll = async () => {
+      if (disposed || callPollInFlight) return;
       if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
-      inFlight = true;
-
+      callPollInFlight = true;
       try {
-        // 1. Poll active incoming ringing calls (`calls` table, auto-skipped if table not created)
-        const callsPromise = !callsTableMissingRef.current
-          ? supabase
-              .from('calls')
-              .select('*')
-              .eq('receiver_id', uid)
-              .eq('status', 'ringing')
-              .order('created_at', { ascending: false })
-              .limit(3)
-          : Promise.resolve({ data: null, error: null });
+        if (!callsTableMissingRef.current && !isCallsTableMissing()) {
+          const callsRes = await supabase
+            .from('calls')
+            .select('id, room_id, caller_id, receiver_id, caller_name, caller_avatar, call_type, status, created_at')
+            .eq('receiver_id', uid)
+            .eq('status', 'ringing')
+            .order('created_at', { ascending: false })
+            .limit(3);
 
-        // 2. Poll latest 50 chat messages involving current user (new arrivals + delivered/read double-ticks)
-        const msgsPromise = supabase
-          .from('messages')
-          .select('*')
-          .or(`sender_id.eq.${uid},receiver_id.eq.${uid}`)
-          .order('created_at', { ascending: false })
-          .limit(50);
+          if (disposed) return;
 
-        const [callsRes, msgsRes] = await Promise.all([
-          callsPromise,
-          msgsPromise,
-        ]);
-
-        if (disposed) return;
-
-        // Process `calls` table results
-        if (callsRes.error) {
-          const msg = (callsRes.error.message || '').toLowerCase();
-          if (
-            callsRes.error.code === '42P01' ||
-            callsRes.error.code === 'PGRST205' ||
-            callsRes.error.code === '42703' ||
-            callsRes.error.code === 'PGRST204' ||
-            msg.includes('could not find the table') ||
-            msg.includes('does not exist')
-          ) {
-            callsTableMissingRef.current = true;
-          }
-        } else if (Array.isArray(callsRes.data)) {
-          const nowMs = Date.now();
-          const activeRingingIds = new Set<string>();
-          for (const raw of callsRes.data as Array<Record<string, unknown>>) {
-            const callId = String(raw.call_id ?? raw.id ?? '').trim();
-            const callerId = String(raw.caller_id ?? raw.sender_id ?? '').trim();
-            if (!callId || !callerId) continue;
-            const createdIso =
-              typeof raw.created_at === 'string' ? raw.created_at : null;
-            const createdMs = createdIso ? new Date(createdIso).getTime() : nowMs;
-            if (Number.isFinite(createdMs) && nowMs - createdMs > 90_000) {
-              continue; // Ignore stale abandoned ringing rows
+          if (callsRes.error) {
+            const kind = classifyCallsTableError(callsRes.error);
+            if (kind === 'table_missing') {
+              callsTableMissingRef.current = true;
+              markCallsTableMissing();
+            } else if (kind === 'column_or_rls') {
+              // Fallback select('*') if caller_name/caller_avatar columns are absent on custom schema
+              const retryRes = await supabase
+                .from('calls')
+                .select('*')
+                .eq('receiver_id', uid)
+                .eq('status', 'ringing')
+                .order('created_at', { ascending: false })
+                .limit(3);
+              if (retryRes.error) {
+                const retryKind = classifyCallsTableError(retryRes.error);
+                if (retryKind === 'table_missing' || retryKind === 'column_or_rls') {
+                  callsTableMissingRef.current = true;
+                  markCallsTableMissing();
+                }
+              } else if (Array.isArray(retryRes.data)) {
+                const nowMs = Date.now();
+                for (const raw of retryRes.data as Array<Record<string, unknown>>) {
+                  const callId = String(raw.call_id ?? raw.id ?? '').trim();
+                  const callerId = String(raw.caller_id ?? raw.sender_id ?? '').trim();
+                  if (!callId || !callerId) continue;
+                  const createdIso = typeof raw.created_at === 'string' ? raw.created_at : null;
+                  const createdMs = createdIso ? new Date(createdIso).getTime() : nowMs;
+                  if (Number.isFinite(createdMs) && nowMs - createdMs > 65_000) continue;
+                  triggerIncomingCallIfNew({
+                    callId,
+                    callerId,
+                    roomId: typeof raw.room_id === 'string' ? raw.room_id : null,
+                    callType: typeof raw.call_type === 'string' ? raw.call_type : 'video',
+                    fromCallsTable: true,
+                  });
+                }
+              }
             }
-            activeRingingIds.add(callId);
-            triggerIncomingCallIfNew({
-              callId,
-              callerId,
-              roomId: typeof raw.room_id === 'string' ? raw.room_id : null,
-              callType:
-                typeof raw.call_type === 'string'
-                  ? raw.call_type
-                  : typeof raw.type === 'string'
-                    ? raw.type
-                    : 'video',
-              callerName:
-                typeof raw.caller_name === 'string' ? raw.caller_name : null,
-              callerAvatar:
-                typeof raw.caller_avatar === 'string'
-                  ? raw.caller_avatar
-                  : null,
-              fromCallsTable: true,
-            });
-          }
+          } else if (Array.isArray(callsRes.data)) {
+            const nowMs = Date.now();
+            const activeRingingIds = new Set<string>();
+            for (const raw of callsRes.data as Array<Record<string, unknown>>) {
+              const callId = String(raw.id ?? '').trim();
+              const callerId = String(raw.caller_id ?? '').trim();
+              if (!callId || !callerId) continue;
+              const createdIso =
+                typeof raw.created_at === 'string' ? raw.created_at : null;
+              const createdMs = createdIso ? new Date(createdIso).getTime() : nowMs;
+              if (Number.isFinite(createdMs) && nowMs - createdMs > 65_000) {
+                continue; // Ignore stale abandoned ringing rows
+              }
+              activeRingingIds.add(callId);
+              triggerIncomingCallIfNew({
+                callId,
+                callerId,
+                roomId: typeof raw.room_id === 'string' ? raw.room_id : null,
+                callType:
+                  typeof raw.call_type === 'string' ? raw.call_type : 'video',
+                callerName:
+                  typeof raw.caller_name === 'string' ? raw.caller_name : null,
+                callerAvatar:
+                  typeof raw.caller_avatar === 'string'
+                    ? raw.caller_avatar
+                    : null,
+                fromCallsTable: true,
+              });
+            }
 
-          // If an incoming ringing call originated from `calls` polling and is no longer ringing, dismiss it
-          const currCall = activeCallSessionRef.current;
-          if (
-            currCall &&
-            currCall.phase === 'incoming_ringing' &&
-            polledCallIdsRef.current.has(currCall.callId) &&
-            !activeRingingIds.has(currCall.callId)
-          ) {
-            polledCallIdsRef.current.delete(currCall.callId);
-            dismissedCallIdsRef.current.add(currCall.callId);
-            activeCallLocalStreamRef.current = null;
-            setAutoAcceptCallId((prev) =>
-              prev === currCall.callId ? null : prev
-            );
-            setActiveCallSession(null);
+            // Dismiss ONLY if still strictly in `incoming_ringing` (never after user tapped Accept -> `connecting`/`connected`!)
+            const currCall = activeCallSessionRef.current;
+            if (
+              currCall &&
+              currCall.direction === 'incoming' &&
+              currCall.phase === 'incoming_ringing' &&
+              polledCallIdsRef.current.has(currCall.callId) &&
+              !activeRingingIds.has(currCall.callId)
+            ) {
+              polledCallIdsRef.current.delete(currCall.callId);
+              rememberDismissedCallId(currCall.callId);
+              activeCallLocalStreamRef.current = null;
+              activeCallSessionRef.current = null;
+              setAutoAcceptCallId((prev) =>
+                prev === currCall.callId ? null : prev
+              );
+              setActiveCallSession(null);
+            }
           }
         }
 
@@ -4402,7 +4511,7 @@ export default function App() {
                 const startedMs = ac.startedAt
                   ? new Date(ac.startedAt).getTime()
                   : nowMs;
-                if (!Number.isFinite(startedMs) || nowMs - startedMs <= 75_000) {
+                if (!Number.isFinite(startedMs) || nowMs - startedMs <= 60_000) {
                   triggerIncomingCallIfNew({
                     callId: ac.callId,
                     callerId: ac.callerId,
@@ -4413,6 +4522,28 @@ export default function App() {
             }
           }
         }
+      } catch {
+        // Non-fatal: retry automatically on next 1.5s tick
+      } finally {
+        callPollInFlight = false;
+      }
+    };
+
+    const runFastMessagePoll = async () => {
+      if (disposed || msgPollInFlight) return;
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+      msgPollInFlight = true;
+
+      try {
+        // Poll latest 50 chat messages involving current user (new arrivals + delivered/read double-ticks)
+        const msgsRes = await supabase
+          .from('messages')
+          .select('*')
+          .or(`sender_id.eq.${uid},receiver_id.eq.${uid}`)
+          .order('created_at', { ascending: false })
+          .limit(50);
+
+        if (disposed) return;
 
         // Process latest chat messages & delivery/read double-ticks
         if (!msgsRes.error && Array.isArray(msgsRes.data)) {
@@ -4571,19 +4702,63 @@ export default function App() {
       } catch {
         // Non-fatal: retry automatically on next 2.5s tick
       } finally {
-        inFlight = false;
+        msgPollInFlight = false;
       }
     };
 
-    nativeFastPollRef.current = runFastNativePoll;
-    const intervalId = window.setInterval(() => {
-      void runFastNativePoll();
+    const runCombinedNativePoll = async () => {
+      await Promise.all([runFastIncomingCallPoll(), runFastMessagePoll()]);
+    };
+
+    nativeFastPollRef.current = runCombinedNativePoll;
+    void runFastIncomingCallPoll();
+    const callIntervalId = window.setInterval(() => {
+      void runFastIncomingCallPoll();
+    }, CALL_SIGNAL_POLL_INTERVAL_MS);
+    const msgIntervalId = window.setInterval(() => {
+      void runFastMessagePoll();
     }, 2500);
+
+    // Optional instant postgres_changes channel for `public.calls` inserts (no-op if table not created)
+    const callsDbChannel = !callsTableMissingRef.current && !isCallsTableMissing()
+      ? supabase
+          .channel(`calls-db:${uid}`)
+          .on(
+            'postgres_changes',
+            {
+              event: 'INSERT',
+              schema: 'public',
+              table: 'calls',
+              filter: `receiver_id=eq.${uid}`,
+            },
+            (payload) => {
+              const raw = (payload.new || {}) as Record<string, unknown>;
+              if (String(raw.status || '') !== 'ringing') return;
+              const callId = String(raw.id ?? '').trim();
+              const callerId = String(raw.caller_id ?? '').trim();
+              if (!callId || !callerId) return;
+              triggerIncomingCallIfNew({
+                callId,
+                callerId,
+                roomId: typeof raw.room_id === 'string' ? raw.room_id : null,
+                callType: typeof raw.call_type === 'string' ? raw.call_type : 'video',
+                callerName: typeof raw.caller_name === 'string' ? raw.caller_name : null,
+                callerAvatar: typeof raw.caller_avatar === 'string' ? raw.caller_avatar : null,
+                fromCallsTable: true,
+              });
+            }
+          )
+          .subscribe()
+      : null;
 
     return () => {
       disposed = true;
       nativeFastPollRef.current = null;
-      window.clearInterval(intervalId);
+      window.clearInterval(callIntervalId);
+      window.clearInterval(msgIntervalId);
+      if (callsDbChannel) {
+        void supabase.removeChannel(callsDbChannel);
+      }
     };
   }, [
     sessionUserId,
@@ -4591,6 +4766,8 @@ export default function App() {
     isNativePollingGateLocked,
     markMessagesDelivered,
     markMessagesReadByIds,
+    rememberDismissedCallId,
+    sendOneShotCallRoomSignal,
   ]);
 
   // Mirror active call state into existing presence payload for Super Admin Live Now indicator (read-only)
@@ -4964,6 +5141,8 @@ export default function App() {
       return;
     }
 
+    let disposed = false;
+    let resubscribeTimer: number | null = null;
     const uid = currentUser.id;
     const inboxChannel = supabase.channel(`call-inbox:${uid}`, {
       config: { broadcast: { self: false } },
@@ -4974,6 +5153,17 @@ export default function App() {
         const data = payload as Partial<IncomingCallInvitePayload> | null;
         if (!data?.callId || !data?.callerId || data.callerId === uid) return;
         if (emergencyKillSwitchRef.current) {
+          return;
+        }
+        // Prevent late delayed re-broadcasts from resurrecting already-ended/declined calls!
+        if (dismissedCallIdsRef.current.has(data.callId)) {
+          return;
+        }
+        if (
+          typeof data.sentAt === 'number' &&
+          Number.isFinite(data.sentAt) &&
+          Date.now() - data.sentAt > 65_000
+        ) {
           return;
         }
 
@@ -5008,21 +5198,8 @@ export default function App() {
           callerProfile.is_permanently_blocked
         ) {
           if (existingCall && existingCall.callId !== data.callId) {
-            const busyCh = supabase.channel(`call-room:${targetRoom}`);
-            busyCh.subscribe((status) => {
-              if (status === 'SUBSCRIBED') {
-                void busyCh
-                  .send({
-                    type: 'broadcast',
-                    event: 'busy',
-                    payload: { callId: data.callId, receiverId: uid },
-                  })
-                  .finally(() => {
-                    window.setTimeout(() => {
-                      void supabase.removeChannel(busyCh);
-                    }, 500);
-                  });
-              }
+            sendOneShotCallRoomSignal(data.callId, data.callerId, 'busy', {
+              receiverId: uid,
             });
           }
           return;
@@ -5040,21 +5217,8 @@ export default function App() {
 
           if (currentWaiting) {
             // A 3rd caller arrived while waiting slot is already occupied -> reply busy immediately
-            const busyCh = supabase.channel(`call-room:${targetRoom}`);
-            busyCh.subscribe((status) => {
-              if (status === 'SUBSCRIBED') {
-                void busyCh
-                  .send({
-                    type: 'broadcast',
-                    event: 'busy',
-                    payload: { callId: data.callId, receiverId: uid },
-                  })
-                  .finally(() => {
-                    window.setTimeout(() => {
-                      void supabase.removeChannel(busyCh);
-                    }, 500);
-                  });
-              }
+            sendOneShotCallRoomSignal(data.callId, data.callerId, 'busy', {
+              receiverId: uid,
             });
             return;
           }
@@ -5070,39 +5234,37 @@ export default function App() {
           waitingCallRef.current = nextWaiting;
           setWaitingCall(nextWaiting);
 
-          const waitCh = supabase.channel(`call-room:${targetRoom}`);
-          waitCh.subscribe((status) => {
-            if (status === 'SUBSCRIBED') {
-              void waitCh
-                .send({
-                  type: 'broadcast',
-                  event: 'call_waiting',
-                  payload: { callId: data.callId, receiverId: uid },
-                })
-                .finally(() => {
-                  window.setTimeout(() => {
-                    void supabase.removeChannel(waitCh);
-                  }, 500);
-                });
-            }
+          sendOneShotCallRoomSignal(data.callId, data.callerId, 'call_waiting', {
+            receiverId: uid,
           });
           return;
         }
 
         activeCallLocalStreamRef.current = null;
-        setActiveCallSession({
+        const nextSession: ActiveCallSession = {
           callId: data.callId,
           roomId: targetRoom,
           peer: callerProfile,
           callType: data.callType === 'voice' ? 'voice' : 'video',
           direction: 'incoming',
           phase: 'incoming_ringing',
-        });
+        };
+        activeCallSessionRef.current = nextSession;
+        setActiveCallSession(nextSession);
+      })
+      .on('broadcast', { event: 'call_signal' }, ({ payload }) => {
+        const data = payload as Record<string, unknown> | null;
+        if (!data || typeof data.callId !== 'string') return;
+        if (typeof window !== 'undefined') {
+          window.dispatchEvent(
+            new CustomEvent(CALL_INBOX_SIGNAL_EVENT, { detail: data })
+          );
+        }
       })
       .on('broadcast', { event: 'cancel_call' }, ({ payload }) => {
         const data = payload as { callId?: string; reason?: string } | null;
         if (!data?.callId) return;
-        dismissedCallIdsRef.current.add(data.callId);
+        rememberDismissedCallId(data.callId);
         polledCallIdsRef.current.delete(data.callId);
         void dismissCallNotificationInSw(data.callId);
 
@@ -5129,6 +5291,7 @@ export default function App() {
         ) {
           const missedCallerId = curr.peer.id;
           activeCallLocalStreamRef.current = null;
+          activeCallSessionRef.current = null;
           setAutoAcceptCallId((prev) => (prev === data.callId ? null : prev));
           setActiveCallSession(null);
           if (data.reason === 'missed') {
@@ -5142,15 +5305,40 @@ export default function App() {
         }
       })
       .subscribe((status) => {
-        if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT') {
+        if (disposed) return;
+        if (
+          status === 'CHANNEL_ERROR' ||
+          status === 'TIMED_OUT' ||
+          status === 'CLOSED'
+        ) {
           void reconnectSupabaseRealtime();
+          if (resubscribeTimer === null) {
+            resubscribeTimer = window.setTimeout(() => {
+              resubscribeTimer = null;
+              if (!disposed) {
+                setCallInboxRetryKey((k) => k + 1);
+              }
+            }, 2200);
+          }
         }
       });
 
     return () => {
+      disposed = true;
+      if (resubscribeTimer !== null) {
+        window.clearTimeout(resubscribeTimer);
+      }
       void supabase.removeChannel(inboxChannel);
     };
-  }, [currentUser?.id, isVerifiedForPresence, schemaMissing, showToast]);
+  }, [
+    currentUser?.id,
+    isVerifiedForPresence,
+    schemaMissing,
+    showToast,
+    callInboxRetryKey,
+    rememberDismissedCallId,
+    sendOneShotCallRoomSignal,
+  ]);
 
   // Persist activeTab & activeChatPeerId in sessionStorage + URL (?chat=) so Android Gallery/Camera return restores exact chat
   useEffect(() => {
@@ -5184,7 +5372,7 @@ export default function App() {
     (senderId: string, callId: string) => {
       const uid = currentUserRef.current?.id;
       if (!callId) return;
-      dismissedCallIdsRef.current.add(callId);
+      rememberDismissedCallId(callId);
       polledCallIdsRef.current.delete(callId);
       void syncCallsTableRow('update', { callId, status: 'rejected' });
       void dismissCallNotificationInSw(callId);
@@ -5193,34 +5381,18 @@ export default function App() {
       if (curr && curr.callId === callId) {
         stopMediaStream(activeCallLocalStreamRef.current);
         activeCallLocalStreamRef.current = null;
+        activeCallSessionRef.current = null;
         setAutoAcceptCallId((prev) => (prev === callId ? null : prev));
         setActiveCallSession(null);
       }
 
       if (!uid || !senderId) return;
-      const roomId = getChatRoomId(senderId, uid);
-      const rejectChannel = supabase.channel(`call-room:${roomId}`);
-      rejectChannel.subscribe((status) => {
-        if (status === 'SUBSCRIBED') {
-          void rejectChannel
-            .send({
-              type: 'broadcast',
-              event: 'reject',
-              payload: {
-                callId,
-                receiverId: uid,
-                reason: 'declined',
-              },
-            })
-            .finally(() => {
-              window.setTimeout(() => {
-                void supabase.removeChannel(rejectChannel);
-              }, 600);
-            });
-        }
+      sendOneShotCallRoomSignal(callId, senderId, 'reject', {
+        receiverId: uid,
+        reason: 'declined',
       });
     },
-    [syncCallsTableRow]
+    [rememberDismissedCallId, sendOneShotCallRoomSignal, syncCallsTableRow]
   );
 
   const activateIncomingCallFromNotification = useCallback(
@@ -10321,6 +10493,9 @@ export default function App() {
 
     waitingCallRef.current = null;
     setWaitingCall(null);
+    rememberDismissedCallId(target.callId);
+    polledCallIdsRef.current.delete(target.callId);
+    void syncCallsTableRow('update', { callId: target.callId, status: 'rejected' });
     void dismissCallNotificationInSw(target.callId);
     void handleRecordCallHistory(
       target.peer.id,
@@ -10328,28 +10503,17 @@ export default function App() {
     );
 
     if (!uid) return;
-    const rejectCh = supabase.channel(`call-room:${target.roomId}`);
-    rejectCh.subscribe((status) => {
-      if (status === 'SUBSCRIBED') {
-        void rejectCh
-          .send({
-            type: 'broadcast',
-            event: 'reject',
-            payload: {
-              callId: target.callId,
-              receiverId: uid,
-              reason: 'busy',
-              historyRecorded: true,
-            },
-          })
-          .finally(() => {
-            window.setTimeout(() => {
-              void supabase.removeChannel(rejectCh);
-            }, 600);
-          });
-      }
+    sendOneShotCallRoomSignal(target.callId, target.peer.id, 'reject', {
+      receiverId: uid,
+      reason: 'busy',
+      historyRecorded: true,
     });
-  }, [handleRecordCallHistory]);
+  }, [
+    handleRecordCallHistory,
+    rememberDismissedCallId,
+    sendOneShotCallRoomSignal,
+    syncCallsTableRow,
+  ]);
 
   const handleEndAndAcceptWaitingCall = useCallback(() => {
     const nextCall = waitingCallRef.current;
@@ -10421,29 +10585,41 @@ export default function App() {
       unlockCallRingtoneAudio();
 
       try {
+        // Ensure Realtime socket JWT is fresh before dialing repeat calls
+        if (!supabase.realtime.isConnected()) {
+          void reconnectSupabaseRealtime();
+        }
         const stream = await acquireCallMediaStream(callType, 'user');
         const callId = `call-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
         const roomId = getChatRoomId(currentUser.id, activePeer.id);
         activeCallLocalStreamRef.current = stream;
 
-        setActiveCallSession({
+        const nextSession: ActiveCallSession = {
           callId,
           roomId,
           peer: activePeer,
           callType,
           direction: 'outgoing',
           phase: 'outgoing_ringing',
-        });
+        };
+        activeCallSessionRef.current = nextSession;
+        setActiveCallSession(nextSession);
 
-        // Best-effort insert into `calls` table so mobile polling fallback can pick up ringing calls immediately
-        void syncCallsTableRow('insert', {
-          callId,
-          roomId,
+        // Expire any lingering old `ringing` rows from this caller first, then insert fresh call row for 1.5s polling
+        void syncCallsTableRow('expire_stale_for_caller', {
           callerId: currentUser.id,
-          receiverId: activePeer.id,
-          callType,
-          status: 'ringing',
-        });
+        }).then(() =>
+          syncCallsTableRow('insert', {
+            callId,
+            roomId,
+            callerId: currentUser.id,
+            receiverId: activePeer.id,
+            callerName: currentUser.full_name,
+            callerAvatar: currentUser.avatar_url,
+            callType,
+            status: 'ringing',
+          })
+        );
 
         // Also send high-priority lock-screen FCM push alert
         void triggerServerPushNotification({
@@ -15437,9 +15613,17 @@ export default function App() {
           waitingCall={waitingCall}
           onDeclineWaitingCall={handleDeclineWaitingCall}
           onEndAndAcceptWaitingCall={handleEndAndAcceptWaitingCall}
+          onPhaseChange={(updatedCallId: string, nextPhase: CallPhase) => {
+            const curr = activeCallSessionRef.current;
+            if (curr && curr.callId === updatedCallId && curr.phase !== nextPhase) {
+              const updated = { ...curr, phase: nextPhase };
+              activeCallSessionRef.current = updated;
+              setActiveCallSession(updated);
+            }
+          }}
           onClose={() => {
             const closingCallId = activeCallSession.callId;
-            dismissedCallIdsRef.current.add(closingCallId);
+            rememberDismissedCallId(closingCallId);
             polledCallIdsRef.current.delete(closingCallId);
             void syncCallsTableRow('update', {
               callId: closingCallId,
@@ -15451,6 +15635,8 @@ export default function App() {
             );
             stopMediaStream(activeCallLocalStreamRef.current);
             activeCallLocalStreamRef.current = null;
+            // Clear ref synchronously so immediate repeat/waiting calls never see a stale active session
+            activeCallSessionRef.current = null;
             setActiveCallSession(null);
 
             // If Call #1 ended naturally while a 2nd caller is still waiting, promote it smoothly

@@ -25,9 +25,11 @@ import {
 import {
   disableNativeSecureScreen,
   enableNativeSecureScreen,
+  isNativeAndroidApk,
   setNativeBackgroundSession,
+  setNativeCallAudioRoute,
 } from '../lib/capacitorBridge';
-import { FamilyProfile, supabase } from '../lib/supabase';
+import { FamilyProfile, reconnectSupabaseRealtime, supabase } from '../lib/supabase';
 import {
   acquireCallMediaStream,
   acquireCameraTrackForFacingMode,
@@ -37,14 +39,23 @@ import {
   applyNativeVideoTrackHint,
   AudioDeviceOption,
   buildCameraTrackConstraints,
+  buildIceCandidateKey,
+  CALL_ANSWER_RETRY_MS,
   CALL_CONTROLS_AUTOHIDE_MS,
   CALL_HEARTBEAT_INTERVAL_MS,
+  CALL_INBOX_SIGNAL_EVENT,
   CALL_INCOMING_AUTO_DISMISS_MS,
   CALL_INITIAL_ICE_TIMEOUT_MS,
+  CALL_OFFER_RETRY_MS,
   CALL_RECEIVER_READY_RETRY_MS,
   CALL_RECONNECT_MAX_MS,
+  CALL_RING_BROADCAST_INTERVAL_MS,
   CALL_RING_TIMEOUT_MS,
+  CALL_SIGNAL_POLL_INTERVAL_MS,
   CallPhase,
+  CallsSignalingRow,
+  CallsTableStatus,
+  classifyCallsTableError,
   detectPreferredAudioDevices,
   formatCallDurationTimer,
   formatCompletedCallBubble,
@@ -53,8 +64,12 @@ import {
   FREE_STUN_ICE_SERVERS,
   IncomingCallInvitePayload,
   isAudioOutputSelectionSupported,
+  isCallsSignalingColsMissing,
+  isCallsTableMissing,
+  markCallsSignalingColsMissing,
   reacquireActiveAudioTrack,
   requestScreenWakeLock,
+  sendRealtimeBroadcastReliable,
   startCallRingtone,
   stopMediaStream,
   VideoQualityMode,
@@ -123,6 +138,7 @@ interface CallOverlayModalProps {
   waitingCall?: WaitingCallSession | null;
   onDeclineWaitingCall?: () => void;
   onEndAndAcceptWaitingCall?: () => void;
+  onPhaseChange?: (callId: string, nextPhase: CallPhase) => void;
   onClose: () => void;
   onRecordCallHistory: (peerId: string, summaryText: string) => Promise<void> | void;
   onNotifyToast: (message: string) => void;
@@ -136,6 +152,7 @@ export const CallOverlayModal: React.FC<CallOverlayModalProps> = ({
   waitingCall = null,
   onDeclineWaitingCall,
   onEndAndAcceptWaitingCall,
+  onPhaseChange,
   onClose,
   onRecordCallHistory,
   onNotifyToast,
@@ -157,6 +174,11 @@ export const CallOverlayModal: React.FC<CallOverlayModalProps> = ({
   const [availableAudioOutputs, setAvailableAudioOutputs] = useState<AudioDeviceOption[]>([]);
   const [selectedAudioOutputId, setSelectedAudioOutputId] = useState<string | null>(null);
   const [switchingAudioOutput, setSwitchingAudioOutput] = useState(false);
+  const [nativeSpeakerOn, setNativeSpeakerOn] = useState<boolean>(
+    callType === 'video'
+  );
+  const nativeSpeakerOnRef = useRef<boolean>(callType === 'video');
+  const nativeRingtoneActiveRef = useRef<boolean>(false);
   const [isScreenSharing, setIsScreenSharing] = useState(false);
   const [togglingScreenShare, setTogglingScreenShare] = useState(false);
   const [remoteScreenSharing, setRemoteScreenSharing] = useState(false);
@@ -213,6 +235,8 @@ export const CallOverlayModal: React.FC<CallOverlayModalProps> = ({
   const preferredOutputSinkIdRef = useRef<string | null>(null);
 
   // Refs keeping callbacks and UI-toggle state stable so the WebRTC/signaling effect never tears down mid-call
+  const onPhaseChangeRef = useRef(onPhaseChange);
+  onPhaseChangeRef.current = onPhaseChange;
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
   const onRecordCallHistoryRef = useRef(onRecordCallHistory);
@@ -255,6 +279,15 @@ export const CallOverlayModal: React.FC<CallOverlayModalProps> = ({
   const incomingRingTimeoutRef = useRef<number | null>(null);
   const ringBroadcastIntervalRef = useRef<number | null>(null);
   const receiverReadyRetryIntervalRef = useRef<number | null>(null);
+  const offerRetryIntervalRef = useRef<number | null>(null);
+  const answerRetryIntervalRef = useRef<number | null>(null);
+  const callsDbPollIntervalRef = useRef<number | null>(null);
+  const localIceDbFlushTimerRef = useRef<number | null>(null);
+  const localIceAllForDbRef = useRef<RTCIceCandidateInit[]>([]);
+  const seenRemoteIceKeysRef = useRef<Set<string>>(new Set());
+  const seenLocalIceKeysRef = useRef<Set<string>>(new Set());
+  const lastAnswerSdpRef = useRef<RTCSessionDescriptionInit | null>(null);
+  const lastAppliedOfferSdpStrRef = useRef<string>('');
   const offerReceivedRef = useRef(false);
   const offerInFlightRef = useRef(false);
   const prepareOfferPromiseRef = useRef<Promise<RTCSessionDescriptionInit | null> | null>(null);
@@ -262,6 +295,8 @@ export const CallOverlayModal: React.FC<CallOverlayModalProps> = ({
   const answerReceivedRef = useRef(false);
   const lastOfferSdpRef = useRef<RTCSessionDescriptionInit | null>(null);
   const lastOfferSentAtRef = useRef<number>(0);
+  const peerInboxRelayChannelRef = useRef<ReturnType<typeof supabase.channel> | null>(null);
+  const outgoingInboxSubscribedRef = useRef(false);
   const hasMediaConnectedRef = useRef(false);
   const initialIceTimeoutRef = useRef<number | null>(null);
   const initialIceRestartTimerRef = useRef<number | null>(null);
@@ -744,9 +779,115 @@ export const CallOverlayModal: React.FC<CallOverlayModalProps> = ({
     }
   }, []);
 
+  const stopOfferRetry = useCallback(() => {
+    if (offerRetryIntervalRef.current !== null) {
+      window.clearInterval(offerRetryIntervalRef.current);
+      offerRetryIntervalRef.current = null;
+    }
+  }, []);
+
+  const stopAnswerRetry = useCallback(() => {
+    if (answerRetryIntervalRef.current !== null) {
+      window.clearInterval(answerRetryIntervalRef.current);
+      answerRetryIntervalRef.current = null;
+    }
+  }, []);
+
+  const updatePhaseTracked = useCallback(
+    (nextPhase: CallPhase) => {
+      phaseRef.current = nextPhase;
+      setPhase(nextPhase);
+      try {
+        onPhaseChangeRef.current?.(callId, nextPhase);
+      } catch {
+        // ignore callback error
+      }
+    },
+    [callId]
+  );
+
+  const persistCallTablePatch = useCallback(
+    async (
+      patch: Partial<{
+        status: CallsTableStatus;
+        offer_sdp: RTCSessionDescriptionInit | null;
+        answer_sdp: RTCSessionDescriptionInit | null;
+        caller_ice_candidates: RTCIceCandidateInit[];
+        receiver_ice_candidates: RTCIceCandidateInit[];
+      }>
+    ) => {
+      if (isCallsTableMissing()) return;
+      const hasSignalingFields =
+        patch.offer_sdp !== undefined ||
+        patch.answer_sdp !== undefined ||
+        patch.caller_ice_candidates !== undefined ||
+        patch.receiver_ice_candidates !== undefined;
+      if (hasSignalingFields && isCallsSignalingColsMissing()) {
+        if (!patch.status) return;
+        const { error } = await supabase
+          .from('calls')
+          .update({ status: patch.status })
+          .eq('id', callId);
+        classifyCallsTableError(error);
+        return;
+      }
+      try {
+        const { error } = await supabase
+          .from('calls')
+          .update({
+            ...patch,
+            updated_at: new Date().toISOString(),
+          })
+          .eq('id', callId);
+        const kind = classifyCallsTableError(error);
+        if (kind === 'column_or_rls') {
+          if (hasSignalingFields) {
+            markCallsSignalingColsMissing();
+          }
+          if (patch.status) {
+            const { error: statusErr } = await supabase
+              .from('calls')
+              .update({ status: patch.status })
+              .eq('id', callId);
+            classifyCallsTableError(statusErr);
+          }
+        }
+      } catch {
+        // Non-fatal: Realtime broadcast + REST httpSend remain active
+      }
+    },
+    [callId]
+  );
+
+  const scheduleLocalIceDbFlush = useCallback(() => {
+    if (isCallsSignalingColsMissing() || closedRef.current) return;
+    if (localIceDbFlushTimerRef.current !== null) return;
+    localIceDbFlushTimerRef.current = window.setTimeout(() => {
+      localIceDbFlushTimerRef.current = null;
+      if (closedRef.current || isCallsSignalingColsMissing()) return;
+      const snapshot = localIceAllForDbRef.current.slice(-40);
+      if (snapshot.length === 0) return;
+      if (direction === 'outgoing') {
+        void persistCallTablePatch({ caller_ice_candidates: snapshot });
+      } else {
+        void persistCallTablePatch({ receiver_ice_candidates: snapshot });
+      }
+    }, 350);
+  }, [direction, persistCallTablePatch]);
+
   const cleanupAllMediaAndSignaling = useCallback(() => {
     stopRingtone();
     stopReceiverReadyRetry();
+    stopOfferRetry();
+    stopAnswerRetry();
+    if (callsDbPollIntervalRef.current !== null) {
+      window.clearInterval(callsDbPollIntervalRef.current);
+      callsDbPollIntervalRef.current = null;
+    }
+    if (localIceDbFlushTimerRef.current !== null) {
+      window.clearTimeout(localIceDbFlushTimerRef.current);
+      localIceDbFlushTimerRef.current = null;
+    }
     if (ringTimeoutRef.current !== null) {
       window.clearTimeout(ringTimeoutRef.current);
       ringTimeoutRef.current = null;
@@ -802,7 +943,12 @@ export const CallOverlayModal: React.FC<CallOverlayModalProps> = ({
     pendingIceRef.current = [];
     pendingLocalIceRef.current = [];
     pendingOutgoingReceiverIceRef.current = [];
+    localIceAllForDbRef.current = [];
+    seenRemoteIceKeysRef.current.clear();
+    seenLocalIceKeysRef.current.clear();
     pendingIncomingOfferRef.current = null;
+    lastAnswerSdpRef.current = null;
+    lastAppliedOfferSdpStrRef.current = '';
     offerReceivedRef.current = false;
     offerInFlightRef.current = false;
     prepareOfferPromiseRef.current = null;
@@ -811,6 +957,8 @@ export const CallOverlayModal: React.FC<CallOverlayModalProps> = ({
     hasMediaConnectedRef.current = false;
     lastOfferSdpRef.current = null;
     lastOfferSentAtRef.current = 0;
+    outgoingInboxSubscribedRef.current = false;
+    nativeRingtoneActiveRef.current = false;
 
     if (pcRef.current) {
       try {
@@ -856,14 +1004,29 @@ export const CallOverlayModal: React.FC<CallOverlayModalProps> = ({
     void dismissCallNotificationInSw(callId);
 
     if (outgoingInboxRef.current) {
-      void supabase.removeChannel(outgoingInboxRef.current);
+      const ch = outgoingInboxRef.current;
       outgoingInboxRef.current = null;
+      void supabase.removeChannel(ch);
+    }
+    if (peerInboxRelayChannelRef.current) {
+      const ch = peerInboxRelayChannelRef.current;
+      peerInboxRelayChannelRef.current = null;
+      void supabase.removeChannel(ch);
     }
     if (roomChannelRef.current) {
-      void supabase.removeChannel(roomChannelRef.current);
+      const ch = roomChannelRef.current;
       roomChannelRef.current = null;
+      roomSubscribedRef.current = false;
+      void supabase.removeChannel(ch);
     }
-  }, [callId, stopReceiverReadyRetry, stopRingtone, teardownRemoteAudioBoost]);
+  }, [
+    callId,
+    stopAnswerRetry,
+    stopOfferRetry,
+    stopReceiverReadyRetry,
+    stopRingtone,
+    teardownRemoteAudioBoost,
+  ]);
 
   const recordHistoryOnce = useCallback(
     (summaryText: string) => {
@@ -917,21 +1080,84 @@ export const CallOverlayModal: React.FC<CallOverlayModalProps> = ({
     }
   }, []);
 
-  const sendRoomSignal = useCallback(
+  const sendPeerInboxSignalRelay = useCallback(
     async (event: string, payload: Record<string, unknown>) => {
-      const ch = roomChannelRef.current;
-      if (!ch) return;
+      const peerId = peerRef.current.id;
+      if (!peerId) return;
       try {
-        await ch.send({
-          type: 'broadcast',
-          event,
-          payload: { callId, ...payload },
-        });
+        const target =
+          outgoingInboxRef.current ||
+          peerInboxRelayChannelRef.current ||
+          supabase.channel(`call-inbox:${peerId}`, {
+            config: { broadcast: { self: false } },
+          });
+        if (!outgoingInboxRef.current && !peerInboxRelayChannelRef.current) {
+          peerInboxRelayChannelRef.current = target;
+        }
+        await sendRealtimeBroadcastReliable(
+          target as unknown as Parameters<typeof sendRealtimeBroadcastReliable>[0],
+          'call_signal',
+          {
+            callId,
+            signalEvent: event,
+            ...payload,
+          },
+          {
+            isSubscribed:
+              target === outgoingInboxRef.current && outgoingInboxSubscribedRef.current,
+          }
+        );
       } catch {
-        // ignore transient broadcast send errors
+        // Non-fatal: primary call-room channel & calls DB polling remain active
       }
     },
     [callId]
+  );
+
+  const sendRoomSignal = useCallback(
+    async (
+      event: string,
+      payload: Record<string, unknown>,
+      options?: { mirrorToPeerInbox?: boolean; preferHttpAlso?: boolean }
+    ) => {
+      const ch = roomChannelRef.current;
+      const fullPayload = { callId, ...payload };
+      const shouldMirror =
+        options?.mirrorToPeerInbox === true ||
+        event === 'accept' ||
+        event === 'receiver_ready' ||
+        event === 'reject' ||
+        event === 'end' ||
+        event === 'call_ended';
+
+      const tasks: Promise<unknown>[] = [];
+      if (ch) {
+        tasks.push(
+          sendRealtimeBroadcastReliable(
+            ch as unknown as Parameters<typeof sendRealtimeBroadcastReliable>[0],
+            event,
+            fullPayload,
+            {
+              isSubscribed: roomSubscribedRef.current,
+              preferHttpAlso:
+                options?.preferHttpAlso ||
+                event === 'accept' ||
+                event === 'offer' ||
+                event === 'answer' ||
+                event === 'reject' ||
+                event === 'end',
+            }
+          ).catch(() => false)
+        );
+      }
+      if (shouldMirror) {
+        tasks.push(sendPeerInboxSignalRelay(event, payload).catch(() => undefined));
+      }
+      if (tasks.length > 0) {
+        await Promise.all(tasks);
+      }
+    },
+    [callId, sendPeerInboxSignalRelay]
   );
 
   const triggerPrivacyCaptureShield = useCallback(
@@ -1222,7 +1448,7 @@ export const CallOverlayModal: React.FC<CallOverlayModalProps> = ({
 
     const pc = new RTCPeerConnection({
       iceServers: FREE_STUN_ICE_SERVERS,
-      iceCandidatePoolSize: 6,
+      iceCandidatePoolSize: 8,
     });
 
     const remoteTracks = new Map<string, MediaStreamTrack>();
@@ -1235,6 +1461,17 @@ export const CallOverlayModal: React.FC<CallOverlayModalProps> = ({
     };
 
     const markConnected = () => {
+      stopReceiverReadyRetry();
+      stopOfferRetry();
+      stopAnswerRetry();
+      if (ringTimeoutRef.current !== null) {
+        window.clearTimeout(ringTimeoutRef.current);
+        ringTimeoutRef.current = null;
+      }
+      if (ringBroadcastIntervalRef.current !== null) {
+        window.clearInterval(ringBroadcastIntervalRef.current);
+        ringBroadcastIntervalRef.current = null;
+      }
       if (initialIceTimeoutRef.current !== null) {
         window.clearTimeout(initialIceTimeoutRef.current);
         initialIceTimeoutRef.current = null;
@@ -1252,7 +1489,6 @@ export const CallOverlayModal: React.FC<CallOverlayModalProps> = ({
 
       const isFirstConnect = phaseRef.current !== 'connected';
       if (isFirstConnect) {
-        phaseRef.current = 'connected';
         stopRingtone();
         if (!connectedAtRef.current) {
           connectedAtRef.current = Date.now();
@@ -1260,7 +1496,8 @@ export const CallOverlayModal: React.FC<CallOverlayModalProps> = ({
         lastPeerHeartbeatRef.current = Date.now();
         activeTickAnchorRef.current = Date.now();
         setControlsVisible(true);
-        setPhase('connected');
+        updatePhaseTracked('connected');
+        void persistCallTablePatch({ status: 'connected' });
         void sendRoomSignal('call_heartbeat', {
           senderId: currentUserRef.current.id,
           sentAt: Date.now(),
@@ -1281,17 +1518,21 @@ export const CallOverlayModal: React.FC<CallOverlayModalProps> = ({
     pc.onicecandidate = (ev) => {
       if (ev.candidate) {
         const candJson = ev.candidate.toJSON();
+        const key = buildIceCandidateKey(candJson);
+        if (!seenLocalIceKeysRef.current.has(key)) {
+          seenLocalIceKeysRef.current.add(key);
+          localIceAllForDbRef.current.push(candJson);
+          scheduleLocalIceDbFlush();
+        }
         if (direction === 'outgoing' && !answerReceivedRef.current) {
           pendingLocalIceRef.current.push(candJson);
-        } else if (direction === 'incoming' && !roomSubscribedRef.current) {
+        } else if (direction === 'incoming' && !hasMediaConnectedRef.current) {
           pendingOutgoingReceiverIceRef.current.push(candJson);
         }
-        if (roomSubscribedRef.current) {
-          void sendRoomSignal('ice-candidate', {
-            senderId: currentUserRef.current.id,
-            candidate: candJson,
-          });
-        }
+        void sendRoomSignal('ice-candidate', {
+          senderId: currentUserRef.current.id,
+          candidate: candJson,
+        });
       }
     };
 
@@ -1383,9 +1624,15 @@ export const CallOverlayModal: React.FC<CallOverlayModalProps> = ({
     ensureLocalTracksAdded,
     enterReconnectingState,
     exitReconnectingState,
+    persistCallTablePatch,
+    scheduleLocalIceDbFlush,
     sendRoomSignal,
+    stopAnswerRetry,
+    stopOfferRetry,
+    stopReceiverReadyRetry,
     stopRingtone,
     syncAllMediaElements,
+    updatePhaseTracked,
   ]);
 
   const flushPendingIceCandidates = useCallback(async (pc: RTCPeerConnection) => {
@@ -1401,11 +1648,34 @@ export const CallOverlayModal: React.FC<CallOverlayModalProps> = ({
     }
   }, []);
 
-  // Start ringtone depending on ringing phase (swapping to gentle waiting tone if peer is on another call)
+  const addRemoteIceCandidateDeduped = useCallback(
+    async (cand: RTCIceCandidateInit) => {
+      if (!cand || closedRef.current) return;
+      const key = buildIceCandidateKey(cand);
+      if (seenRemoteIceKeysRef.current.has(key)) return;
+      seenRemoteIceKeysRef.current.add(key);
+      const pc = pcRef.current;
+      if (pc && pc.remoteDescription && pc.remoteDescription.type) {
+        try {
+          await pc.addIceCandidate(new RTCIceCandidate(cand));
+        } catch {
+          // ignore bad candidate
+        }
+      } else {
+        pendingIceRef.current.push(cand);
+      }
+    },
+    []
+  );
+
+  // Start ringtone depending on ringing phase (swapping to gentle waiting tone if peer is on another call).
+  // On native Android APK, KeepAliveForegroundService plays the looping system ringtone + vibration during incoming_ringing.
   useEffect(() => {
     if (phase === 'incoming_ringing') {
       stopRingtone();
-      stopRingtoneRef.current = startCallRingtone('incoming');
+      if (!isNativeAndroidApk() || !nativeRingtoneActiveRef.current) {
+        stopRingtoneRef.current = startCallRingtone('incoming');
+      }
     } else if (phase === 'outgoing_ringing') {
       stopRingtone();
       stopRingtoneRef.current = isPeerBusyWaiting
@@ -1506,7 +1776,7 @@ export const CallOverlayModal: React.FC<CallOverlayModalProps> = ({
                 currentPc.iceConnectionState === 'failed' ? 'failed' : 'disconnected'
               );
             }
-          }, 4_000);
+          }, 6_000);
         } else {
           void attemptIceRestart(
             pc,
@@ -1514,7 +1784,7 @@ export const CallOverlayModal: React.FC<CallOverlayModalProps> = ({
           );
         }
       }
-    }, 10_000);
+    }, 8_000);
 
     if (initialIceTimeoutRef.current !== null) {
       window.clearTimeout(initialIceTimeoutRef.current);
@@ -1755,6 +2025,24 @@ export const CallOverlayModal: React.FC<CallOverlayModalProps> = ({
     []
   );
 
+  const handleSelectNativeAudioRoute = async (speaker: boolean) => {
+    if (switchingAudioOutput) return;
+    setSwitchingAudioOutput(true);
+    setMoreMenuOpen(false);
+    try {
+      nativeSpeakerOnRef.current = speaker;
+      setNativeSpeakerOn(speaker);
+      await setNativeCallAudioRoute(speaker);
+      onNotifyToast(`Audio output: ${speaker ? 'Speaker' : 'Phone Earpiece'}`);
+    } finally {
+      setSwitchingAudioOutput(false);
+      if (canAutoHideControls) {
+        setControlsVisible(true);
+        scheduleControlsAutoHide();
+      }
+    }
+  };
+
   const handleSelectAudioOutput = async (option: AudioDeviceOption) => {
     if (switchingAudioOutput) return;
     setSwitchingAudioOutput(true);
@@ -1865,18 +2153,19 @@ export const CallOverlayModal: React.FC<CallOverlayModalProps> = ({
     };
   }, [phase, sendRoomSignal]);
 
-  // Native Android KeepAliveForegroundService + AudioFocus + Lock-Screen MediaSession for calls
+  // Native Android KeepAliveForegroundService + AudioFocus + Lock-Screen Ringtone + MediaSession for calls
+  // Note: Do NOT stop the foreground service on phase changes (only on unmount below) to avoid dropping AudioFocus mid-handshake.
   useEffect(() => {
-    const isRinging =
-      phase === 'incoming_ringing' || phase === 'outgoing_ringing';
-    const subtitle =
-      phase === 'incoming_ringing'
-        ? `Incoming ${callType === 'video' ? 'Video' : 'Voice'} Call`
-        : phase === 'outgoing_ringing'
-          ? `Ringing ${peer.full_name}...`
-          : phase === 'connecting' || isReconnecting
-            ? `Connecting ${callType === 'video' ? 'video' : 'voice'} call...`
-            : `${callType === 'video' ? 'Video' : 'Voice'} call active`;
+    let cancelled = false;
+    const isIncomingRinging = phase === 'incoming_ringing';
+    const isRinging = isIncomingRinging || phase === 'outgoing_ringing';
+    const subtitle = isIncomingRinging
+      ? `Incoming ${callType === 'video' ? 'Video' : 'Voice'} Call`
+      : phase === 'outgoing_ringing'
+        ? `Ringing ${peer.full_name}...`
+        : phase === 'connecting' || isReconnecting
+          ? `Connecting ${callType === 'video' ? 'video' : 'voice'} call...`
+          : `${callType === 'video' ? 'Video' : 'Voice'} call active`;
 
     void setNativeBackgroundSession({
       active: true,
@@ -1885,7 +2174,22 @@ export const CallOverlayModal: React.FC<CallOverlayModalProps> = ({
       subtitle,
       callType,
       ringing: isRinging,
+      incomingRinging: isIncomingRinging,
+      speaker: nativeSpeakerOnRef.current,
+    }).then((res) => {
+      if (cancelled) return;
+      if (isIncomingRinging && res.nativeRingtoneActive) {
+        nativeRingtoneActiveRef.current = true;
+        // Stop duplicate Web Audio incoming ringtone now that native Android looping ringtone is active
+        stopRingtone();
+      } else if (!isIncomingRinging) {
+        nativeRingtoneActiveRef.current = false;
+      }
     });
+
+    if (!isIncomingRinging && isNativeAndroidApk()) {
+      void setNativeCallAudioRoute(nativeSpeakerOnRef.current);
+    }
 
     if (
       typeof navigator !== 'undefined' &&
@@ -1907,7 +2211,20 @@ export const CallOverlayModal: React.FC<CallOverlayModalProps> = ({
     }
 
     return () => {
-      void setNativeBackgroundSession({ active: false, mode: 'call' });
+      cancelled = true;
+    };
+  }, [callType, isReconnecting, peer.full_name, phase, stopRingtone]);
+
+  // Stop native KeepAliveForegroundService + clear MediaSession strictly when the call overlay unmounts
+  useEffect(() => {
+    return () => {
+      nativeRingtoneActiveRef.current = false;
+      void setNativeBackgroundSession({
+        active: false,
+        mode: 'call',
+        ringing: false,
+        incomingRinging: false,
+      });
       if (
         typeof navigator !== 'undefined' &&
         'mediaSession' in navigator &&
@@ -1921,7 +2238,7 @@ export const CallOverlayModal: React.FC<CallOverlayModalProps> = ({
         }
       }
     };
-  }, [callType, isReconnecting, peer.full_name, phase]);
+  }, []);
 
   // Only signal call_ended on actual tab/app close (beforeunload), NOT pagehide or visibilitychange
   useEffect(() => {
@@ -1980,13 +2297,15 @@ export const CallOverlayModal: React.FC<CallOverlayModalProps> = ({
     };
   }, []);
 
-  // Dedicated Supabase Realtime signaling channel (`call-room:${roomId}`)
+  // Dedicated per-call Supabase Realtime signaling channel (`call-room:${callId}`)
+  // Using unique `callId` guarantees Call #2/#3 NEVER collide with Call #1's async removeChannel() teardown.
   useEffect(() => {
     closedRef.current = false;
     roomSubscribedRef.current = false;
+    outgoingInboxSubscribedRef.current = false;
     setRoomSubscribed(false);
 
-    const roomChannel = supabase.channel(`call-room:${roomId}`, {
+    const roomChannel = supabase.channel(`call-room:${callId}`, {
       config: { broadcast: { self: false } },
     });
     roomChannelRef.current = roomChannel;
@@ -2000,7 +2319,9 @@ export const CallOverlayModal: React.FC<CallOverlayModalProps> = ({
     }
 
     const sendIncomingInviteToPeerInbox = () => {
-      if (!inboxChannel || phaseRef.current !== 'outgoing_ringing') return;
+      if (!inboxChannel || phaseRef.current !== 'outgoing_ringing' || closedRef.current) {
+        return;
+      }
       const cu = currentUserRef.current;
       const invitePayload: IncomingCallInvitePayload = {
         callId,
@@ -2013,13 +2334,15 @@ export const CallOverlayModal: React.FC<CallOverlayModalProps> = ({
         callType,
         sentAt: Date.now(),
       };
-      void inboxChannel
-        .send({
-          type: 'broadcast',
-          event: 'incoming_call',
-          payload: invitePayload,
-        })
-        .catch(() => undefined);
+      void sendRealtimeBroadcastReliable(
+        inboxChannel as unknown as Parameters<typeof sendRealtimeBroadcastReliable>[0],
+        'incoming_call',
+        invitePayload as unknown as Record<string, unknown>,
+        {
+          isSubscribed: outgoingInboxSubscribedRef.current,
+          preferHttpAlso: !outgoingInboxSubscribedRef.current,
+        }
+      ).catch(() => undefined);
     };
 
     const stopOutgoingRingTimers = () => {
@@ -2032,9 +2355,11 @@ export const CallOverlayModal: React.FC<CallOverlayModalProps> = ({
         window.clearInterval(ringBroadcastIntervalRef.current);
         ringBroadcastIntervalRef.current = null;
       }
+      outgoingInboxSubscribedRef.current = false;
       if (outgoingInboxRef.current) {
-        void supabase.removeChannel(outgoingInboxRef.current);
+        const ch = outgoingInboxRef.current;
         outgoingInboxRef.current = null;
+        void supabase.removeChannel(ch);
       }
     };
 
@@ -2090,20 +2415,26 @@ export const CallOverlayModal: React.FC<CallOverlayModalProps> = ({
             offerToReceiveVideo: callType === 'video',
           });
           await pc.setLocalDescription(offer);
-          lastOfferSdpRef.current = offer;
+          const offerPayload: RTCSessionDescriptionInit = {
+            type: offer.type,
+            sdp: offer.sdp,
+          };
+          lastOfferSdpRef.current = offerPayload;
+
+          // Persist offer_sdp in public.calls DB row (when table exists) for instant 1.5s polling pickup
+          void persistCallTablePatch({ offer_sdp: offerPayload });
 
           if (
-            roomSubscribedRef.current &&
             !closedRef.current &&
             !answerReceivedRef.current &&
             !pc.remoteDescription &&
-            Date.now() - lastOfferSentAtRef.current >= 900
+            Date.now() - lastOfferSentAtRef.current >= 700
           ) {
             lastOfferSentAtRef.current = Date.now();
             void sendRoomSignal('offer', {
               type: 'offer',
               senderId: currentUserRef.current.id,
-              sdp: offer,
+              sdp: offerPayload,
             });
             if (pendingLocalIceRef.current.length > 0) {
               const queued = [...pendingLocalIceRef.current];
@@ -2115,7 +2446,7 @@ export const CallOverlayModal: React.FC<CallOverlayModalProps> = ({
               }
             }
           }
-          return offer;
+          return offerPayload;
         } catch (err) {
           finalizeAndClose(
             err instanceof Error
@@ -2140,26 +2471,32 @@ export const CallOverlayModal: React.FC<CallOverlayModalProps> = ({
         answerReceivedRef.current ||
         pcRef.current?.remoteDescription
       ) {
+        stopOfferRetry();
         return;
       }
       const offer = lastOfferSdpRef.current || (await prepareCallerOffer());
       if (!offer || closedRef.current || answerReceivedRef.current) return;
 
       const now = Date.now();
-      if (!forceResend && now - lastOfferSentAtRef.current < 900) {
+      if (!forceResend && now - lastOfferSentAtRef.current < 800) {
         return;
       }
       lastOfferSentAtRef.current = now;
-      await sendRoomSignal('offer', {
-        type: 'offer',
-        senderId: currentUserRef.current.id,
-        sdp: offer,
-      });
+      void persistCallTablePatch({ offer_sdp: offer });
+      await sendRoomSignal(
+        'offer',
+        {
+          type: 'offer',
+          senderId: currentUserRef.current.id,
+          sdp: offer,
+        },
+        { preferHttpAlso: true, mirrorToPeerInbox: forceResend }
+      );
 
-      if (roomSubscribedRef.current && pendingLocalIceRef.current.length > 0) {
+      if (pendingLocalIceRef.current.length > 0) {
         const queued = [...pendingLocalIceRef.current];
         for (const cand of queued) {
-          await sendRoomSignal('ice-candidate', {
+          void sendRoomSignal('ice-candidate', {
             senderId: currentUserRef.current.id,
             candidate: cand,
           });
@@ -2167,11 +2504,98 @@ export const CallOverlayModal: React.FC<CallOverlayModalProps> = ({
       }
     };
 
+    const startCallerOfferRetryLoop = () => {
+      if (
+        direction !== 'outgoing' ||
+        closedRef.current ||
+        answerReceivedRef.current ||
+        offerRetryIntervalRef.current !== null
+      ) {
+        return;
+      }
+      offerRetryIntervalRef.current = window.setInterval(() => {
+        if (
+          closedRef.current ||
+          answerReceivedRef.current ||
+          pcRef.current?.remoteDescription
+        ) {
+          stopOfferRetry();
+          return;
+        }
+        void sendCallerOfferAndBufferedIce(true);
+      }, CALL_OFFER_RETRY_MS);
+    };
+
+    const startReceiverAnswerRetryLoop = () => {
+      if (
+        direction !== 'incoming' ||
+        closedRef.current ||
+        hasMediaConnectedRef.current ||
+        answerRetryIntervalRef.current !== null
+      ) {
+        return;
+      }
+      answerRetryIntervalRef.current = window.setInterval(() => {
+        if (closedRef.current || hasMediaConnectedRef.current) {
+          stopAnswerRetry();
+          return;
+        }
+        const ans = lastAnswerSdpRef.current || pcRef.current?.localDescription;
+        if (!ans) return;
+        const ansPayload: RTCSessionDescriptionInit = {
+          type: ans.type,
+          sdp: ans.sdp,
+        };
+        void sendRoomSignal(
+          'accept',
+          { receiverId: currentUserRef.current.id },
+          { mirrorToPeerInbox: true }
+        );
+        void sendRoomSignal(
+          'answer',
+          {
+            type: 'answer',
+            senderId: currentUserRef.current.id,
+            sdp: ansPayload,
+          },
+          { preferHttpAlso: true, mirrorToPeerInbox: true }
+        );
+        if (pendingOutgoingReceiverIceRef.current.length > 0) {
+          const batch = pendingOutgoingReceiverIceRef.current.slice(-15);
+          for (const cand of batch) {
+            void sendRoomSignal('ice-candidate', {
+              senderId: currentUserRef.current.id,
+              candidate: cand,
+            });
+          }
+        }
+      }, CALL_ANSWER_RETRY_MS);
+    };
+
     const applyIncomingOfferAndSendAnswer = async (
       offerSdp: RTCSessionDescriptionInit,
       isIceRestart = false
     ) => {
-      if (applyingOfferRef.current) return;
+      if (applyingOfferRef.current || closedRef.current) return;
+      const sdpSignature = `${offerSdp.type || 'offer'}:${offerSdp.sdp || ''}`;
+      if (
+        !isIceRestart &&
+        lastAppliedOfferSdpStrRef.current === sdpSignature &&
+        lastAnswerSdpRef.current
+      ) {
+        // Already applied this exact offer — just re-emit answer in case caller missed it
+        await sendRoomSignal(
+          'answer',
+          {
+            type: 'answer',
+            senderId: currentUserRef.current.id,
+            sdp: lastAnswerSdpRef.current,
+          },
+          { preferHttpAlso: true, mirrorToPeerInbox: true }
+        );
+        return;
+      }
+
       applyingOfferRef.current = true;
       try {
         const pc = createConfiguredPeerConnection();
@@ -2183,27 +2607,215 @@ export const CallOverlayModal: React.FC<CallOverlayModalProps> = ({
           pc.signalingState === 'stable' &&
           pc.localDescription
         ) {
-          await sendRoomSignal('answer', {
-            type: 'answer',
-            senderId: currentUserRef.current.id,
-            sdp: pc.localDescription,
+          const existingAns: RTCSessionDescriptionInit = {
+            type: pc.localDescription.type,
+            sdp: pc.localDescription.sdp,
+          };
+          lastAnswerSdpRef.current = existingAns;
+          void persistCallTablePatch({
+            status: 'accepted',
+            answer_sdp: existingAns,
           });
+          await sendRoomSignal(
+            'answer',
+            {
+              type: 'answer',
+              senderId: currentUserRef.current.id,
+              sdp: existingAns,
+            },
+            { preferHttpAlso: true, mirrorToPeerInbox: true }
+          );
+          startReceiverAnswerRetryLoop();
           return;
         }
 
         await pc.setRemoteDescription(new RTCSessionDescription(offerSdp));
+        lastAppliedOfferSdpStrRef.current = sdpSignature;
         await flushPendingIceCandidates(pc);
         const answer = await pc.createAnswer();
         await pc.setLocalDescription(answer);
-        await sendRoomSignal('answer', {
-          type: 'answer',
-          senderId: currentUserRef.current.id,
-          sdp: answer,
+        const answerPayload: RTCSessionDescriptionInit = {
+          type: answer.type,
+          sdp: answer.sdp,
+        };
+        lastAnswerSdpRef.current = answerPayload;
+        void persistCallTablePatch({
+          status: 'accepted',
+          answer_sdp: answerPayload,
         });
+        await sendRoomSignal(
+          'answer',
+          {
+            type: 'answer',
+            senderId: currentUserRef.current.id,
+            sdp: answerPayload,
+          },
+          { preferHttpAlso: true, mirrorToPeerInbox: true }
+        );
+        startReceiverAnswerRetryLoop();
       } finally {
         applyingOfferRef.current = false;
       }
     };
+
+    const handleCallerReceivedAcceptOrReady = (forceOfferResend: boolean) => {
+      if (direction !== 'outgoing' || closedRef.current) return;
+      stopOutgoingRingTimers();
+      if (phaseRef.current === 'outgoing_ringing') {
+        updatePhaseTracked('connecting');
+      }
+      if (!answerReceivedRef.current) {
+        void sendCallerOfferAndBufferedIce(forceOfferResend);
+        startCallerOfferRetryLoop();
+      }
+    };
+
+    const handleIncomingOfferSignal = async (
+      offerSdp: RTCSessionDescriptionInit,
+      isIceRestart = false
+    ) => {
+      if (!offerSdp?.sdp || closedRef.current) return;
+      if (direction === 'incoming' && phaseRef.current === 'incoming_ringing') {
+        pendingIncomingOfferRef.current = offerSdp;
+        return;
+      }
+      offerReceivedRef.current = true;
+      stopReceiverReadyRetry();
+      try {
+        await applyIncomingOfferAndSendAnswer(offerSdp, isIceRestart);
+      } catch (err) {
+        finalizeAndClose(
+          err instanceof Error
+            ? `Call negotiation failed (${err.message}).`
+            : 'Call negotiation failed.'
+        );
+      }
+    };
+
+    const handleIncomingAnswerSignal = async (
+      answerSdp: RTCSessionDescriptionInit
+    ) => {
+      if (!answerSdp?.sdp || closedRef.current || direction !== 'outgoing') {
+        return;
+      }
+      // Always stop outgoing ringing immediately on receiving an answer (even if `accept` packet dropped!)
+      stopOutgoingRingTimers();
+      stopOfferRetry();
+      if (phaseRef.current === 'outgoing_ringing') {
+        updatePhaseTracked('connecting');
+      }
+
+      if (!pcRef.current) {
+        await prepareCallerOffer();
+      }
+      const pc = pcRef.current;
+      if (!pc || closedRef.current) return;
+      if (pc.signalingState !== 'have-local-offer') {
+        return;
+      }
+      try {
+        answerReceivedRef.current = true;
+        pendingLocalIceRef.current = [];
+        await pc.setRemoteDescription(new RTCSessionDescription(answerSdp));
+        await flushPendingIceCandidates(pc);
+      } catch {
+        // ignore duplicate answer
+      }
+    };
+
+    const handleRemoteRejectSignal = (data: {
+      reason?: string;
+      historyRecorded?: boolean;
+    }) => {
+      if (closedRef.current) return;
+      if (data.historyRecorded) {
+        historyRecordedRef.current = true;
+      }
+      if (direction === 'outgoing') {
+        recordHistoryOnce(
+          data.reason === 'busy'
+            ? formatMissedCallBubble(callType)
+            : formatDeclinedCallBubble(callType)
+        );
+      }
+      finalizeAndClose(
+        data.reason === 'busy'
+          ? `${peerRef.current.full_name} is on another call.`
+          : `${peerRef.current.full_name} declined the call.`
+      );
+    };
+
+    const handleRemoteEndSignal = (data: {
+      reason?: 'completed' | 'missed' | 'cancelled' | 'connection_lost';
+      durationSeconds?: number;
+      historyRecorded?: boolean;
+    }) => {
+      if (closedRef.current) return;
+      if (data.historyRecorded) {
+        historyRecordedRef.current = true;
+      }
+      pauseCallTimer();
+      const dur =
+        typeof data.durationSeconds === 'number' && data.durationSeconds > 0
+          ? data.durationSeconds
+          : getCurrentDurationSeconds();
+      const reason = data.reason;
+      const msg =
+        reason === 'connection_lost'
+          ? 'Call Ended · Connection Lost'
+          : reason === 'missed' || reason === 'cancelled'
+            ? 'Call cancelled.'
+            : dur > 0
+              ? `Call ended · ${formatCallDurationTimer(dur)}`
+              : 'Call ended.';
+      finalizeAndClose(msg);
+    };
+
+    // Listen to redundant signals relayed via permanent `call-inbox:${uid}` channel in App.tsx
+    const handleInboxRelayEvent = (ev: Event) => {
+      const detail = (ev as CustomEvent<Record<string, unknown>>).detail;
+      if (!detail || detail.callId !== callId || closedRef.current) return;
+      const signalEvent = String(detail.signalEvent || '');
+      if (signalEvent === 'accept') {
+        handleCallerReceivedAcceptOrReady(true);
+      } else if (signalEvent === 'receiver_ready') {
+        handleCallerReceivedAcceptOrReady(false);
+      } else if (signalEvent === 'offer' && detail.sdp) {
+        void handleIncomingOfferSignal(
+          detail.sdp as RTCSessionDescriptionInit,
+          Boolean(detail.iceRestart)
+        );
+      } else if (signalEvent === 'answer' && detail.sdp) {
+        void handleIncomingAnswerSignal(detail.sdp as RTCSessionDescriptionInit);
+      } else if (signalEvent === 'reject') {
+        handleRemoteRejectSignal({
+          reason: typeof detail.reason === 'string' ? detail.reason : undefined,
+          historyRecorded: Boolean(detail.historyRecorded),
+        });
+      } else if (signalEvent === 'busy') {
+        handleRemoteRejectSignal({ reason: 'busy' });
+      } else if (signalEvent === 'call_waiting' && direction === 'outgoing') {
+        setIsPeerBusyWaiting(true);
+      } else if (signalEvent === 'end' || signalEvent === 'call_ended') {
+        handleRemoteEndSignal({
+          reason: detail.reason as
+            | 'completed'
+            | 'missed'
+            | 'cancelled'
+            | 'connection_lost'
+            | undefined,
+          durationSeconds:
+            typeof detail.durationSeconds === 'number'
+              ? detail.durationSeconds
+              : undefined,
+          historyRecorded: Boolean(detail.historyRecorded),
+        });
+      }
+    };
+
+    if (typeof window !== 'undefined') {
+      window.addEventListener(CALL_INBOX_SIGNAL_EVENT, handleInboxRelayEvent);
+    }
 
     // Caller immediately creates peer connection, adds tracks, and prepares offer + ICE upfront
     if (direction === 'outgoing') {
@@ -2213,43 +2825,13 @@ export const CallOverlayModal: React.FC<CallOverlayModalProps> = ({
     roomChannel
       .on('broadcast', { event: 'accept' }, ({ payload }) => {
         const data = payload as { callId?: string; receiverId?: string } | null;
-        if (
-          !data ||
-          data.callId !== callId ||
-          direction !== 'outgoing' ||
-          closedRef.current
-        ) {
-          return;
-        }
-        stopOutgoingRingTimers();
-        if (phaseRef.current === 'outgoing_ringing') {
-          phaseRef.current = 'connecting';
-          setPhase('connecting');
-        }
-        void sendCallerOfferAndBufferedIce(true);
+        if (!data || data.callId !== callId || closedRef.current) return;
+        handleCallerReceivedAcceptOrReady(true);
       })
       .on('broadcast', { event: 'receiver_ready' }, ({ payload }) => {
-        const data = payload as {
-          callId?: string;
-          type?: string;
-          receiverId?: string;
-        } | null;
-        if (
-          !data ||
-          data.callId !== callId ||
-          direction !== 'outgoing' ||
-          closedRef.current
-        ) {
-          return;
-        }
-
-        stopOutgoingRingTimers();
-        if (phaseRef.current === 'outgoing_ringing') {
-          phaseRef.current = 'connecting';
-          setPhase('connecting');
-        }
-
-        void sendCallerOfferAndBufferedIce(false);
+        const data = payload as { callId?: string } | null;
+        if (!data || data.callId !== callId || closedRef.current) return;
+        handleCallerReceivedAcceptOrReady(false);
       })
       .on('broadcast', { event: 'offer' }, async ({ payload }) => {
         const data = payload as {
@@ -2260,57 +2842,17 @@ export const CallOverlayModal: React.FC<CallOverlayModalProps> = ({
         if (!data || data.callId !== callId || !data.sdp || closedRef.current) {
           return;
         }
-
-        // If user hasn't tapped Accept yet, buffer offer cleanly until Accept runs
-        if (direction === 'incoming' && phaseRef.current === 'incoming_ringing') {
-          pendingIncomingOfferRef.current = data.sdp;
-          return;
-        }
-
-        // Receiver received caller's offer -> stop retrying receiver_ready immediately
-        offerReceivedRef.current = true;
-        stopReceiverReadyRetry();
-
-        try {
-          await applyIncomingOfferAndSendAnswer(
-            data.sdp,
-            Boolean(data.iceRestart)
-          );
-        } catch (err) {
-          finalizeAndClose(
-            err instanceof Error
-              ? `Call negotiation failed (${err.message}).`
-              : 'Call negotiation failed.'
-          );
-        }
+        await handleIncomingOfferSignal(data.sdp, Boolean(data.iceRestart));
       })
       .on('broadcast', { event: 'answer' }, async ({ payload }) => {
         const data = payload as {
           callId?: string;
           sdp?: RTCSessionDescriptionInit;
         } | null;
-        if (
-          !data ||
-          data.callId !== callId ||
-          !data.sdp ||
-          !pcRef.current ||
-          closedRef.current
-        ) {
+        if (!data || data.callId !== callId || !data.sdp || closedRef.current) {
           return;
         }
-        if (pcRef.current.signalingState !== 'have-local-offer') {
-          return;
-        }
-        try {
-          answerReceivedRef.current = true;
-          pendingLocalIceRef.current = [];
-          await pcRef.current.setRemoteDescription(
-            new RTCSessionDescription(data.sdp)
-          );
-          await flushPendingIceCandidates(pcRef.current);
-        } catch {
-          // ignore duplicate answer
-        }
+        await handleIncomingAnswerSignal(data.sdp);
       })
       .on('broadcast', { event: 'ice-candidate' }, async ({ payload }) => {
         const data = payload as {
@@ -2320,16 +2862,7 @@ export const CallOverlayModal: React.FC<CallOverlayModalProps> = ({
         if (!data || data.callId !== callId || !data.candidate || closedRef.current) {
           return;
         }
-        const pc = pcRef.current;
-        if (pc && pc.remoteDescription && pc.remoteDescription.type) {
-          try {
-            await pc.addIceCandidate(new RTCIceCandidate(data.candidate));
-          } catch {
-            // ignore bad candidate
-          }
-        } else {
-          pendingIceRef.current.push(data.candidate);
-        }
+        await addRemoteIceCandidateDeduped(data.candidate);
       })
       .on('broadcast', { event: 'ice-restart-request' }, ({ payload }) => {
         const data = payload as { callId?: string } | null;
@@ -2363,29 +2896,12 @@ export const CallOverlayModal: React.FC<CallOverlayModalProps> = ({
           historyRecorded?: boolean;
         } | null;
         if (!data || data.callId !== callId || closedRef.current) return;
-        if (data.historyRecorded) {
-          historyRecordedRef.current = true;
-        }
-        if (direction === 'outgoing') {
-          recordHistoryOnce(
-            data.reason === 'busy'
-              ? formatMissedCallBubble(callType)
-              : formatDeclinedCallBubble(callType)
-          );
-        }
-        finalizeAndClose(
-          data.reason === 'busy'
-            ? `${peerRef.current.full_name} is on another call.`
-            : `${peerRef.current.full_name} declined the call.`
-        );
+        handleRemoteRejectSignal(data);
       })
       .on('broadcast', { event: 'busy' }, ({ payload }) => {
         const data = payload as { callId?: string } | null;
         if (!data || data.callId !== callId || closedRef.current) return;
-        if (direction === 'outgoing') {
-          recordHistoryOnce(formatDeclinedCallBubble(callType));
-        }
-        finalizeAndClose(`${peerRef.current.full_name} is on another call.`);
+        handleRemoteRejectSignal({ reason: 'busy' });
       })
       .on('broadcast', { event: 'media-state' }, ({ payload }) => {
         const data = payload as {
@@ -2461,23 +2977,7 @@ export const CallOverlayModal: React.FC<CallOverlayModalProps> = ({
           historyRecorded?: boolean;
         } | null;
         if (!data || data.callId !== callId || closedRef.current) return;
-        if (data.historyRecorded) {
-          historyRecordedRef.current = true;
-        }
-        pauseCallTimer();
-        const dur =
-          typeof data.durationSeconds === 'number' && data.durationSeconds > 0
-            ? data.durationSeconds
-            : getCurrentDurationSeconds();
-        const msg =
-          data.reason === 'connection_lost'
-            ? 'Call Ended · Connection Lost'
-            : data.reason === 'missed' || data.reason === 'cancelled'
-              ? 'Call cancelled.'
-              : dur > 0
-                ? `Call ended · ${formatCallDurationTimer(dur)}`
-                : 'Call ended.';
-        finalizeAndClose(msg);
+        handleRemoteEndSignal(data);
       })
       .on('broadcast', { event: 'end' }, ({ payload }) => {
         const data = payload as {
@@ -2487,24 +2987,7 @@ export const CallOverlayModal: React.FC<CallOverlayModalProps> = ({
           historyRecorded?: boolean;
         } | null;
         if (!data || data.callId !== callId || closedRef.current) return;
-        if (data.historyRecorded) {
-          historyRecordedRef.current = true;
-        }
-        pauseCallTimer();
-        const dur =
-          typeof data.durationSeconds === 'number' && data.durationSeconds > 0
-            ? data.durationSeconds
-            : getCurrentDurationSeconds();
-        const reason = data.reason;
-        const msg =
-          reason === 'connection_lost'
-            ? 'Call Ended · Connection Lost'
-            : reason === 'missed' || reason === 'cancelled'
-              ? 'Call cancelled.'
-              : dur > 0
-                ? `Call ended · ${formatCallDurationTimer(dur)}`
-                : 'Call ended.';
-        finalizeAndClose(msg);
+        handleRemoteEndSignal(data);
       })
       .subscribe((status) => {
         if (status === 'SUBSCRIBED') {
@@ -2524,25 +3007,42 @@ export const CallOverlayModal: React.FC<CallOverlayModalProps> = ({
               !answerReceivedRef.current
             ) {
               void sendCallerOfferAndBufferedIce(true);
+              startCallerOfferRetryLoop();
             }
           } else {
             if (queuedAcceptRef.current) {
               queuedAcceptRef.current = false;
-              void sendRoomSignal('accept', {
-                receiverId: currentUserRef.current.id,
-              });
+              void sendRoomSignal(
+                'accept',
+                { receiverId: currentUserRef.current.id },
+                { mirrorToPeerInbox: true }
+              );
             }
             if (queuedReceiverReadyRef.current && !offerReceivedRef.current) {
               queuedReceiverReadyRef.current = false;
-              void sendRoomSignal('receiver_ready', {
-                type: 'receiver_ready',
-                receiverId: currentUserRef.current.id,
-                callType,
-              });
+              void sendRoomSignal(
+                'receiver_ready',
+                {
+                  type: 'receiver_ready',
+                  receiverId: currentUserRef.current.id,
+                  callType,
+                },
+                { mirrorToPeerInbox: true }
+              );
+            }
+            if (lastAnswerSdpRef.current && !hasMediaConnectedRef.current) {
+              void sendRoomSignal(
+                'answer',
+                {
+                  type: 'answer',
+                  senderId: currentUserRef.current.id,
+                  sdp: lastAnswerSdpRef.current,
+                },
+                { preferHttpAlso: true, mirrorToPeerInbox: true }
+              );
             }
             if (pendingOutgoingReceiverIceRef.current.length > 0) {
               const queued = [...pendingOutgoingReceiverIceRef.current];
-              pendingOutgoingReceiverIceRef.current = [];
               for (const cand of queued) {
                 void sendRoomSignal('ice-candidate', {
                   senderId: currentUserRef.current.id,
@@ -2551,17 +3051,117 @@ export const CallOverlayModal: React.FC<CallOverlayModalProps> = ({
               }
             }
           }
+        } else if (
+          status === 'CHANNEL_ERROR' ||
+          status === 'TIMED_OUT' ||
+          status === 'CLOSED'
+        ) {
+          roomSubscribedRef.current = false;
+          setRoomSubscribed(false);
+          if (!closedRef.current) {
+            void reconnectSupabaseRealtime();
+          }
         }
       });
+
+    // 1.5-second fast DB signaling poll (`public.calls`) while ringing or connecting
+    // Zero-cost no-op whenever `public.calls` is not created in Supabase yet.
+    const pollCallRowSignaling = async () => {
+      if (closedRef.current || isCallsTableMissing()) return;
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+      try {
+        const { data, error } = await supabase
+          .from('calls')
+          .select('*')
+          .eq('id', callId)
+          .maybeSingle();
+        if (error) {
+          classifyCallsTableError(error);
+          return;
+        }
+        if (!data || closedRef.current) return;
+        const row = data as CallsSignalingRow;
+        const st = String(row.status || '').toLowerCase();
+
+        if (st === 'rejected') {
+          handleRemoteRejectSignal({ reason: 'declined' });
+          return;
+        }
+        if (st === 'ended' || st === 'missed' || st === 'cancelled') {
+          handleRemoteEndSignal({
+            reason:
+              st === 'missed'
+                ? 'missed'
+                : st === 'cancelled'
+                  ? 'cancelled'
+                  : 'completed',
+          });
+          return;
+        }
+
+        if (direction === 'outgoing') {
+          if (st === 'accepted' || st === 'connected') {
+            handleCallerReceivedAcceptOrReady(false);
+          }
+          if (row.answer_sdp && !answerReceivedRef.current) {
+            await handleIncomingAnswerSignal(row.answer_sdp);
+          }
+          if (Array.isArray(row.receiver_ice_candidates)) {
+            for (const cand of row.receiver_ice_candidates) {
+              await addRemoteIceCandidateDeduped(cand);
+            }
+          }
+        } else {
+          if (row.offer_sdp) {
+            if (phaseRef.current === 'incoming_ringing') {
+              pendingIncomingOfferRef.current = row.offer_sdp;
+            } else if (!lastAnswerSdpRef.current) {
+              await handleIncomingOfferSignal(row.offer_sdp, false);
+            }
+          }
+          if (Array.isArray(row.caller_ice_candidates)) {
+            for (const cand of row.caller_ice_candidates) {
+              await addRemoteIceCandidateDeduped(cand);
+            }
+          }
+        }
+      } catch {
+        // Non-fatal: retry on next 1.5s tick
+      }
+    };
+
+    if (!isCallsTableMissing()) {
+      void pollCallRowSignaling();
+      callsDbPollIntervalRef.current = window.setInterval(() => {
+        if (closedRef.current || isCallsTableMissing()) {
+          if (callsDbPollIntervalRef.current !== null) {
+            window.clearInterval(callsDbPollIntervalRef.current);
+            callsDbPollIntervalRef.current = null;
+          }
+          return;
+        }
+        void pollCallRowSignaling();
+      }, CALL_SIGNAL_POLL_INTERVAL_MS);
+    }
 
     if (inboxChannel && direction === 'outgoing') {
+      // Send initial invite immediately via REST httpSend while WebSocket subscribes so receiver pops instantly
+      sendIncomingInviteToPeerInbox();
+
       inboxChannel.subscribe((status) => {
         if (status === 'SUBSCRIBED') {
+          outgoingInboxSubscribedRef.current = true;
           sendIncomingInviteToPeerInbox();
+        } else if (
+          status === 'CHANNEL_ERROR' ||
+          status === 'TIMED_OUT' ||
+          status === 'CLOSED'
+        ) {
+          outgoingInboxSubscribedRef.current = false;
         }
       });
 
-      // Periodically re-broadcast ringing invite while waiting so cold-started receivers see it instantly
+      // Fast 1.5s re-broadcast while ringing so backgrounded/waking receivers open immediately
       ringBroadcastIntervalRef.current = window.setInterval(() => {
         if (phaseRef.current !== 'outgoing_ringing' || closedRef.current) return;
         sendIncomingInviteToPeerInbox();
@@ -2569,13 +3169,14 @@ export const CallOverlayModal: React.FC<CallOverlayModalProps> = ({
           callerId: currentUserRef.current.id,
           callType,
         });
-      }, 2500);
+      }, CALL_RING_BROADCAST_INTERVAL_MS);
 
       // 45-second WhatsApp-standard ringing timeout -> Missed call
       ringTimeoutRef.current = window.setTimeout(() => {
         if (phaseRef.current === 'outgoing_ringing' && !closedRef.current) {
           void (async () => {
             recordHistoryOnce(formatMissedCallBubble(callType));
+            void persistCallTablePatch({ status: 'missed' });
             await Promise.all([
               sendRoomSignal('end', {
                 senderId: currentUserRef.current.id,
@@ -2584,13 +3185,17 @@ export const CallOverlayModal: React.FC<CallOverlayModalProps> = ({
                 historyRecorded: true,
               }),
               outgoingInboxRef.current
-                ? outgoingInboxRef.current
-                    .send({
-                      type: 'broadcast',
-                      event: 'cancel_call',
-                      payload: { callId, reason: 'missed' },
-                    })
-                    .catch(() => undefined)
+                ? sendRealtimeBroadcastReliable(
+                    outgoingInboxRef.current as unknown as Parameters<
+                      typeof sendRealtimeBroadcastReliable
+                    >[0],
+                    'cancel_call',
+                    { callId, reason: 'missed' },
+                    {
+                      isSubscribed: outgoingInboxSubscribedRef.current,
+                      preferHttpAlso: true,
+                    }
+                  ).catch(() => undefined)
                 : Promise.resolve(),
               triggerServerPushNotification({
                 receiverId: peerRef.current.id,
@@ -2613,13 +3218,18 @@ export const CallOverlayModal: React.FC<CallOverlayModalProps> = ({
 
     return () => {
       closedRef.current = true;
+      if (typeof window !== 'undefined') {
+        window.removeEventListener(CALL_INBOX_SIGNAL_EVENT, handleInboxRelayEvent);
+      }
       cleanupAllMediaAndSignaling();
     };
   }, [
     callId,
     roomId,
+    peer.id,
     direction,
     callType,
+    addRemoteIceCandidateDeduped,
     attachLocalStreamToVideo,
     attemptIceRestart,
     createConfiguredPeerConnection,
@@ -2627,13 +3237,17 @@ export const CallOverlayModal: React.FC<CallOverlayModalProps> = ({
     exitReconnectingState,
     flushPendingIceCandidates,
     pauseCallTimer,
+    persistCallTablePatch,
     sendRoomSignal,
+    stopAnswerRetry,
+    stopOfferRetry,
     stopReceiverReadyRetry,
     stopRingtone,
     recordHistoryOnce,
     finalizeAndClose,
     getCurrentDurationSeconds,
     cleanupAllMediaAndSignaling,
+    updatePhaseTracked,
   ]);
 
   const didAutoAcceptRef = useRef(false);
@@ -2682,18 +3296,20 @@ export const CallOverlayModal: React.FC<CallOverlayModalProps> = ({
 
       // Attach local audio/video tracks to pre-warmed RTCPeerConnection BEFORE SDP negotiation
       ensureLocalTracksAdded(pc);
-      phaseRef.current = 'connecting';
-      setPhase('connecting');
+      updatePhaseTracked('connecting');
+      void persistCallTablePatch({ status: 'accepted' });
 
-      if (roomSubscribedRef.current) {
-        await sendRoomSignal('accept', {
-          receiverId: currentUserRef.current.id,
-        });
-      } else {
+      // Send `accept` immediately over BOTH call-room (with REST httpSend fallback) AND caller's call-inbox relay
+      if (!roomSubscribedRef.current) {
         queuedAcceptRef.current = true;
       }
+      await sendRoomSignal(
+        'accept',
+        { receiverId: currentUserRef.current.id },
+        { mirrorToPeerInbox: true, preferHttpAlso: true }
+      );
 
-      // If caller's offer already arrived while ringing, apply immediately and send answer!
+      // If caller's offer already arrived while ringing, apply immediately, send answer, AND retry until media connects!
       if (pendingIncomingOfferRef.current) {
         const bufferedOffer = pendingIncomingOfferRef.current;
         pendingIncomingOfferRef.current = null;
@@ -2701,23 +3317,62 @@ export const CallOverlayModal: React.FC<CallOverlayModalProps> = ({
         if (!applyingOfferRef.current) {
           applyingOfferRef.current = true;
           try {
-            if (pc.remoteDescription && pc.signalingState === 'stable' && pc.localDescription) {
-              await sendRoomSignal('answer', {
-                type: 'answer',
-                senderId: currentUserRef.current.id,
-                sdp: pc.localDescription,
-              });
+            let finalAnswer: RTCSessionDescriptionInit;
+            if (
+              pc.remoteDescription &&
+              pc.signalingState === 'stable' &&
+              pc.localDescription
+            ) {
+              finalAnswer = {
+                type: pc.localDescription.type,
+                sdp: pc.localDescription.sdp,
+              };
             } else {
               await pc.setRemoteDescription(new RTCSessionDescription(bufferedOffer));
+              lastAppliedOfferSdpStrRef.current = `${bufferedOffer.type || 'offer'}:${bufferedOffer.sdp || ''}`;
               await flushPendingIceCandidates(pc);
               const answer = await pc.createAnswer();
               await pc.setLocalDescription(answer);
-              await sendRoomSignal('answer', {
+              finalAnswer = {
+                type: answer.type,
+                sdp: answer.sdp,
+              };
+            }
+            lastAnswerSdpRef.current = finalAnswer;
+            void persistCallTablePatch({
+              status: 'accepted',
+              answer_sdp: finalAnswer,
+            });
+            await sendRoomSignal(
+              'answer',
+              {
                 type: 'answer',
                 senderId: currentUserRef.current.id,
-                sdp: answer,
-              });
-            }
+                sdp: finalAnswer,
+              },
+              { preferHttpAlso: true, mirrorToPeerInbox: true }
+            );
+            stopAnswerRetry();
+            answerRetryIntervalRef.current = window.setInterval(() => {
+              if (closedRef.current || hasMediaConnectedRef.current) {
+                stopAnswerRetry();
+                return;
+              }
+              void sendRoomSignal(
+                'accept',
+                { receiverId: currentUserRef.current.id },
+                { mirrorToPeerInbox: true }
+              );
+              void sendRoomSignal(
+                'answer',
+                {
+                  type: 'answer',
+                  senderId: currentUserRef.current.id,
+                  sdp: finalAnswer,
+                },
+                { preferHttpAlso: true, mirrorToPeerInbox: true }
+              );
+            }, CALL_ANSWER_RETRY_MS);
           } finally {
             applyingOfferRef.current = false;
           }
@@ -2732,24 +3387,24 @@ export const CallOverlayModal: React.FC<CallOverlayModalProps> = ({
         }
         if (!roomSubscribedRef.current) {
           queuedReceiverReadyRef.current = true;
-          return;
         }
-        void sendRoomSignal('receiver_ready', {
-          type: 'receiver_ready',
-          receiverId: currentUserRef.current.id,
-          callType,
-        });
+        void sendRoomSignal(
+          'accept',
+          { receiverId: currentUserRef.current.id },
+          { mirrorToPeerInbox: true }
+        );
+        void sendRoomSignal(
+          'receiver_ready',
+          {
+            type: 'receiver_ready',
+            receiverId: currentUserRef.current.id,
+            callType,
+          },
+          { mirrorToPeerInbox: true, preferHttpAlso: true }
+        );
       };
 
-      if (roomSubscribedRef.current) {
-        await sendRoomSignal('receiver_ready', {
-          type: 'receiver_ready',
-          receiverId: currentUserRef.current.id,
-          callType,
-        });
-      } else {
-        queuedReceiverReadyRef.current = true;
-      }
+      emitReceiverReady();
 
       stopReceiverReadyRetry();
       receiverReadyRetryIntervalRef.current = window.setInterval(
@@ -2816,10 +3471,15 @@ export const CallOverlayModal: React.FC<CallOverlayModalProps> = ({
   const handleDeclineIncomingCall = async () => {
     stopRingtone();
     void dismissCallNotificationInSw(callId);
-    await sendRoomSignal('reject', {
-      receiverId: currentUserRef.current.id,
-      reason: 'declined',
-    });
+    void persistCallTablePatch({ status: 'rejected' });
+    await sendRoomSignal(
+      'reject',
+      {
+        receiverId: currentUserRef.current.id,
+        reason: 'declined',
+      },
+      { mirrorToPeerInbox: true, preferHttpAlso: true }
+    );
     finalizeAndClose('Call declined.');
   };
 
@@ -2831,15 +3491,25 @@ export const CallOverlayModal: React.FC<CallOverlayModalProps> = ({
 
     if (isUnansweredOutgoing) {
       recordHistoryOnce(formatMissedCallBubble(callType));
-      if (outgoingInboxRef.current) {
-        void outgoingInboxRef.current
-          .send({
-            type: 'broadcast',
-            event: 'cancel_call',
-            payload: { callId, reason: 'cancelled' },
-          })
-          .catch(() => undefined);
-      }
+      void persistCallTablePatch({ status: 'cancelled' });
+      const cancelInboxTask = outgoingInboxRef.current
+        ? sendRealtimeBroadcastReliable(
+            outgoingInboxRef.current as unknown as Parameters<
+              typeof sendRealtimeBroadcastReliable
+            >[0],
+            'cancel_call',
+            { callId, reason: 'cancelled' },
+            {
+              isSubscribed: outgoingInboxSubscribedRef.current,
+              preferHttpAlso: true,
+            }
+          ).catch(() => undefined)
+        : sendPeerInboxSignalRelay('end', {
+            senderId: currentUserRef.current.id,
+            reason: 'cancelled',
+            durationSeconds: 0,
+            historyRecorded: true,
+          }).catch(() => undefined);
       void triggerServerPushNotification({
         receiverId: peerRef.current.id,
         senderId: currentUserRef.current.id,
@@ -2857,8 +3527,9 @@ export const CallOverlayModal: React.FC<CallOverlayModalProps> = ({
         historyRecorded: true,
       };
       await Promise.all([
-        sendRoomSignal('call_ended', cancelPayload),
-        sendRoomSignal('end', cancelPayload),
+        cancelInboxTask,
+        sendRoomSignal('call_ended', cancelPayload, { preferHttpAlso: true }),
+        sendRoomSignal('end', cancelPayload, { preferHttpAlso: true }),
       ]);
       finalizeAndClose();
       return;
@@ -2866,6 +3537,7 @@ export const CallOverlayModal: React.FC<CallOverlayModalProps> = ({
 
     const summary = formatCompletedCallBubble(callType, dur);
     recordHistoryOnce(summary);
+    void persistCallTablePatch({ status: 'ended' });
     const endPayload = {
       senderId: currentUserRef.current.id,
       reason: 'completed',
@@ -2873,8 +3545,8 @@ export const CallOverlayModal: React.FC<CallOverlayModalProps> = ({
       historyRecorded: true,
     };
     await Promise.all([
-      sendRoomSignal('call_ended', endPayload),
-      sendRoomSignal('end', endPayload),
+      sendRoomSignal('call_ended', endPayload, { preferHttpAlso: true }),
+      sendRoomSignal('end', endPayload, { preferHttpAlso: true }),
     ]);
     finalizeAndClose(
       dur > 0 ? `Call ended · ${formatCallDurationTimer(dur)}` : undefined
@@ -3457,9 +4129,10 @@ export const CallOverlayModal: React.FC<CallOverlayModalProps> = ({
   };
 
   // Enforce Android FLAG_SECURE ONLY while an active 1-on-1 Video Call overlay is open and expanded.
-  // Clears immediately when minimized, ended, voice-only, or screen-sharing.
+  // Clears immediately when ringing on lock screen, minimized, ended, voice-only, or screen-sharing.
   const shouldEnforceVideoCallScreenSecurity =
     callType === 'video' &&
+    phase !== 'incoming_ringing' &&
     !isMinimized &&
     !isScreenSharing &&
     !togglingScreenShare;
@@ -4421,9 +5094,11 @@ export const CallOverlayModal: React.FC<CallOverlayModalProps> = ({
             /* Active / Outgoing WhatsApp-Style Bottom Call Control Bar */
             <div className="relative max-w-lg mx-auto">
               {(() => {
+                const isAndroidApk = isNativeAndroidApk();
                 const audioOutputSupported = isAudioOutputSelectionSupported();
                 const canSwitchAudioOutput =
-                  audioOutputSupported && availableAudioOutputs.length > 1;
+                  isAndroidApk ||
+                  (audioOutputSupported && availableAudioOutputs.length > 1);
                 const showMoreMenuButton =
                   callType === 'video' || canSwitchAudioOutput;
 
@@ -4569,39 +5244,80 @@ export const CallOverlayModal: React.FC<CallOverlayModalProps> = ({
                               </span>
                             </div>
                             <div className="space-y-1">
-                              {availableAudioOutputs.map((output) => {
-                                const isActive =
-                                  selectedAudioOutputId === output.deviceId;
-                                return (
-                                  <button
-                                    key={output.deviceId}
-                                    type="button"
-                                    role="menuitemradio"
-                                    aria-checked={isActive}
-                                    disabled={switchingAudioOutput}
-                                    onClick={() => void handleSelectAudioOutput(output)}
-                                    className={`w-full flex items-center justify-between gap-2 px-2.5 py-2 rounded-xl text-left transition-colors ${
-                                      isActive
-                                        ? 'bg-emerald-500/20 text-white border border-emerald-400/35'
-                                        : 'hover:bg-white/10 text-white/85 border border-transparent'
-                                    }`}
-                                  >
-                                    <div className="flex items-center gap-2.5 min-w-0">
-                                      {output.isBluetooth ? (
-                                        <Bluetooth className="w-4 h-4 text-sky-300 shrink-0" />
-                                      ) : (
-                                        <Volume2 className="w-4 h-4 text-white/80 shrink-0" />
+                              {isAndroidApk ? (
+                                <>
+                                  {[
+                                    { label: 'Speaker', speaker: true },
+                                    { label: 'Phone Earpiece', speaker: false },
+                                  ].map((route) => {
+                                    const isActive =
+                                      nativeSpeakerOn === route.speaker;
+                                    return (
+                                      <button
+                                        key={route.label}
+                                        type="button"
+                                        role="menuitemradio"
+                                        aria-checked={isActive}
+                                        disabled={switchingAudioOutput}
+                                        onClick={() =>
+                                          void handleSelectNativeAudioRoute(
+                                            route.speaker
+                                          )
+                                        }
+                                        className={`w-full flex items-center justify-between gap-2 px-2.5 py-2 rounded-xl text-left transition-colors ${
+                                          isActive
+                                            ? 'bg-emerald-500/20 text-white border border-emerald-400/35'
+                                            : 'hover:bg-white/10 text-white/85 border border-transparent'
+                                        }`}
+                                      >
+                                        <div className="flex items-center gap-2.5 min-w-0">
+                                          <Volume2 className="w-4 h-4 text-white/80 shrink-0" />
+                                          <span className="text-xs font-medium truncate">
+                                            {route.label}
+                                          </span>
+                                        </div>
+                                        {isActive && (
+                                          <Check className="w-4 h-4 text-emerald-300 shrink-0" />
+                                        )}
+                                      </button>
+                                    );
+                                  })}
+                                </>
+                              ) : (
+                                availableAudioOutputs.map((output) => {
+                                  const isActive =
+                                    selectedAudioOutputId === output.deviceId;
+                                  return (
+                                    <button
+                                      key={output.deviceId}
+                                      type="button"
+                                      role="menuitemradio"
+                                      aria-checked={isActive}
+                                      disabled={switchingAudioOutput}
+                                      onClick={() => void handleSelectAudioOutput(output)}
+                                      className={`w-full flex items-center justify-between gap-2 px-2.5 py-2 rounded-xl text-left transition-colors ${
+                                        isActive
+                                          ? 'bg-emerald-500/20 text-white border border-emerald-400/35'
+                                          : 'hover:bg-white/10 text-white/85 border border-transparent'
+                                      }`}
+                                    >
+                                      <div className="flex items-center gap-2.5 min-w-0">
+                                        {output.isBluetooth ? (
+                                          <Bluetooth className="w-4 h-4 text-sky-300 shrink-0" />
+                                        ) : (
+                                          <Volume2 className="w-4 h-4 text-white/80 shrink-0" />
+                                        )}
+                                        <span className="text-xs font-medium truncate">
+                                          {output.label}
+                                        </span>
+                                      </div>
+                                      {isActive && (
+                                        <Check className="w-4 h-4 text-emerald-300 shrink-0" />
                                       )}
-                                      <span className="text-xs font-medium truncate">
-                                        {output.label}
-                                      </span>
-                                    </div>
-                                    {isActive && (
-                                      <Check className="w-4 h-4 text-emerald-300 shrink-0" />
-                                    )}
-                                  </button>
-                                );
-                              })}
+                                    </button>
+                                  );
+                                })
+                              )}
                             </div>
                           </>
                         ) : (

@@ -11,6 +11,8 @@ export interface NativeBackgroundSessionOptions {
   subtitle?: string;
   callType?: 'voice' | 'video';
   ringing?: boolean;
+  incomingRinging?: boolean;
+  speaker?: boolean;
 }
 
 export interface NativePlaylistTrack {
@@ -45,7 +47,10 @@ interface ScreenSecurityPluginInterface {
   isFirebasePushAvailable(): Promise<{ available?: boolean }>;
   setBackgroundSessionState(
     options: NativeBackgroundSessionOptions
-  ): Promise<{ active?: boolean }>;
+  ): Promise<{ active?: boolean; nativeRingtoneActive?: boolean }>;
+  setCallAudioRoute(options: {
+    speaker: boolean;
+  }): Promise<{ speaker?: boolean; applied?: boolean }>;
   saveMediaToDownloads(options: {
     base64Data: string;
     fileName: string;
@@ -271,14 +276,35 @@ export async function setNativeSecureScreen(secure: boolean): Promise<void> {
  */
 export async function setNativeBackgroundSession(
   options: NativeBackgroundSessionOptions
-): Promise<void> {
+): Promise<{ active: boolean; nativeRingtoneActive: boolean }> {
   if (!isNativeAndroidApk() || !isCapacitorPluginAvailable('ScreenSecurity')) {
-    return;
+    return { active: false, nativeRingtoneActive: false };
   }
   try {
-    await ScreenSecurity.setBackgroundSessionState(options);
+    const res = await ScreenSecurity.setBackgroundSessionState(options);
+    return {
+      active: Boolean(res?.active ?? options.active),
+      nativeRingtoneActive: Boolean(res?.nativeRingtoneActive),
+    };
   } catch {
     // Gracefully ignore when plugin method is unavailable on older native wrappers
+    return { active: false, nativeRingtoneActive: false };
+  }
+}
+
+/**
+ * Routes native Android call audio between Speakerphone and Earpiece via AudioManager
+ * (using Android 12+ setCommunicationDevice with legacy setSpeakerphoneOn fallback).
+ */
+export async function setNativeCallAudioRoute(speaker: boolean): Promise<boolean> {
+  if (!isNativeAndroidApk() || !isCapacitorPluginAvailable('ScreenSecurity')) {
+    return false;
+  }
+  try {
+    const res = await ScreenSecurity.setCallAudioRoute({ speaker });
+    return Boolean(res?.applied ?? true);
+  } catch {
+    return false;
   }
 }
 

@@ -43,11 +43,166 @@ export interface IncomingCallInvitePayload {
 
 export const CALL_RING_TIMEOUT_MS = 45_000;
 export const CALL_INCOMING_AUTO_DISMISS_MS = CALL_RING_TIMEOUT_MS + 2_000;
-export const CALL_INITIAL_ICE_TIMEOUT_MS = 25_000;
-export const CALL_RECEIVER_READY_RETRY_MS = 1_500;
+export const CALL_INITIAL_ICE_TIMEOUT_MS = 32_000;
+export const CALL_RECEIVER_READY_RETRY_MS = 1_200;
+export const CALL_OFFER_RETRY_MS = 1_500;
+export const CALL_ANSWER_RETRY_MS = 1_400;
+export const CALL_SIGNAL_POLL_INTERVAL_MS = 1_500;
+export const CALL_RING_BROADCAST_INTERVAL_MS = 1_500;
 export const CALL_HEARTBEAT_INTERVAL_MS = 3_000;
 export const CALL_RECONNECT_MAX_MS = 25_000;
 export const CALL_CONTROLS_AUTOHIDE_MS = 8_000;
+
+export const CALL_INBOX_SIGNAL_EVENT = 'fdc-call-inbox-signal';
+
+export type CallsTableStatus =
+  | 'ringing'
+  | 'accepted'
+  | 'connected'
+  | 'rejected'
+  | 'ended'
+  | 'missed'
+  | 'cancelled';
+
+export interface CallsSignalingRow {
+  id: string;
+  call_id?: string | null;
+  room_id?: string | null;
+  caller_id?: string | null;
+  sender_id?: string | null;
+  receiver_id?: string | null;
+  caller_name?: string | null;
+  caller_avatar?: string | null;
+  call_type?: string | null;
+  type?: string | null;
+  status?: string | null;
+  offer_sdp?: RTCSessionDescriptionInit | null;
+  answer_sdp?: RTCSessionDescriptionInit | null;
+  caller_ice_candidates?: RTCIceCandidateInit[] | null;
+  receiver_ice_candidates?: RTCIceCandidateInit[] | null;
+  created_at?: string | null;
+  updated_at?: string | null;
+}
+
+// Shared auto-detection flags so App.tsx and CallOverlayModal.tsx never spam 404s when `public.calls` isn't installed yet
+let sharedCallsTableMissing = false;
+let sharedCallsSignalingColsMissing = false;
+
+export function isCallsTableMissing(): boolean {
+  return sharedCallsTableMissing;
+}
+
+export function markCallsTableMissing(): void {
+  sharedCallsTableMissing = true;
+}
+
+export function isCallsSignalingColsMissing(): boolean {
+  return sharedCallsTableMissing || sharedCallsSignalingColsMissing;
+}
+
+export function markCallsSignalingColsMissing(): void {
+  sharedCallsSignalingColsMissing = true;
+}
+
+export function classifyCallsTableError(
+  err: { code?: string | null; message?: string | null } | null | undefined
+): 'table_missing' | 'column_or_rls' | 'other' | null {
+  if (!err) return null;
+  const code = String(err.code || '').toUpperCase();
+  const msg = String(err.message || '').toLowerCase();
+  if (
+    code === '42P01' ||
+    code === 'PGRST205' ||
+    msg.includes('could not find the table') ||
+    (msg.includes('relation') && msg.includes('does not exist'))
+  ) {
+    sharedCallsTableMissing = true;
+    return 'table_missing';
+  }
+  if (
+    code === '42703' ||
+    code === 'PGRST204' ||
+    code === '22P02' ||
+    code === '42501' ||
+    msg.includes('column')
+  ) {
+    return 'column_or_rls';
+  }
+  return 'other';
+}
+
+export interface BroadcastCapableChannel {
+  state?: string;
+  send: (args: {
+    type: 'broadcast';
+    event: string;
+    payload: Record<string, unknown>;
+  }) => Promise<unknown>;
+  httpSend?: (
+    event: string,
+    payload: Record<string, unknown>,
+    opts?: { timeout?: number }
+  ) => Promise<unknown>;
+}
+
+/**
+ * Sends a Supabase Realtime broadcast reliably over WebSocket when subscribed,
+ * and falls back explicitly to Supabase Realtime REST `httpSend()` when the socket
+ * is still joining, closed, or timed out (prevents dropped invites/accept/offer/answer on 4G/5G).
+ */
+export async function sendRealtimeBroadcastReliable(
+  channel: BroadcastCapableChannel | null | undefined,
+  event: string,
+  payload: Record<string, unknown>,
+  options?: { preferHttpAlso?: boolean; isSubscribed?: boolean }
+): Promise<boolean> {
+  if (!channel) return false;
+  const chState = channel.state;
+  const wsReady =
+    options?.isSubscribed === true || chState === 'joined';
+
+  let wsOk = false;
+  if (wsReady) {
+    try {
+      const res = await channel.send({
+        type: 'broadcast',
+        event,
+        payload,
+      });
+      wsOk = res === 'ok';
+    } catch {
+      wsOk = false;
+    }
+  }
+
+  if ((!wsOk || options?.preferHttpAlso) && typeof channel.httpSend === 'function') {
+    try {
+      await channel.httpSend(event, payload, { timeout: 6000 });
+      return true;
+    } catch {
+      // Fallback below if httpSend returns 404 on older Realtime servers
+    }
+  }
+
+  if (!wsOk && !wsReady) {
+    try {
+      const res = await channel.send({
+        type: 'broadcast',
+        event,
+        payload,
+      });
+      return res === 'ok';
+    } catch {
+      return false;
+    }
+  }
+
+  return wsOk;
+}
+
+export function buildIceCandidateKey(cand: RTCIceCandidateInit): string {
+  return `${cand.candidate || ''}|${cand.sdpMid || ''}|${cand.sdpMLineIndex ?? ''}`;
+}
 
 export const AUDIO_CALL_CONSTRAINTS: MediaTrackConstraints = {
   echoCancellation: true,
@@ -59,6 +214,8 @@ function buildDefaultIceServers(): RTCIceServer[] {
   const servers: RTCIceServer[] = [
     { urls: 'stun:stun.l.google.com:19302' },
     { urls: 'stun:stun1.l.google.com:19302' },
+    { urls: 'stun:stun2.l.google.com:19302' },
+    { urls: 'stun:stun3.l.google.com:19302' },
     { urls: 'stun:stun.cloudflare.com:3478' },
   ];
 

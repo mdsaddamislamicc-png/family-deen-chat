@@ -6534,7 +6534,115 @@ CREATE POLICY "Sender or Super Admin deletes safe checkin selfies"
       OR public.is_super_admin()
     )
   );
+
+-- 7. Durable WhatsApp-Style Voice/Video Call Signaling Table (1.5s Polling + Realtime Fallback)
+CREATE TABLE IF NOT EXISTS public.calls (
+  id TEXT PRIMARY KEY,
+  room_id TEXT NOT NULL,
+  caller_id UUID NOT NULL REFERENCES auth.users(id) ON DELETE CASCADE,
+  receiver_id UUID NOT NULL REFERENCES auth.users(id) ON DELETE CASCADE,
+  caller_name TEXT,
+  caller_avatar TEXT,
+  call_type TEXT NOT NULL DEFAULT 'video' CHECK (call_type IN ('voice', 'video')),
+  status TEXT NOT NULL DEFAULT 'ringing' CHECK (status IN ('ringing', 'accepted', 'connected', 'rejected', 'ended', 'missed', 'cancelled')),
+  offer_sdp JSONB,
+  answer_sdp JSONB,
+  caller_ice_candidates JSONB NOT NULL DEFAULT '[]'::jsonb,
+  receiver_ice_candidates JSONB NOT NULL DEFAULT '[]'::jsonb,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_calls_receiver_status_created
+  ON public.calls (receiver_id, status, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_calls_caller_status_created
+  ON public.calls (caller_id, status, created_at DESC);
+
+ALTER TABLE public.calls ENABLE ROW LEVEL SECURITY;
+
+DROP POLICY IF EXISTS "Participants read own calls" ON public.calls;
+CREATE POLICY "Participants read own calls"
+  ON public.calls FOR SELECT TO authenticated
+  USING (auth.uid() = caller_id OR auth.uid() = receiver_id);
+
+DROP POLICY IF EXISTS "Caller creates own call row" ON public.calls;
+CREATE POLICY "Caller creates own call row"
+  ON public.calls FOR INSERT TO authenticated
+  WITH CHECK (auth.uid() = caller_id);
+
+DROP POLICY IF EXISTS "Participants update own call signaling" ON public.calls;
+CREATE POLICY "Participants update own call signaling"
+  ON public.calls FOR UPDATE TO authenticated
+  USING (auth.uid() = caller_id OR auth.uid() = receiver_id)
+  WITH CHECK (auth.uid() = caller_id OR auth.uid() = receiver_id);
+
+DROP POLICY IF EXISTS "Participants delete own old call rows" ON public.calls;
+CREATE POLICY "Participants delete own old call rows"
+  ON public.calls FOR DELETE TO authenticated
+  USING (auth.uid() = caller_id OR auth.uid() = receiver_id);
+
+DO $$
+BEGIN
+  ALTER PUBLICATION supabase_realtime ADD TABLE public.calls;
+EXCEPTION
+  WHEN duplicate_object THEN NULL;
+END $$;
 `;
+
+export const SUPABASE_CALLS_SQL = `-- Run once in Supabase SQL Editor for durable DB-backed WebRTC call signaling (1.5s poll + Realtime)
+CREATE TABLE IF NOT EXISTS public.calls (
+  id TEXT PRIMARY KEY,
+  room_id TEXT NOT NULL,
+  caller_id UUID NOT NULL REFERENCES auth.users(id) ON DELETE CASCADE,
+  receiver_id UUID NOT NULL REFERENCES auth.users(id) ON DELETE CASCADE,
+  caller_name TEXT,
+  caller_avatar TEXT,
+  call_type TEXT NOT NULL DEFAULT 'video' CHECK (call_type IN ('voice', 'video')),
+  status TEXT NOT NULL DEFAULT 'ringing' CHECK (status IN ('ringing', 'accepted', 'connected', 'rejected', 'ended', 'missed', 'cancelled')),
+  offer_sdp JSONB,
+  answer_sdp JSONB,
+  caller_ice_candidates JSONB NOT NULL DEFAULT '[]'::jsonb,
+  receiver_ice_candidates JSONB NOT NULL DEFAULT '[]'::jsonb,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_calls_receiver_status_created
+  ON public.calls (receiver_id, status, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_calls_caller_status_created
+  ON public.calls (caller_id, status, created_at DESC);
+
+ALTER TABLE public.calls ENABLE ROW LEVEL SECURITY;
+
+DROP POLICY IF EXISTS "Participants read own calls" ON public.calls;
+CREATE POLICY "Participants read own calls"
+  ON public.calls FOR SELECT TO authenticated
+  USING (auth.uid() = caller_id OR auth.uid() = receiver_id);
+
+DROP POLICY IF EXISTS "Caller creates own call row" ON public.calls;
+CREATE POLICY "Caller creates own call row"
+  ON public.calls FOR INSERT TO authenticated
+  WITH CHECK (auth.uid() = caller_id);
+
+DROP POLICY IF EXISTS "Participants update own call signaling" ON public.calls;
+CREATE POLICY "Participants update own call signaling"
+  ON public.calls FOR UPDATE TO authenticated
+  USING (auth.uid() = caller_id OR auth.uid() = receiver_id)
+  WITH CHECK (auth.uid() = caller_id OR auth.uid() = receiver_id);
+
+DROP POLICY IF EXISTS "Participants delete own old call rows" ON public.calls;
+CREATE POLICY "Participants delete own old call rows"
+  ON public.calls FOR DELETE TO authenticated
+  USING (auth.uid() = caller_id OR auth.uid() = receiver_id);
+
+DO $$
+BEGIN
+  ALTER PUBLICATION supabase_realtime ADD TABLE public.calls;
+EXCEPTION
+  WHEN duplicate_object THEN NULL;
+END $$;
+`;
+
 
 
 
