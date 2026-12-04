@@ -109,6 +109,180 @@ type LoopMode = 'off' | 'hadith' | 'chapter';
 
 const SPEED_OPTIONS = [0.85, 1, 1.25, 1.5] as const;
 const BOTH_MODE_PAUSE_MS = 2500;
+const HADITH_GTX_CACHE_KEY = 'fdc_hadith_hi_gtx_cache_v1';
+const MAX_HADITH_GTX_CACHE_ENTRIES = 450;
+
+function buildHadithCacheKey(
+  bookId: HadithBookId,
+  sectionNumber: number,
+  hadithNumber: number
+): string {
+  return `${bookId}:${sectionNumber}:${hadithNumber}`;
+}
+
+/**
+ * Returns true only when text is genuinely written in Devanagari Hindi script (`\u0900-\u097F`)
+ * rather than English (Latin) or Arabic script.
+ */
+function isDevanagariHindiText(text: string | null | undefined): boolean {
+  const trimmed = (text || '').trim();
+  if (!trimmed) return false;
+  const devanagariCount = (trimmed.match(/[\u0900-\u097F]/g) || []).length;
+  if (devanagariCount === 0) return false;
+  const latinCount = (trimmed.match(/[A-Za-z]/g) || []).length;
+  if (latinCount === 0) return true;
+  return devanagariCount > latinCount;
+}
+
+function getHadithTranslationSourceText(hadith: HadithEntry): string {
+  const en = (hadith.englishText || '').replace(/\s+/g, ' ').trim();
+  if (en) return en;
+  const hi = (hadith.hindiText || '').replace(/\s+/g, ' ').trim();
+  if (hi && !isDevanagariHindiText(hi)) return hi;
+  return (hadith.arabicText || '').replace(/\s+/g, ' ').trim();
+}
+
+function readHadithGtxCache(): Record<string, string> {
+  if (typeof window === 'undefined') return {};
+  try {
+    const raw = window.localStorage.getItem(HADITH_GTX_CACHE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as unknown;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return {};
+    }
+    const clean: Record<string, string> = {};
+    for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+      if (typeof v === 'string' && isDevanagariHindiText(v)) {
+        clean[k] = v.trim();
+      }
+    }
+    return clean;
+  } catch {
+    return {};
+  }
+}
+
+function writeHadithGtxCache(cache: Record<string, string>): void {
+  if (typeof window === 'undefined') return;
+  try {
+    const keys = Object.keys(cache);
+    let toStore = cache;
+    if (keys.length > MAX_HADITH_GTX_CACHE_ENTRIES) {
+      const keepKeys = keys.slice(keys.length - MAX_HADITH_GTX_CACHE_ENTRIES);
+      toStore = {};
+      for (const k of keepKeys) {
+        toStore[k] = cache[k];
+      }
+    }
+    try {
+      window.localStorage.setItem(HADITH_GTX_CACHE_KEY, JSON.stringify(toStore));
+    } catch {
+      // Trim to most recent 180 entries if Android WebView storage quota is tight
+      const trimmedKeys = Object.keys(toStore).slice(-180);
+      const smaller: Record<string, string> = {};
+      for (const k of trimmedKeys) {
+        smaller[k] = toStore[k];
+      }
+      window.localStorage.setItem(HADITH_GTX_CACHE_KEY, JSON.stringify(smaller));
+    }
+  } catch {
+    // Ignore storage failures in restricted WebViews
+  }
+}
+
+function splitTextForGtx(text: string, maxChunkLen = 1100): string[] {
+  const normalized = text.replace(/\s+/g, ' ').trim();
+  if (!normalized) return [];
+  if (normalized.length <= maxChunkLen) return [normalized];
+
+  const chunks: string[] = [];
+  let cursor = 0;
+  while (cursor < normalized.length) {
+    if (normalized.length - cursor <= maxChunkLen) {
+      const tail = normalized.slice(cursor).trim();
+      if (tail) chunks.push(tail);
+      break;
+    }
+    const windowEnd = cursor + maxChunkLen;
+    let splitAt = -1;
+    for (let i = windowEnd; i > cursor + Math.floor(maxChunkLen * 0.45); i -= 1) {
+      const ch = normalized[i - 1];
+      if (
+        ch === '.' ||
+        ch === '?' ||
+        ch === '!' ||
+        ch === ';' ||
+        ch === '।' ||
+        ch === '؟'
+      ) {
+        splitAt = i;
+        break;
+      }
+    }
+    if (splitAt === -1) {
+      const spaceIdx = normalized.lastIndexOf(' ', windowEnd);
+      splitAt = spaceIdx > cursor + 200 ? spaceIdx : windowEnd;
+    }
+    const part = normalized.slice(cursor, splitAt).trim();
+    if (part) chunks.push(part);
+    cursor = splitAt;
+    while (cursor < normalized.length && normalized[cursor] === ' ') {
+      cursor += 1;
+    }
+  }
+  return chunks;
+}
+
+async function translateTextToHindiViaGtx(
+  sourceText: string,
+  signal?: AbortSignal
+): Promise<string | null> {
+  const cleaned = sourceText.replace(/\s+/g, ' ').trim();
+  if (!cleaned) return null;
+  if (isDevanagariHindiText(cleaned)) return cleaned;
+  if (signal?.aborted) return null;
+
+  const chunks = splitTextForGtx(cleaned, 1100);
+  if (chunks.length === 0) return null;
+
+  const translatedParts: string[] = [];
+  for (const chunk of chunks) {
+    if (signal?.aborted) return null;
+    const reqController = new AbortController();
+    const timeoutId = window.setTimeout(() => reqController.abort(), 14000);
+    const onParentAbort = () => reqController.abort();
+    signal?.addEventListener('abort', onParentAbort, { once: true });
+
+    try {
+      const url = `https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=hi&dt=t&q=${encodeURIComponent(
+        chunk
+      )}`;
+      const resp = await fetch(url, {
+        method: 'GET',
+        signal: reqController.signal,
+      });
+      if (!resp.ok) return null;
+      const json = (await resp.json()) as unknown;
+      if (!Array.isArray(json) || !Array.isArray(json[0])) return null;
+      const piece = (json[0] as unknown[])
+        .map((seg) => (Array.isArray(seg) && typeof seg[0] === 'string' ? seg[0] : ''))
+        .join('')
+        .replace(/\s+/g, ' ')
+        .trim();
+      if (!piece) return null;
+      translatedParts.push(piece);
+    } catch {
+      return null;
+    } finally {
+      window.clearTimeout(timeoutId);
+      signal?.removeEventListener('abort', onParentAbort);
+    }
+  }
+
+  const combined = translatedParts.join(' ').replace(/\s+/g, ' ').trim();
+  return isDevanagariHindiText(combined) ? combined : null;
+}
 
 interface WakeLockSentinelLike {
   released?: boolean;
@@ -280,6 +454,16 @@ export const HadithReaderModal: React.FC<HadithReaderModalProps> = ({
   const [editHindiDraft, setEditHindiDraft] = useState<string>('');
   const [savingVerifiedEdit, setSavingVerifiedEdit] = useState<boolean>(false);
 
+  const [localHindiMap, setLocalHindiMap] = useState<Record<string, string>>(
+    () => readHadithGtxCache()
+  );
+  const [gtxTranslatingKeys, setGtxTranslatingKeys] = useState<
+    Record<string, boolean>
+  >({});
+  const [gtxFailedKeys, setGtxFailedKeys] = useState<Record<string, boolean>>(
+    {}
+  );
+
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const activeObjectUrlRef = useRef<string | null>(null);
   const pauseTimerRef = useRef<number | null>(null);
@@ -289,6 +473,10 @@ export const HadithReaderModal: React.FC<HadithReaderModalProps> = ({
   const playSessionIdRef = useRef<number>(0);
   const downloadAbortRef = useRef<AbortController | null>(null);
   const chapterAbortRef = useRef<AbortController | null>(null);
+  const gtxChapterAbortRef = useRef<AbortController | null>(null);
+  const inFlightGtxRef = useRef<Map<string, Promise<string | null>>>(new Map());
+  const localHindiMapRef = useRef<Record<string, string>>(localHindiMap);
+  localHindiMapRef.current = localHindiMap;
   const loadSessionIdRef = useRef<number>(0);
   const pendingJumpHadithNumRef = useRef<number | null>(null);
   const hadithCardRefs = useRef<Record<number, HTMLDivElement | null>>({});
@@ -421,6 +609,8 @@ export const HadithReaderModal: React.FC<HadithReaderModalProps> = ({
       loadSessionIdRef.current += 1;
       chapterAbortRef.current?.abort();
       chapterAbortRef.current = null;
+      gtxChapterAbortRef.current?.abort();
+      gtxChapterAbortRef.current = null;
       setTranslationProgress(null);
     }
   }, [isOpen, stopAllAudio]);
@@ -430,6 +620,7 @@ export const HadithReaderModal: React.FC<HadithReaderModalProps> = ({
       stopAllAudio();
       downloadAbortRef.current?.abort();
       chapterAbortRef.current?.abort();
+      gtxChapterAbortRef.current?.abort();
     };
   }, [stopAllAudio]);
 
@@ -444,12 +635,135 @@ export const HadithReaderModal: React.FC<HadithReaderModalProps> = ({
     setNotifPermission(readNotificationPermission());
   }, [isOpen]);
 
+  const getResolvedHindiText = useCallback(
+    (
+      bookId: HadithBookId,
+      sectionNum: number,
+      hadith: HadithEntry,
+      mapOverride?: Record<string, string>
+    ): string => {
+      if (hadith.adminVerified && isDevanagariHindiText(hadith.hindiText)) {
+        return hadith.hindiText.trim();
+      }
+      if (isDevanagariHindiText(hadith.hindiText)) {
+        return hadith.hindiText.trim();
+      }
+      const cacheKey = buildHadithCacheKey(
+        bookId,
+        sectionNum,
+        hadith.hadithNumber
+      );
+      const cached = (mapOverride ?? localHindiMapRef.current)[cacheKey];
+      if (isDevanagariHindiText(cached)) {
+        return cached.trim();
+      }
+      return '';
+    },
+    []
+  );
+
+  const ensureHadithHindiText = useCallback(
+    async (
+      bookId: HadithBookId,
+      sectionNum: number,
+      hadith: HadithEntry,
+      signal?: AbortSignal
+    ): Promise<string | null> => {
+      const existing = getResolvedHindiText(bookId, sectionNum, hadith);
+      if (existing) return existing;
+
+      const sourceText = getHadithTranslationSourceText(hadith);
+      if (!sourceText) return null;
+
+      const cacheKey = buildHadithCacheKey(
+        bookId,
+        sectionNum,
+        hadith.hadithNumber
+      );
+      const pending = inFlightGtxRef.current.get(cacheKey);
+      if (pending) {
+        return pending;
+      }
+
+      setGtxTranslatingKeys((prev) =>
+        prev[cacheKey] ? prev : { ...prev, [cacheKey]: true }
+      );
+      setGtxFailedKeys((prev) => {
+        if (!prev[cacheKey]) return prev;
+        const next = { ...prev };
+        delete next[cacheKey];
+        return next;
+      });
+
+      const task = (async (): Promise<string | null> => {
+        try {
+          const translated = await translateTextToHindiViaGtx(sourceText, signal);
+          if (translated && isDevanagariHindiText(translated)) {
+            const nextMap = {
+              ...localHindiMapRef.current,
+              [cacheKey]: translated,
+            };
+            localHindiMapRef.current = nextMap;
+            writeHadithGtxCache(nextMap);
+            setLocalHindiMap(nextMap);
+
+            const targetChapterKey = `${bookId}:${sectionNum}`;
+            setChapterData((prev) => {
+              if (!prev || prev.key !== targetChapterKey) return prev;
+              let changed = false;
+              const nextHadiths = prev.hadiths.map((item) => {
+                if (
+                  item.hadithNumber === hadith.hadithNumber &&
+                  !isDevanagariHindiText(item.hindiText)
+                ) {
+                  changed = true;
+                  return { ...item, hindiText: translated };
+                }
+                return item;
+              });
+              return changed ? { ...prev, hadiths: nextHadiths } : prev;
+            });
+            return translated;
+          }
+          if (!signal?.aborted) {
+            setGtxFailedKeys((prev) => ({ ...prev, [cacheKey]: true }));
+          }
+          return null;
+        } finally {
+          inFlightGtxRef.current.delete(cacheKey);
+          setGtxTranslatingKeys((prev) => {
+            if (!prev[cacheKey]) return prev;
+            const next = { ...prev };
+            delete next[cacheKey];
+            return next;
+          });
+        }
+      })();
+
+      inFlightGtxRef.current.set(cacheKey, task);
+      return task;
+    },
+    [getResolvedHindiText]
+  );
+
   const requestHadithTranslationPriority = useCallback(
     (bookId: HadithBookId, sectionNum: number, hadithNumber: number) => {
       const targetKey = `${bookId}:${sectionNum}`;
       prioritizeChapterHadith(bookId, sectionNum, hadithNumber);
 
       const currentData = chapterDataRef.current;
+      const targetEntry =
+        currentData && currentData.key === targetKey
+          ? currentData.hadiths.find((h) => h.hadithNumber === hadithNumber)
+          : undefined;
+      if (
+        targetEntry &&
+        !getResolvedHindiText(bookId, sectionNum, targetEntry) &&
+        getHadithTranslationSourceText(targetEntry)
+      ) {
+        void ensureHadithHindiText(bookId, sectionNum, targetEntry);
+      }
+
       const isIdle = !translationProgressRef.current?.isTranslating;
       if (
         isIdle &&
@@ -458,7 +772,7 @@ export const HadithReaderModal: React.FC<HadithReaderModalProps> = ({
         currentData.hadiths.some(
           (h) =>
             h.hadithNumber === hadithNumber &&
-            !h.hindiText.trim() &&
+            !isDevanagariHindiText(h.hindiText) &&
             h.englishText.trim()
         )
       ) {
@@ -470,22 +784,11 @@ export const HadithReaderModal: React.FC<HadithReaderModalProps> = ({
         ).then((upgraded) => {
           if (upgraded && loadSessionIdRef.current === sessionAtStart) {
             setChapterData(upgraded);
-            const totalCount = upgraded.hadiths.length;
-            const translatedCount = upgraded.hadiths.filter(
-              (h) => h.hindiText.trim().length > 0 || !h.englishText.trim()
-            ).length;
-            setTranslationProgress({
-              chapterKey: upgraded.key,
-              translatedCount,
-              totalCount,
-              isComplete: translatedCount >= totalCount,
-              isTranslating: false,
-            });
           }
         });
       }
     },
-    []
+    [ensureHadithHindiText, getResolvedHindiText]
   );
 
   // Load chapter (0ms from IndexedDB if cached, or 1-2s first 12 Hadiths + background completion)
@@ -603,6 +906,142 @@ export const HadithReaderModal: React.FC<HadithReaderModalProps> = ({
     void loadChapter(selectedBookId, selectedSectionNum);
   }, [isOpen, selectedBookId, selectedSectionNum, loadChapter]);
 
+  // Automatic client-side Google Translate fallback for any Hadith not yet in Devanagari Hindi script
+  const loadedChapterKey = chapterData?.key ?? '';
+  const loadedChapterCount = chapterData?.hadiths.length ?? 0;
+  useEffect(() => {
+    if (!isOpen || !loadedChapterKey || loadedChapterCount === 0) {
+      return;
+    }
+    const data = chapterDataRef.current;
+    if (!data || data.key !== loadedChapterKey) return;
+
+    gtxChapterAbortRef.current?.abort();
+    const controller = new AbortController();
+    gtxChapterAbortRef.current = controller;
+
+    const bookId = data.book.id;
+    const sectionNum = data.section.sectionNumber;
+    const totalCount = data.hadiths.length;
+
+    const computeDoneCount = () =>
+      (chapterDataRef.current?.key === loadedChapterKey
+        ? chapterDataRef.current.hadiths
+        : data.hadiths
+      ).filter(
+        (h) =>
+          Boolean(getResolvedHindiText(bookId, sectionNum, h)) ||
+          !getHadithTranslationSourceText(h)
+      ).length;
+
+    // Order pending Hadiths so the currently visible/active Hadith & nearby cards translate first
+    const pivot = Math.max(0, Math.min(activeHadithIndex, totalCount - 1));
+    const orderedIndices: number[] = [];
+    const seen = new Set<number>();
+    const pushIdx = (i: number) => {
+      if (i >= 0 && i < totalCount && !seen.has(i)) {
+        seen.add(i);
+        orderedIndices.push(i);
+      }
+    };
+    pushIdx(pivot);
+    for (let offset = 1; offset <= 8; offset += 1) {
+      pushIdx(pivot + offset);
+    }
+    for (let offset = 1; offset <= 3; offset += 1) {
+      pushIdx(pivot - offset);
+    }
+    for (let i = 0; i < totalCount; i += 1) {
+      pushIdx(i);
+    }
+
+    const pendingHadiths = orderedIndices
+      .map((i) => data.hadiths[i])
+      .filter(
+        (h) =>
+          !getResolvedHindiText(bookId, sectionNum, h) &&
+          Boolean(getHadithTranslationSourceText(h))
+      );
+
+    if (pendingHadiths.length === 0) {
+      setTranslationProgress({
+        chapterKey: loadedChapterKey,
+        translatedCount: totalCount,
+        totalCount,
+        isComplete: true,
+        isTranslating: false,
+      });
+      return () => controller.abort();
+    }
+
+    let cursor = 0;
+    const CONCURRENCY = 2;
+    setTranslationProgress({
+      chapterKey: loadedChapterKey,
+      translatedCount: computeDoneCount(),
+      totalCount,
+      isComplete: false,
+      isTranslating: true,
+    });
+
+    const worker = async () => {
+      while (!controller.signal.aborted) {
+        const myIdx = cursor;
+        cursor += 1;
+        if (myIdx >= pendingHadiths.length) break;
+        const entry = pendingHadiths[myIdx];
+        if (!getResolvedHindiText(bookId, sectionNum, entry)) {
+          await ensureHadithHindiText(bookId, sectionNum, entry);
+        }
+        if (controller.signal.aborted) break;
+        const done = computeDoneCount();
+        setTranslationProgress({
+          chapterKey: loadedChapterKey,
+          translatedCount: done,
+          totalCount,
+          isComplete: done >= totalCount,
+          isTranslating: done < totalCount && cursor < pendingHadiths.length,
+        });
+        await new Promise<void>((resolve) => {
+          const t = window.setTimeout(resolve, 100);
+          controller.signal.addEventListener(
+            'abort',
+            () => {
+              window.clearTimeout(t);
+              resolve();
+            },
+            { once: true }
+          );
+        });
+      }
+    };
+
+    void Promise.all(Array.from({ length: CONCURRENCY }, () => worker())).then(
+      () => {
+        if (controller.signal.aborted) return;
+        const done = computeDoneCount();
+        setTranslationProgress({
+          chapterKey: loadedChapterKey,
+          translatedCount: done,
+          totalCount,
+          isComplete: done >= totalCount,
+          isTranslating: false,
+        });
+      }
+    );
+
+    return () => {
+      controller.abort();
+    };
+  }, [
+    isOpen,
+    loadedChapterKey,
+    loadedChapterCount,
+    activeHadithIndex,
+    ensureHadithHindiText,
+    getResolvedHindiText,
+  ]);
+
   // Close autocomplete when clicking outside
   useEffect(() => {
     if (!searchFocused) return;
@@ -675,7 +1114,24 @@ export const HadithReaderModal: React.FC<HadithReaderModalProps> = ({
     ): Promise<'ended' | 'aborted' | 'error'> => {
       if (playSessionIdRef.current !== sessionId) return 'aborted';
 
-      const textToSpeak = lang === 'ar' ? hadith.arabicText : hadith.hindiText;
+      const bookId = chapterDataRef.current?.book.id ?? selectedBookId;
+      const sectionNum =
+        chapterDataRef.current?.section.sectionNumber ?? selectedSectionNum;
+
+      let textToSpeak = hadith.arabicText;
+      if (lang === 'hi') {
+        const resolvedHindi = await ensureHadithHindiText(
+          bookId,
+          sectionNum,
+          hadith
+        );
+        if (playSessionIdRef.current !== sessionId) return 'aborted';
+        // Strict guard: NEVER send English/Latin text to Hindi TTS
+        if (!resolvedHindi || !isDevanagariHindiText(resolvedHindi)) {
+          return 'error';
+        }
+        textToSpeak = resolvedHindi;
+      }
       if (!textToSpeak.trim()) return 'ended';
 
       if (!audioRef.current) {
@@ -692,16 +1148,16 @@ export const HadithReaderModal: React.FC<HadithReaderModalProps> = ({
         activeObjectUrlRef.current = null;
       }
 
-      const bookId = chapterDataRef.current?.book.id ?? selectedBookId;
-      const sectionNum =
-        chapterDataRef.current?.section.sectionNumber ?? selectedSectionNum;
-
-      const cachedUrl = await getCachedHadithAudioUrl(
-        bookId,
-        sectionNum,
-        hadith.hadithNumber,
-        lang
-      );
+      const canUseCachedAudio =
+        lang === 'ar' || isDevanagariHindiText(hadith.hindiText);
+      const cachedUrl = canUseCachedAudio
+        ? await getCachedHadithAudioUrl(
+            bookId,
+            sectionNum,
+            hadith.hadithNumber,
+            lang
+          )
+        : null;
       if (playSessionIdRef.current !== sessionId) {
         if (cachedUrl) URL.revokeObjectURL(cachedUrl);
         return 'aborted';
@@ -823,7 +1279,7 @@ export const HadithReaderModal: React.FC<HadithReaderModalProps> = ({
       }
       return result;
     },
-    [selectedBookId, selectedSectionNum]
+    [ensureHadithHindiText, selectedBookId, selectedSectionNum]
   );
 
   // Active <audio> keep-alive during the 2.5s gap so Android/Chrome stays awake in background
@@ -901,11 +1357,22 @@ export const HadithReaderModal: React.FC<HadithReaderModalProps> = ({
       const mode = overrideMode ?? playbackModeRef.current;
       const hadith = data.hadiths[index];
 
-      if (!hadith.hindiText.trim() && hadith.englishText.trim()) {
-        requestHadithTranslationPriority(
+      const existingHindi = getResolvedHindiText(
+        data.book.id,
+        data.section.sectionNumber,
+        hadith
+      );
+      const hasHindiSource = Boolean(
+        existingHindi || getHadithTranslationSourceText(hadith)
+      );
+
+      // Kick off client-side Devanagari Hindi translation early (so during Arabic audio in Both mode it's already ready)
+      let prefetchHindiPromise: Promise<string | null> | null = null;
+      if ((mode === 'hindi' || mode === 'both') && !existingHindi && hasHindiSource) {
+        prefetchHindiPromise = ensureHadithHindiText(
           data.book.id,
           data.section.sectionNumber,
-          hadith.hadithNumber
+          hadith
         );
       }
 
@@ -918,8 +1385,7 @@ export const HadithReaderModal: React.FC<HadithReaderModalProps> = ({
         (mode === 'arabic' || (mode === 'both' && startStep !== 'hindi')) &&
         Boolean(hadith.arabicText.trim());
       const shouldPlayHindi =
-        (mode === 'hindi' || mode === 'both') &&
-        Boolean(hadith.hindiText.trim());
+        (mode === 'hindi' || mode === 'both') && hasHindiSource;
 
       if (shouldPlayArabic) {
         setPausedStep('arabic');
@@ -952,12 +1418,32 @@ export const HadithReaderModal: React.FC<HadithReaderModalProps> = ({
       if (shouldPlayHindi) {
         setPausedStep('hindi');
         setPlaybackStatus('playing_hindi');
-        const hiRes = await playSingleAudioTrack(hadith, 'hi', sessionId);
-        if (hiRes === 'aborted' || playSessionIdRef.current !== sessionId) {
+        const verifiedHindi = prefetchHindiPromise
+          ? await prefetchHindiPromise
+          : await ensureHadithHindiText(
+              data.book.id,
+              data.section.sectionNumber,
+              hadith
+            );
+        if (playSessionIdRef.current !== sessionId) {
           return;
         }
-        if (hiRes === 'error') {
-          onNotifyToast?.('Hindi audio unavailable for this Hadith.');
+        if (!verifiedHindi || !isDevanagariHindiText(verifiedHindi)) {
+          onNotifyToast?.(
+            'हिंदी अनुवाद अभी उपलब्ध नहीं है — कृपया इंटरनेट कनेक्शन चेक करें।'
+          );
+        } else {
+          const hadithWithHindi: HadithEntry = {
+            ...hadith,
+            hindiText: verifiedHindi,
+          };
+          const hiRes = await playSingleAudioTrack(hadithWithHindi, 'hi', sessionId);
+          if (hiRes === 'aborted' || playSessionIdRef.current !== sessionId) {
+            return;
+          }
+          if (hiRes === 'error') {
+            onNotifyToast?.('Hindi audio unavailable for this Hadith.');
+          }
         }
       }
 
@@ -980,10 +1466,11 @@ export const HadithReaderModal: React.FC<HadithReaderModalProps> = ({
       }
     },
     [
+      ensureHadithHindiText,
+      getResolvedHindiText,
       onNotifyToast,
       playSilentGapKeepAlive,
       playSingleAudioTrack,
-      requestHadithTranslationPriority,
       scrollToHadithNumber,
       stopAllAudio,
     ]
@@ -1018,16 +1505,6 @@ export const HadithReaderModal: React.FC<HadithReaderModalProps> = ({
       stopAllAudio();
       const sessionId = ++playSessionIdRef.current;
       const hadith = data.hadiths[index];
-      if (track === 'hi' && !hadith.hindiText.trim() && hadith.englishText.trim()) {
-        requestHadithTranslationPriority(
-          data.book.id,
-          data.section.sectionNumber,
-          hadith.hadithNumber
-        );
-        onNotifyToast?.('Translating this Hadith to Hindi now — please tap Hindi again in 1–2s.');
-        stopAllAudio();
-        return;
-      }
 
       setActiveHadithIndex(index);
       setActiveSoloTrack(track);
@@ -1037,23 +1514,41 @@ export const HadithReaderModal: React.FC<HadithReaderModalProps> = ({
         scrollToHadithNumber(hadith.hadithNumber);
       }
 
-      const res = await playSingleAudioTrack(hadith, track, sessionId);
+      let entryToPlay: HadithEntry = hadith;
+      if (track === 'hi') {
+        const verifiedHindi = await ensureHadithHindiText(
+          data.book.id,
+          data.section.sectionNumber,
+          hadith
+        );
+        if (playSessionIdRef.current !== sessionId) return;
+        if (!verifiedHindi || !isDevanagariHindiText(verifiedHindi)) {
+          onNotifyToast?.(
+            'हिंदी अनुवाद अभी लोड नहीं हो सका — कृपया इंटरनेट चेक करके दोबारा दबाएं।'
+          );
+          stopAllAudio();
+          return;
+        }
+        entryToPlay = { ...hadith, hindiText: verifiedHindi };
+      }
+
+      const res = await playSingleAudioTrack(entryToPlay, track, sessionId);
       if (playSessionIdRef.current !== sessionId) return;
       if (res === 'error') {
         onNotifyToast?.(
           track === 'ar'
             ? 'Unable to stream Arabic Hadith audio.'
-            : 'Unable to stream Hindi Hadith audio.'
+            : 'Hindi audio unavailable for this Hadith.'
         );
       }
       stopAllAudio();
     },
     [
       activeHadithIndex,
+      ensureHadithHindiText,
       onNotifyToast,
       playSingleAudioTrack,
       playbackStatus,
-      requestHadithTranslationPriority,
       runContinuousHadith,
       scrollToHadithNumber,
       stopAllAudio,
@@ -1191,7 +1686,10 @@ export const HadithReaderModal: React.FC<HadithReaderModalProps> = ({
           const targetHadith = chapterData.hadiths[idx];
           if (targetHadith) {
             scrollToHadithNumber(targetHadith.hadithNumber);
-            if (!targetHadith.hindiText.trim() && targetHadith.englishText.trim()) {
+            if (
+              !getResolvedHindiText(bookId, sectionNum, targetHadith) &&
+              getHadithTranslationSourceText(targetHadith)
+            ) {
               requestHadithTranslationPriority(
                 bookId,
                 sectionNum,
@@ -1214,6 +1712,7 @@ export const HadithReaderModal: React.FC<HadithReaderModalProps> = ({
     },
     [
       chapterData,
+      getResolvedHindiText,
       requestHadithTranslationPriority,
       scrollToHadithNumber,
       selectedBookId,
@@ -1340,7 +1839,15 @@ export const HadithReaderModal: React.FC<HadithReaderModalProps> = ({
           sectionNumber: data.section.sectionNumber,
           sectionTitle: data.section.title,
           hadithNumber: hadith.hadithNumber,
-          currentHindiText: hadith.hindiText || hadith.englishText || '',
+          currentHindiText:
+            getResolvedHindiText(
+              data.book.id,
+              data.section.sectionNumber,
+              hadith
+            ) ||
+            hadith.hindiText ||
+            hadith.englishText ||
+            '',
           comment: trimmed,
         });
         if (res.ok) {
@@ -1358,7 +1865,12 @@ export const HadithReaderModal: React.FC<HadithReaderModalProps> = ({
         setSubmittingReport(false);
       }
     },
-    [onNotifyToast, onSubmitHadithCorrection, reportCommentDraft]
+    [
+      getResolvedHindiText,
+      onNotifyToast,
+      onSubmitHadithCorrection,
+      reportCommentDraft,
+    ]
   );
 
   const handleOpenAdminEditBox = useCallback(
@@ -1370,9 +1882,13 @@ export const HadithReaderModal: React.FC<HadithReaderModalProps> = ({
       }
       setReportingHadithNum(null);
       setEditingHadithNum(hadith.hadithNumber);
-      setEditHindiDraft(hadith.hindiText || hadith.englishText || '');
+      const data = chapterDataRef.current;
+      const resolvedHi = data
+        ? getResolvedHindiText(data.book.id, data.section.sectionNumber, hadith)
+        : '';
+      setEditHindiDraft(resolvedHi || hadith.hindiText || hadith.englishText || '');
     },
-    [editingHadithNum]
+    [editingHadithNum, getResolvedHindiText]
   );
 
   const handleSaveAdminVerifiedHindi = useCallback(
@@ -1392,6 +1908,17 @@ export const HadithReaderModal: React.FC<HadithReaderModalProps> = ({
           trimmed,
           verifiedByLabel
         );
+        if (isDevanagariHindiText(trimmed)) {
+          const cacheKey = buildHadithCacheKey(
+            data.book.id,
+            data.section.sectionNumber,
+            hadith.hadithNumber
+          );
+          const nextMap = { ...localHindiMapRef.current, [cacheKey]: trimmed };
+          localHindiMapRef.current = nextMap;
+          writeHadithGtxCache(nextMap);
+          setLocalHindiMap(nextMap);
+        }
         setChapterData(updatedChapter);
         setEditingHadithNum(null);
         setEditHindiDraft('');
@@ -1695,15 +2222,23 @@ export const HadithReaderModal: React.FC<HadithReaderModalProps> = ({
       return chapterData.hadiths.filter((h) => h.hadithNumber === num);
     }
     return chapterData.hadiths
-      .filter(
-        (h) =>
+      .filter((h) => {
+        const resolvedHi = getResolvedHindiText(
+          chapterData.book.id,
+          chapterData.section.sectionNumber,
+          h,
+          localHindiMap
+        );
+        return (
+          resolvedHi.toLowerCase().includes(q) ||
           h.hindiText.toLowerCase().includes(q) ||
           h.englishText.toLowerCase().includes(q) ||
           h.narrator.toLowerCase().includes(q) ||
           h.arabicText.includes(searchQuery.trim())
-      )
+        );
+      })
       .slice(0, 6);
-  }, [chapterData, searchQuery]);
+  }, [chapterData, getResolvedHindiText, localHindiMap, searchQuery]);
 
   // If user searches inside the open chapter for a Hadith further down, prioritize its batch next
   useEffect(() => {
@@ -2101,7 +2636,12 @@ export const HadithReaderModal: React.FC<HadithReaderModalProps> = ({
                           {h.narrator ? ` · ${h.narrator}` : ''}
                         </p>
                         <p className="text-xs text-[#0F2419] line-clamp-2">
-                          {h.hindiText || h.englishText}
+                          {getResolvedHindiText(
+                            currentBook.id,
+                            currentSection.sectionNumber,
+                            h,
+                            localHindiMap
+                          ) || 'हिंदी अनुवाद लोड हो रहा है...'}
                         </p>
                       </button>
                     ))}
@@ -2432,6 +2972,30 @@ export const HadithReaderModal: React.FC<HadithReaderModalProps> = ({
                 const isPlayingThisHindi =
                   isActive && playbackStatus === 'playing_hindi';
 
+                const cacheKey = buildHadithCacheKey(
+                  currentBook.id,
+                  currentSection.sectionNumber,
+                  hadith.hadithNumber
+                );
+                const resolvedHindiText = getResolvedHindiText(
+                  currentBook.id,
+                  currentSection.sectionNumber,
+                  hadith,
+                  localHindiMap
+                );
+                const hasTranslationSource = Boolean(
+                  getHadithTranslationSourceText(hadith)
+                );
+                const isTranslatingThisHindi =
+                  !resolvedHindiText &&
+                  hasTranslationSource &&
+                  (Boolean(gtxTranslatingKeys[cacheKey]) ||
+                    !gtxFailedKeys[cacheKey]);
+                const isFailedThisHindi =
+                  !resolvedHindiText &&
+                  hasTranslationSource &&
+                  Boolean(gtxFailedKeys[cacheKey]);
+
                 const gradeTone =
                   hadith.grade.label === 'Sahih'
                     ? 'text-[#15803D]'
@@ -2579,19 +3143,40 @@ export const HadithReaderModal: React.FC<HadithReaderModalProps> = ({
                       </button>
 
                       <div className="flex-1 space-y-1.5 min-w-0">
-                        {!hadith.hindiText &&
-                          hadith.englishText &&
-                          translationProgress?.isTranslating && (
-                            <p className="text-[11px] font-medium text-[#15803D] flex items-center gap-1.5">
-                              <Loader2 className="w-3 h-3 animate-spin shrink-0" />
-                              <span>Hindi translation loading in background...</span>
+                        {resolvedHindiText ? (
+                          <p className="text-[15px] sm:text-base leading-relaxed text-[#2E523A] select-text">
+                            {resolvedHindiText}
+                          </p>
+                        ) : isTranslatingThisHindi ? (
+                          <p className="text-sm font-medium text-[#15803D] flex items-center gap-2 py-1">
+                            <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+                            <span>हिंदी अनुवाद लोड हो रहा है...</span>
+                          </p>
+                        ) : isFailedThisHindi ? (
+                          <div className="space-y-1.5 py-0.5">
+                            <p className="text-xs font-medium text-amber-800">
+                              हिंदी अनुवाद लोड नहीं हो सका। इंटरनेट चेक करके पुनः प्रयास करें।
                             </p>
-                          )}
-                        <p className="text-[15px] sm:text-base leading-relaxed text-[#2E523A] select-text">
-                          {hadith.hindiText ||
-                            hadith.englishText ||
-                            'Translation unavailable.'}
-                        </p>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                void ensureHadithHindiText(
+                                  currentBook.id,
+                                  currentSection.sectionNumber,
+                                  hadith
+                                )
+                              }
+                              className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border border-[#15803D]/35 bg-[#F2F6F3] hover:bg-[#E2EBE4] text-xs font-semibold text-[#14532D] transition-colors"
+                            >
+                              <RefreshCw className="w-3 h-3" />
+                              <span>हिंदी में अनुवाद करें</span>
+                            </button>
+                          </div>
+                        ) : (
+                          <p className="text-sm text-[#4A6355]">
+                            अनुवाद उपलब्ध नहीं है।
+                          </p>
+                        )}
                         <p className="text-[11px] text-[#4A6355]">
                           {hadith.referenceText} · {hadith.grade.detail}
                         </p>

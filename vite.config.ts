@@ -18,12 +18,30 @@ export default defineConfig(() => {
     fs.existsSync(path.resolve(configDir, 'android/app/google-services.json')) ||
     fs.existsSync(path.resolve(configDir, 'google-services.json'));
 
+  const parsedAppBuildNumber = Number.parseInt(
+    process.env.VITE_APP_BUILD_NUMBER || process.env.GITHUB_RUN_NUMBER || '0',
+    10
+  );
+  const appBuildNumber =
+    Number.isFinite(parsedAppBuildNumber) && parsedAppBuildNumber > 0
+      ? parsedAppBuildNumber
+      : 0;
+  const appBuildSha = String(
+    process.env.VITE_APP_BUILD_SHA || process.env.GITHUB_SHA || ''
+  ).trim();
+  const appBuildTime = String(
+    process.env.VITE_APP_BUILD_TIME || new Date().toISOString()
+  ).trim();
+
   return {
     base: './',
     define: {
       __CAPACITOR_GOOGLE_SERVICES_CONFIGURED__: JSON.stringify(
         hasGoogleServicesJson
       ),
+      __APP_BUILD_NUMBER__: JSON.stringify(appBuildNumber),
+      __APP_BUILD_SHA__: JSON.stringify(appBuildSha),
+      __APP_BUILD_TIME__: JSON.stringify(appBuildTime),
     },
     plugins: [
       react(),

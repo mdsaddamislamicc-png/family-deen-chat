@@ -76,7 +76,115 @@ export const supabase = createClient(SUPABASE_URL, SUPABASE_ANON_KEY, {
     detectSessionInUrl: !isCapacitorNativeRuntime,
     ...(isCapacitorNativeRuntime ? { lock: capacitorSafeAuthLock } : {}),
   },
+  realtime: {
+    heartbeatIntervalMs: 15_000,
+    params: {
+      eventsPerSecond: 10,
+    },
+  },
 });
+
+let lastRealtimeAuthToken: string | null = null;
+let lastRealtimeReconnectAt = 0;
+
+/**
+ * Keeps Supabase Realtime WebSocket JWT synchronized with the active Auth session.
+ * Required inside Capacitor Android WebView (`https://localhost`) where tokens
+ * refresh or sockets resume after background sleep.
+ */
+export async function syncSupabaseRealtimeAuth(
+  explicitAccessToken?: string | null
+): Promise<string | null> {
+  try {
+    let token = explicitAccessToken;
+    if (token === undefined) {
+      const { data } = await supabase.auth.getSession();
+      token = data.session?.access_token ?? null;
+    }
+    if (token) {
+      lastRealtimeAuthToken = token;
+      await supabase.realtime.setAuth(token);
+      return token;
+    }
+    if (explicitAccessToken === null && lastRealtimeAuthToken !== null) {
+      lastRealtimeAuthToken = null;
+      await supabase.realtime.setAuth(null);
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Re-authenticates and reconnects Supabase Realtime WebSocket when the app
+ * resumes from background, refreshes its session, or regains mobile/Wi-Fi network.
+ */
+export async function reconnectSupabaseRealtime(options?: {
+  accessToken?: string | null;
+  force?: boolean;
+}): Promise<void> {
+  const now = Date.now();
+  if (!options?.force && now - lastRealtimeReconnectAt < 2000) {
+    return;
+  }
+  lastRealtimeReconnectAt = now;
+
+  try {
+    await syncSupabaseRealtimeAuth(options?.accessToken);
+    if (!supabase.realtime.isConnected()) {
+      supabase.realtime.connect();
+    } else if (options?.force) {
+      supabase.realtime.connect();
+    }
+    const channels = supabase.getChannels();
+    for (const ch of channels) {
+      const state = (ch as unknown as { state?: string }).state;
+      if (state === 'closed' || state === 'errored') {
+        try {
+          ch.subscribe();
+        } catch {
+          // Ignore individual channel resubscribe error
+        }
+      }
+    }
+  } catch {
+    // Non-fatal: polling fallback and next resume cycle will retry
+  }
+}
+
+if (typeof window !== 'undefined') {
+  void syncSupabaseRealtimeAuth();
+  try {
+    supabase.auth.onAuthStateChange((event, session) => {
+      if (
+        event === 'INITIAL_SESSION' ||
+        event === 'SIGNED_IN' ||
+        event === 'TOKEN_REFRESHED'
+      ) {
+        const token = session?.access_token ?? null;
+        if (token) {
+          void syncSupabaseRealtimeAuth(token).then(() => {
+            if (
+              (event === 'SIGNED_IN' || event === 'TOKEN_REFRESHED') &&
+              !supabase.realtime.isConnected()
+            ) {
+              try {
+                supabase.realtime.connect();
+              } catch {
+                // ignore
+              }
+            }
+          });
+        }
+      } else if (event === 'SIGNED_OUT') {
+        void syncSupabaseRealtimeAuth(null);
+      }
+    });
+  } catch {
+    // Ignore listener bootstrap errors in restricted WebViews
+  }
+}
 
 export type VerificationStatus =
   | 'pending'

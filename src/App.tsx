@@ -77,6 +77,7 @@ import {
   readCachedSosTrustedContacts,
   readCachedDiscoverability,
   readCachedSuperAdminDualSecretHashes,
+  reconnectSupabaseRealtime,
   REQUIRE_ADMIN_APPROVAL_SETTING_KEY,
   resolveMessageStatus,
   retryOnNetworkError,
@@ -93,6 +94,7 @@ import {
   SuperAdminDualSecretHashes,
   supabase,
   SUPABASE_RLS_FIX_SQL,
+  syncSupabaseRealtimeAuth,
   updateOwnProfileDiscoverability,
   UserDeviceRecord,
   VAULT_SECRET_1_SETTING_KEY,
@@ -290,6 +292,7 @@ import {
   hideNativeSplashScreen,
   isNativeAndroidApk,
   isNativeCapacitorPlatform,
+  registerCapacitorAppStateChange,
   registerCapacitorBackButton,
   subscribeNativeAndroidPushEvents,
 } from './lib/capacitorBridge';
@@ -333,6 +336,7 @@ import {
 } from './components/HadithReaderModal';
 import { QasasUlAmbiyaModal } from './components/QasasUlAmbiyaModal';
 import { AppGuideModal } from './components/AppGuideModal';
+import { AppUpdateBanner } from './components/AppUpdateBanner';
 import { AiAssistantModal } from './components/AiAssistantModal';
 import { KidsTouchCanvasModal } from './components/KidsTouchCanvasModal';
 import { KidsDressUpModal } from './components/KidsDressUpModal';
@@ -1148,6 +1152,12 @@ export default function App() {
   const [peerLastSeenMap, setPeerLastSeenMap] = useState<
     Record<string, string>
   >({});
+  const [dbPeerLastSeenMap, setDbPeerLastSeenMap] = useState<
+    Record<string, string>
+  >({});
+  const [presenceHeartbeatTick, setPresenceHeartbeatTick] = useState<number>(
+    () => Date.now()
+  );
   const [typingByRoom, setTypingByRoom] = useState<Record<string, boolean>>({});
   const [pushStatus, setPushStatus] = useState<PushPermissionState>(() =>
     getPushPermissionState()
@@ -1223,7 +1233,17 @@ export default function App() {
     updatedAt: string;
   } | null>(null);
   const lastSeenMissingColRef = useRef(false);
+  const lastSeenColumnRef = useRef<'last_seen_at' | 'last_seen'>('last_seen_at');
   const lastSeenWriteAtRef = useRef<number>(0);
+  const presenceLeftAtRef = useRef<Record<string, number>>({});
+  const presencePayloadBuilderRef = useRef<
+    (() => Record<string, unknown>) | null
+  >(null);
+  const callsTableMissingRef = useRef(false);
+  const callsTableWriteUnsupportedRef = useRef(false);
+  const polledCallIdsRef = useRef<Set<string>>(new Set());
+  const dismissedCallIdsRef = useRef<Set<string>>(new Set());
+  const nativeFastPollRef = useRef<(() => Promise<void>) | null>(null);
   const everVerifiedUidsRef = useRef<Set<string>>(
     new Set(
       initialBootstrap.currentUser?.verification_status === 'verified'
@@ -1808,6 +1828,10 @@ export default function App() {
       clearAllPendingAutoReplyTimers();
       setInitializing(false);
       return { profile: null, schemaMissing: false, rlsBlocked: false };
+    }
+
+    if (session.access_token) {
+      void syncSupabaseRealtimeAuth(session.access_token);
     }
 
     // Step 1: Mandatory Email Confirmation Gate before directory or request access
@@ -2766,6 +2790,20 @@ export default function App() {
     );
     setCurrentUser(myProfile);
     setProfiles(profileList);
+    setDbPeerLastSeenMap((prev) => {
+      let changed = false;
+      const next = { ...prev };
+      for (const p of profileList) {
+        if (!p.last_seen_at) continue;
+        const incomingMs = new Date(p.last_seen_at).getTime();
+        const prevMs = next[p.id] ? new Date(next[p.id]).getTime() : 0;
+        if (Number.isFinite(incomingMs) && incomingMs > prevMs) {
+          next[p.id] = p.last_seen_at;
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
+    });
     setModerationLogs(nextModerationLogs);
     const resolvedIsHelperAdmin =
       !isAdminAuthorized &&
@@ -2891,8 +2929,22 @@ export default function App() {
 
   useEffect(() => {
     void loadAppData();
-    const { data: authSub } = supabase.auth.onAuthStateChange((event) => {
-      if (event === 'INITIAL_SESSION' || event === 'USER_UPDATED') return;
+    const { data: authSub } = supabase.auth.onAuthStateChange((event, session) => {
+      if (event === 'INITIAL_SESSION') {
+        if (session?.access_token) {
+          void syncSupabaseRealtimeAuth(session.access_token);
+        }
+        return;
+      }
+      if (event === 'SIGNED_OUT') {
+        void syncSupabaseRealtimeAuth(null);
+      } else if (event === 'SIGNED_IN' || event === 'TOKEN_REFRESHED') {
+        void reconnectSupabaseRealtime({
+          accessToken: session?.access_token ?? null,
+          force: true,
+        });
+      }
+      if (event === 'USER_UPDATED') return;
       if (event === 'SIGNED_IN') {
         isNewSignInRef.current = true;
         setSuperAdminModalOpen(false);
@@ -2968,6 +3020,11 @@ export default function App() {
                   ...prev,
                   [nextRow.id]: nextRow.last_seen_at!,
                 }));
+                setDbPeerLastSeenMap((prev) => ({
+                  ...prev,
+                  [nextRow.id]: nextRow.last_seen_at!,
+                }));
+                setPresenceHeartbeatTick(Date.now());
               }
               return;
             }
@@ -3320,7 +3377,11 @@ export default function App() {
           }
         }
       )
-      .subscribe();
+      .subscribe((status) => {
+        if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT') {
+          void reconnectSupabaseRealtime();
+        }
+      });
 
     const settingsBroadcastChannel = supabase
       .channel('app-settings-sync', { config: { broadcast: { self: false } } })
@@ -3657,31 +3718,146 @@ export default function App() {
     return () => window.clearInterval(timer);
   }, [currentUser]);
 
-  // Persist last_seen_at gracefully (throttled to avoid Realtime update storms)
+  // Persist profiles.last_seen_at (with automatic fallback to profiles.last_seen) every 15s while open
   const updateOwnLastSeen = useCallback(
     async (userId: string, force = false) => {
       if (lastSeenMissingColRef.current) return;
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
       const now = Date.now();
-      if (!force && now - lastSeenWriteAtRef.current < 30_000) return;
+      if (!force && now - lastSeenWriteAtRef.current < 12_000) return;
       lastSeenWriteAtRef.current = now;
       const nowIso = new Date().toISOString();
+      const col = lastSeenColumnRef.current;
       const { error } = await supabase
         .from('profiles')
-        .update({ last_seen_at: nowIso })
+        .update(col === 'last_seen_at' ? { last_seen_at: nowIso } : { last_seen: nowIso })
         .eq('id', userId);
       if (
         error &&
         (error.code === '42703' ||
           error.code === 'PGRST204' ||
-          error.message.includes('last_seen_at'))
+          error.message.includes(col))
       ) {
-        lastSeenMissingColRef.current = true;
+        if (col === 'last_seen_at') {
+          lastSeenColumnRef.current = 'last_seen';
+          const { error: fallbackErr } = await supabase
+            .from('profiles')
+            .update({ last_seen: nowIso })
+            .eq('id', userId);
+          if (
+            fallbackErr &&
+            (fallbackErr.code === '42703' ||
+              fallbackErr.code === 'PGRST204' ||
+              fallbackErr.message.includes('last_seen'))
+          ) {
+            lastSeenMissingColRef.current = true;
+          }
+        } else {
+          lastSeenMissingColRef.current = true;
+        }
       }
     },
     []
   );
 
-  // Global Family Online Presence Channel (Zero DB bloat during online sessions; paused if Super Admin Gate is locked)
+  // Lightweight 15s read of peer last_seen timestamps so "Online" works even when WebSocket Presence lags
+  const refreshPeerLastSeenHeartbeats = useCallback(async () => {
+    if (lastSeenMissingColRef.current) return;
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+    const col = lastSeenColumnRef.current;
+    try {
+      const { data, error } = await supabase
+        .from('profiles')
+        .select(`id, ${col}`)
+        .limit(250);
+      if (error) {
+        if (
+          error.code === '42703' ||
+          error.code === 'PGRST204' ||
+          error.message.includes(col)
+        ) {
+          if (col === 'last_seen_at') {
+            lastSeenColumnRef.current = 'last_seen';
+          } else {
+            lastSeenMissingColRef.current = true;
+          }
+        }
+        return;
+      }
+      if (!Array.isArray(data) || data.length === 0) {
+        setPresenceHeartbeatTick(Date.now());
+        return;
+      }
+      const rows = data as unknown as Array<{
+        id?: string;
+        last_seen_at?: string | null;
+        last_seen?: string | null;
+      }>;
+      setDbPeerLastSeenMap((prev) => {
+        let changed = false;
+        const next = { ...prev };
+        for (const row of rows) {
+          const id = row?.id;
+          const ts = row?.last_seen_at ?? row?.last_seen ?? null;
+          if (!id || !ts) continue;
+          const nextMs = new Date(ts).getTime();
+          const prevMs = next[id] ? new Date(next[id]).getTime() : 0;
+          if (Number.isFinite(nextMs) && nextMs > prevMs) {
+            next[id] = ts;
+            changed = true;
+          }
+        }
+        return changed ? next : prev;
+      });
+      setPeerLastSeenMap((prev) => {
+        let changed = false;
+        const next = { ...prev };
+        for (const row of rows) {
+          const id = row?.id;
+          const ts = row?.last_seen_at ?? row?.last_seen ?? null;
+          if (!id || !ts) continue;
+          const nextMs = new Date(ts).getTime();
+          const prevMs = next[id] ? new Date(next[id]).getTime() : 0;
+          if (Number.isFinite(nextMs) && nextMs > prevMs) {
+            next[id] = ts;
+            changed = true;
+          }
+        }
+        return changed ? next : prev;
+      });
+      setPresenceHeartbeatTick(Date.now());
+    } catch {
+      // Non-fatal on transient mobile network drop
+    }
+  }, []);
+
+  // Combined UI online map: live Realtime Presence OR fresh profiles.last_seen_at heartbeat (<= 40s)
+  const effectiveOnlineUserIds = useMemo(() => {
+    const merged: Record<string, boolean> = { ...onlineUserIds };
+    const now = presenceHeartbeatTick;
+    const ONLINE_HEARTBEAT_WINDOW_MS = 40_000;
+    const evaluate = (id: string, iso: string | null | undefined) => {
+      if (!id || !iso || merged[id]) return;
+      const seenMs = new Date(iso).getTime();
+      if (!Number.isFinite(seenMs)) return;
+      if (now - seenMs > ONLINE_HEARTBEAT_WINDOW_MS) return;
+      const leftMs = presenceLeftAtRef.current[id] ?? 0;
+      if (leftMs > 0 && seenMs <= leftMs) return;
+      merged[id] = true;
+    };
+    for (const [id, iso] of Object.entries(dbPeerLastSeenMap)) {
+      evaluate(id, iso);
+    }
+    for (const p of profiles) {
+      evaluate(p.id, p.last_seen_at);
+    }
+    if (currentUser?.id) {
+      merged[currentUser.id] = true;
+    }
+    return merged;
+  }, [onlineUserIds, dbPeerLastSeenMap, profiles, presenceHeartbeatTick, currentUser?.id]);
+
+  // Global Family Online Presence Channel + 15s heartbeat (paused if Super Admin Gate is locked)
   const isVerifiedForPresence =
     Boolean(currentUser) &&
     currentUser?.verification_status === 'verified' &&
@@ -3690,6 +3866,7 @@ export default function App() {
 
   useEffect(() => {
     if (!currentUser || !isVerifiedForPresence || schemaMissing) {
+      presencePayloadBuilderRef.current = null;
       setOnlineUserIds({});
       setOnlineDeviceIds({});
       setLiveActiveCalls([]);
@@ -3725,6 +3902,7 @@ export default function App() {
         live_activity: liveChatActivityRef.current,
       };
     };
+    presencePayloadBuilderRef.current = buildPresencePayload;
 
     presenceChannel
       .on('presence', { event: 'sync' }, () => {
@@ -3750,6 +3928,9 @@ export default function App() {
           }>;
           if (Array.isArray(entries) && entries.length > 0) {
             nextOnline[key] = true;
+            if (presenceLeftAtRef.current[key]) {
+              delete presenceLeftAtRef.current[key];
+            }
             for (const entry of entries) {
               if (entry?.device_id && typeof entry.device_id === 'string') {
                 nextOnlineDevices[entry.device_id] = true;
@@ -3794,44 +3975,623 @@ export default function App() {
       })
       .on('presence', { event: 'leave' }, ({ key }) => {
         if (!key) return;
-        const leftAt = new Date().toISOString();
+        const leftNow = Date.now();
+        presenceLeftAtRef.current[key] = leftNow;
+        const leftAt = new Date(leftNow).toISOString();
         setPeerLastSeenMap((prev) => ({ ...prev, [key]: leftAt }));
+        setPresenceHeartbeatTick(leftNow);
       })
       .subscribe((status) => {
         if (status === 'SUBSCRIBED') {
-          void presenceChannel.track(buildPresencePayload());
-          void updateOwnLastSeen(uid);
+          void Promise.resolve(
+            presenceChannel.track(buildPresencePayload())
+          ).catch(() => undefined);
+          void updateOwnLastSeen(uid, true);
+          void refreshPeerLastSeenHeartbeats();
+        } else if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT') {
+          void reconnectSupabaseRealtime();
         }
       });
+
+    // Write initial last_seen immediately even if WebSocket handshake is still connecting
+    void updateOwnLastSeen(uid, true);
+    void refreshPeerLastSeenHeartbeats();
+
+    // 15-second Online Presence Heartbeat (profiles.last_seen_at + Realtime Presence track)
+    const heartbeatIntervalId = window.setInterval(() => {
+      if (
+        typeof document !== 'undefined' &&
+        document.visibilityState !== 'visible'
+      ) {
+        return;
+      }
+      void updateOwnLastSeen(uid);
+      void Promise.resolve(presenceChannel.track(buildPresencePayload())).catch(
+        () => undefined
+      );
+      void refreshPeerLastSeenHeartbeats();
+    }, 15_000);
 
     const handleVisibilityChange = () => {
       if (document.visibilityState === 'hidden') {
         void Promise.resolve(presenceChannel.untrack()).catch(() => undefined);
-        void updateOwnLastSeen(uid);
+        void updateOwnLastSeen(uid, true);
       } else if (document.visibilityState === 'visible') {
         void Promise.resolve(
           presenceChannel.track(buildPresencePayload())
         ).catch(() => undefined);
+        void updateOwnLastSeen(uid, true);
+        void refreshPeerLastSeenHeartbeats();
       }
     };
 
     const handlePageHide = () => {
       void Promise.resolve(presenceChannel.untrack()).catch(() => undefined);
-      void updateOwnLastSeen(uid);
+      void updateOwnLastSeen(uid, true);
     };
 
     document.addEventListener('visibilitychange', handleVisibilityChange);
     window.addEventListener('pagehide', handlePageHide);
 
     return () => {
+      window.clearInterval(heartbeatIntervalId);
       presenceChannelRef.current = null;
+      presencePayloadBuilderRef.current = null;
       document.removeEventListener('visibilitychange', handleVisibilityChange);
       window.removeEventListener('pagehide', handlePageHide);
       void Promise.resolve(presenceChannel.untrack()).catch(() => undefined);
       void updateOwnLastSeen(uid);
       void supabase.removeChannel(presenceChannel);
     };
-  }, [currentUser?.id, isVerifiedForPresence, schemaMissing, updateOwnLastSeen]);
+  }, [
+    currentUser?.id,
+    isVerifiedForPresence,
+    schemaMissing,
+    updateOwnLastSeen,
+    refreshPeerLastSeenHeartbeats,
+  ]);
+
+  // Keep Supabase Realtime authenticated & reconnected on Capacitor appStateChange resume, tab focus, and network reconnect
+  useEffect(() => {
+    if (!sessionUserId) return;
+    let disposed = false;
+    let removeAppStateListener: (() => void) | null = null;
+
+    const handleResumeOrReconnect = () => {
+      if (disposed) return;
+      void reconnectSupabaseRealtime({ force: true }).then(() => {
+        if (disposed) return;
+        const uid = currentUserRef.current?.id;
+        if (uid) {
+          const ch = presenceChannelRef.current;
+          const buildPayload = presencePayloadBuilderRef.current;
+          if (ch && buildPayload) {
+            void Promise.resolve(ch.track(buildPayload())).catch(
+              () => undefined
+            );
+          }
+          void updateOwnLastSeen(uid, true);
+          void refreshPeerLastSeenHeartbeats();
+        }
+        if (isNativeCapacitorPlatform()) {
+          void nativeFastPollRef.current?.();
+        }
+      });
+    };
+
+    const handleOnline = () => {
+      handleResumeOrReconnect();
+    };
+
+    const handleVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        handleResumeOrReconnect();
+      }
+    };
+
+    window.addEventListener('online', handleOnline);
+    document.addEventListener('visibilitychange', handleVisibility);
+
+    if (isNativeCapacitorPlatform()) {
+      void registerCapacitorAppStateChange((isActive) => {
+        if (disposed) return;
+        if (isActive) {
+          handleResumeOrReconnect();
+        } else {
+          const uid = currentUserRef.current?.id;
+          if (uid) {
+            void updateOwnLastSeen(uid);
+          }
+        }
+      }).then((cleanup) => {
+        if (disposed) {
+          cleanup();
+        } else {
+          removeAppStateListener = cleanup;
+        }
+      });
+    }
+
+    return () => {
+      disposed = true;
+      window.removeEventListener('online', handleOnline);
+      document.removeEventListener('visibilitychange', handleVisibility);
+      removeAppStateListener?.();
+    };
+  }, [sessionUserId, updateOwnLastSeen, refreshPeerLastSeenHeartbeats]);
+
+  // Optional non-blocking sync helper for Supabase `calls` table (when present in DB schema)
+  const syncCallsTableRow = useCallback(
+    async (
+      mode: 'insert' | 'update',
+      params: {
+        callId: string;
+        roomId?: string;
+        callerId?: string;
+        receiverId?: string;
+        callType?: CallKind;
+        status: 'ringing' | 'accepted' | 'rejected' | 'ended' | 'missed';
+      }
+    ) => {
+      if (callsTableMissingRef.current || callsTableWriteUnsupportedRef.current) {
+        return;
+      }
+      try {
+        const res =
+          mode === 'insert'
+            ? await supabase.from('calls').insert({
+                id: params.callId,
+                room_id: params.roomId,
+                caller_id: params.callerId,
+                receiver_id: params.receiverId,
+                call_type: params.callType ?? 'voice',
+                status: params.status,
+              })
+            : await supabase
+                .from('calls')
+                .update({ status: params.status })
+                .eq('id', params.callId);
+
+        const err = res.error;
+        if (err) {
+          const msg = (err.message || '').toLowerCase();
+          if (
+            err.code === '42P01' ||
+            err.code === 'PGRST205' ||
+            msg.includes('could not find the table') ||
+            (msg.includes('relation') && msg.includes('does not exist'))
+          ) {
+            callsTableMissingRef.current = true;
+          } else if (
+            err.code === '42703' ||
+            err.code === 'PGRST204' ||
+            err.code === '22P02' ||
+            err.code === '42501'
+          ) {
+            callsTableWriteUnsupportedRef.current = true;
+          }
+        }
+      } catch {
+        // Non-fatal: WebRTC broadcast remains active
+      }
+    },
+    []
+  );
+
+  // 2.5-second lightweight Supabase polling fallback inside Capacitor native Android APK
+  // Ensures incoming ringing calls, new messages, and double-tick delivery/read receipts work even if WebSocket lags on mobile data
+  const isNativePollingGateLocked =
+    isSuperAdminMenuAuthorized(currentUser) && superAdminGateLocked;
+
+  useEffect(() => {
+    if (
+      !isNativeCapacitorPlatform() ||
+      !sessionUserId ||
+      schemaMissing ||
+      isNativePollingGateLocked
+    ) {
+      nativeFastPollRef.current = null;
+      return;
+    }
+
+    let disposed = false;
+    let inFlight = false;
+    const uid = sessionUserId;
+
+    const triggerIncomingCallIfNew = (params: {
+      callId: string;
+      callerId: string;
+      roomId?: string | null;
+      callType?: string | null;
+      callerName?: string | null;
+      callerAvatar?: string | null;
+      fromCallsTable?: boolean;
+    }) => {
+      if (
+        !params.callId ||
+        !params.callerId ||
+        params.callerId === uid ||
+        emergencyKillSwitchRef.current ||
+        dismissedCallIdsRef.current.has(params.callId)
+      ) {
+        return;
+      }
+
+      const existingCall = activeCallSessionRef.current;
+      if (existingCall?.callId === params.callId) return;
+      const currentWaiting = waitingCallRef.current;
+      if (currentWaiting?.callId === params.callId) return;
+
+      const matchedCaller = profilesRef.current.find(
+        (p) => p.id === params.callerId
+      );
+      const nowIso = new Date().toISOString();
+      const callerProfile: FamilyProfile =
+        matchedCaller ||
+        normalizeProfile({
+          id: params.callerId,
+          full_name: params.callerName || 'Family Member',
+          email: null,
+          phone: null,
+          avatar_url: params.callerAvatar || null,
+          family_relation: 'Family Member',
+          custom_title: null,
+          role: 'member',
+          verification_status: 'verified',
+          is_admin: false,
+          is_blocked: false,
+          created_at: nowIso,
+          updated_at: nowIso,
+        });
+
+      if (callerProfile.is_blocked || callerProfile.is_permanently_blocked) {
+        return;
+      }
+
+      const resolvedCallType: CallKind =
+        params.callType === 'voice' ? 'voice' : 'video';
+      const targetRoom = params.roomId || getChatRoomId(params.callerId, uid);
+
+      if (params.fromCallsTable) {
+        polledCallIdsRef.current.add(params.callId);
+      }
+
+      if (existingCall) {
+        if (!currentWaiting) {
+          const nextWaiting: WaitingCallSession = {
+            callId: params.callId,
+            roomId: targetRoom,
+            peer: callerProfile,
+            callType: resolvedCallType,
+            receivedAt: Date.now(),
+          };
+          waitingCallRef.current = nextWaiting;
+          setWaitingCall(nextWaiting);
+        }
+        return;
+      }
+
+      activeCallLocalStreamRef.current = null;
+      setActiveCallSession({
+        callId: params.callId,
+        roomId: targetRoom,
+        peer: callerProfile,
+        callType: resolvedCallType,
+        direction: 'incoming',
+        phase: 'incoming_ringing',
+      });
+    };
+
+    const runFastNativePoll = async () => {
+      if (disposed || inFlight) return;
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+      inFlight = true;
+
+      try {
+        // 1. Poll active incoming ringing calls (`calls` table, auto-skipped if table not created)
+        const callsPromise = !callsTableMissingRef.current
+          ? supabase
+              .from('calls')
+              .select('*')
+              .eq('receiver_id', uid)
+              .eq('status', 'ringing')
+              .order('created_at', { ascending: false })
+              .limit(3)
+          : Promise.resolve({ data: null, error: null });
+
+        // 2. Poll latest 50 chat messages involving current user (new arrivals + delivered/read double-ticks)
+        const msgsPromise = supabase
+          .from('messages')
+          .select('*')
+          .or(`sender_id.eq.${uid},receiver_id.eq.${uid}`)
+          .order('created_at', { ascending: false })
+          .limit(50);
+
+        const [callsRes, msgsRes] = await Promise.all([
+          callsPromise,
+          msgsPromise,
+        ]);
+
+        if (disposed) return;
+
+        // Process `calls` table results
+        if (callsRes.error) {
+          const msg = (callsRes.error.message || '').toLowerCase();
+          if (
+            callsRes.error.code === '42P01' ||
+            callsRes.error.code === 'PGRST205' ||
+            callsRes.error.code === '42703' ||
+            callsRes.error.code === 'PGRST204' ||
+            msg.includes('could not find the table') ||
+            msg.includes('does not exist')
+          ) {
+            callsTableMissingRef.current = true;
+          }
+        } else if (Array.isArray(callsRes.data)) {
+          const nowMs = Date.now();
+          const activeRingingIds = new Set<string>();
+          for (const raw of callsRes.data as Array<Record<string, unknown>>) {
+            const callId = String(raw.call_id ?? raw.id ?? '').trim();
+            const callerId = String(raw.caller_id ?? raw.sender_id ?? '').trim();
+            if (!callId || !callerId) continue;
+            const createdIso =
+              typeof raw.created_at === 'string' ? raw.created_at : null;
+            const createdMs = createdIso ? new Date(createdIso).getTime() : nowMs;
+            if (Number.isFinite(createdMs) && nowMs - createdMs > 90_000) {
+              continue; // Ignore stale abandoned ringing rows
+            }
+            activeRingingIds.add(callId);
+            triggerIncomingCallIfNew({
+              callId,
+              callerId,
+              roomId: typeof raw.room_id === 'string' ? raw.room_id : null,
+              callType:
+                typeof raw.call_type === 'string'
+                  ? raw.call_type
+                  : typeof raw.type === 'string'
+                    ? raw.type
+                    : 'video',
+              callerName:
+                typeof raw.caller_name === 'string' ? raw.caller_name : null,
+              callerAvatar:
+                typeof raw.caller_avatar === 'string'
+                  ? raw.caller_avatar
+                  : null,
+              fromCallsTable: true,
+            });
+          }
+
+          // If an incoming ringing call originated from `calls` polling and is no longer ringing, dismiss it
+          const currCall = activeCallSessionRef.current;
+          if (
+            currCall &&
+            currCall.phase === 'incoming_ringing' &&
+            polledCallIdsRef.current.has(currCall.callId) &&
+            !activeRingingIds.has(currCall.callId)
+          ) {
+            polledCallIdsRef.current.delete(currCall.callId);
+            dismissedCallIdsRef.current.add(currCall.callId);
+            activeCallLocalStreamRef.current = null;
+            setAutoAcceptCallId((prev) =>
+              prev === currCall.callId ? null : prev
+            );
+            setActiveCallSession(null);
+          }
+        }
+
+        // Zero-query fallback: also inspect live Realtime Presence `active_call` in case `call-inbox` broadcast dropped
+        const pCh = presenceChannelRef.current;
+        if (pCh) {
+          const pState = pCh.presenceState();
+          const nowMs = Date.now();
+          for (const key of Object.keys(pState)) {
+            if (key === uid) continue;
+            const entries = pState[key] as Array<{
+              active_call?: LiveActiveCallEntry | null;
+            }>;
+            if (!Array.isArray(entries)) continue;
+            for (const entry of entries) {
+              const ac = entry?.active_call;
+              if (
+                ac &&
+                ac.callId &&
+                ac.callerId === key &&
+                ac.peerId === uid &&
+                ac.phase === 'outgoing_ringing'
+              ) {
+                const startedMs = ac.startedAt
+                  ? new Date(ac.startedAt).getTime()
+                  : nowMs;
+                if (!Number.isFinite(startedMs) || nowMs - startedMs <= 75_000) {
+                  triggerIncomingCallIfNew({
+                    callId: ac.callId,
+                    callerId: ac.callerId,
+                    callType: ac.callType,
+                  });
+                }
+              }
+            }
+          }
+        }
+
+        // Process latest chat messages & delivery/read double-ticks
+        if (!msgsRes.error && Array.isArray(msgsRes.data)) {
+          const latestAsc = [...(msgsRes.data as ChatMessage[])].reverse();
+          const isTabVisible =
+            typeof document === 'undefined' ||
+            document.visibilityState === 'visible';
+          const openPeer = isTabVisible ? activeChatPeerIdRef.current : null;
+          const nowIso = new Date().toISOString();
+          const toMarkDelivered: string[] = [];
+          const toMarkRead: string[] = [];
+          const prevList = messagesRef.current;
+          const prevById = new Map(prevList.map((m) => [m.id, m]));
+          let hasAnyChange = false;
+          const newlyAddedIncoming: ChatMessage[] = [];
+
+          const normalizedById = new Map<string, ChatMessage>();
+          for (const rawMsg of latestAsc) {
+            const isIncomingToMe = rawMsg.receiver_id === uid;
+            const existing = prevById.get(rawMsg.id);
+            const currentStatus = resolveMessageStatus(rawMsg);
+            const shouldMarkRead =
+              isIncomingToMe &&
+              openPeer === rawMsg.sender_id &&
+              currentStatus !== 'read';
+            const shouldMarkDelivered =
+              isIncomingToMe &&
+              openPeer !== rawMsg.sender_id &&
+              currentStatus === 'sent';
+
+            if (shouldMarkRead) {
+              toMarkRead.push(rawMsg.id);
+            } else if (shouldMarkDelivered) {
+              toMarkDelivered.push(rawMsg.id);
+            }
+
+            const deleted = isDeletedMessage(rawMsg);
+            const nextReactions = deleted
+              ? {}
+              : rawMsg.reactions && Object.keys(rawMsg.reactions).length > 0
+                ? rawMsg.reactions
+                : existing?.reactions ??
+                  localReactionsRef.current[rawMsg.id] ??
+                  null;
+
+            const normalized: ChatMessage = shouldMarkRead
+              ? {
+                  ...rawMsg,
+                  status: 'read',
+                  delivered_at: rawMsg.delivered_at ?? nowIso,
+                  read_at: rawMsg.read_at ?? nowIso,
+                  is_deleted: deleted || Boolean(rawMsg.is_deleted),
+                  reactions: nextReactions,
+                }
+              : shouldMarkDelivered
+                ? {
+                    ...rawMsg,
+                    status: 'delivered',
+                    delivered_at: rawMsg.delivered_at ?? nowIso,
+                    is_deleted: deleted || Boolean(rawMsg.is_deleted),
+                    reactions: nextReactions,
+                  }
+                : {
+                    ...rawMsg,
+                    is_deleted: deleted || Boolean(rawMsg.is_deleted),
+                    reactions: nextReactions,
+                  };
+
+            normalizedById.set(normalized.id, normalized);
+
+            if (!existing) {
+              hasAnyChange = true;
+              if (isIncomingToMe) newlyAddedIncoming.push(normalized);
+            } else if (
+              resolveMessageStatus(existing) !== resolveMessageStatus(normalized) ||
+              existing.delivered_at !== normalized.delivered_at ||
+              existing.read_at !== normalized.read_at ||
+              existing.content !== normalized.content ||
+              Boolean(existing.is_deleted) !== Boolean(normalized.is_deleted) ||
+              (existing.media_url ?? null) !== (normalized.media_url ?? null) ||
+              JSON.stringify(existing.reactions ?? null) !==
+                JSON.stringify(normalized.reactions ?? null)
+            ) {
+              hasAnyChange = true;
+              if (deleted || isModerationRemovedContent(normalized.content)) {
+                void deleteCachedMedia(uid, normalized.id);
+              }
+            }
+          }
+
+          if (hasAnyChange) {
+            setMessages((prev) => {
+              const mergedMap = new Map<string, ChatMessage>();
+              for (const m of prev) {
+                if (m.id.startsWith('temp-') && !m._isUploading) {
+                  const optTime = new Date(m.created_at).getTime();
+                  const persistedMatch = latestAsc.some(
+                    (f) =>
+                      f.sender_id === m.sender_id &&
+                      f.receiver_id === m.receiver_id &&
+                      (f.content || '') === (m.content || '') &&
+                      Math.abs(new Date(f.created_at).getTime() - optTime) < 30_000
+                  );
+                  if (persistedMatch) continue;
+                }
+                mergedMap.set(m.id, normalizedById.get(m.id) ?? m);
+              }
+              for (const [id, msg] of normalizedById.entries()) {
+                if (!mergedMap.has(id)) {
+                  mergedMap.set(id, msg);
+                }
+              }
+              return Array.from(mergedMap.values()).sort(
+                (a, b) =>
+                  new Date(a.created_at).getTime() -
+                  new Date(b.created_at).getTime()
+              );
+            });
+          }
+
+          // Protect newly polled incoming messages from minor clock skew right after Clear Chat
+          if (newlyAddedIncoming.length > 0) {
+            let updatedCleared: Record<string, string> | null = null;
+            for (const incoming of newlyAddedIncoming) {
+              const peerIdForMsg = incoming.sender_id;
+              const prevClearedIso = (
+                updatedCleared ?? clearedChatsMapRef.current
+              )[peerIdForMsg];
+              if (!prevClearedIso) continue;
+              const prevClearedMs = new Date(prevClearedIso).getTime();
+              const incomingMs = new Date(incoming.created_at).getTime();
+              if (
+                Number.isFinite(incomingMs) &&
+                incomingMs <= prevClearedMs &&
+                prevClearedMs - incomingMs < 120_000
+              ) {
+                updatedCleared = {
+                  ...(updatedCleared ?? clearedChatsMapRef.current),
+                  [peerIdForMsg]: new Date(incomingMs - 1).toISOString(),
+                };
+              }
+            }
+            if (updatedCleared) {
+              setClearedChatsMap(updatedCleared);
+              writeClearedChatsMap(uid, updatedCleared);
+            }
+          }
+
+          if (toMarkRead.length > 0) {
+            void markMessagesReadByIds(toMarkRead);
+          }
+          if (toMarkDelivered.length > 0) {
+            void markMessagesDelivered(toMarkDelivered);
+          }
+        }
+      } catch {
+        // Non-fatal: retry automatically on next 2.5s tick
+      } finally {
+        inFlight = false;
+      }
+    };
+
+    nativeFastPollRef.current = runFastNativePoll;
+    const intervalId = window.setInterval(() => {
+      void runFastNativePoll();
+    }, 2500);
+
+    return () => {
+      disposed = true;
+      nativeFastPollRef.current = null;
+      window.clearInterval(intervalId);
+    };
+  }, [
+    sessionUserId,
+    schemaMissing,
+    isNativePollingGateLocked,
+    markMessagesDelivered,
+    markMessagesReadByIds,
+  ]);
 
   // Mirror active call state into existing presence payload for Super Admin Live Now indicator (read-only)
   useEffect(() => {
@@ -4342,6 +5102,8 @@ export default function App() {
       .on('broadcast', { event: 'cancel_call' }, ({ payload }) => {
         const data = payload as { callId?: string; reason?: string } | null;
         if (!data?.callId) return;
+        dismissedCallIdsRef.current.add(data.callId);
+        polledCallIdsRef.current.delete(data.callId);
         void dismissCallNotificationInSw(data.callId);
 
         const waiting = waitingCallRef.current;
@@ -4379,7 +5141,11 @@ export default function App() {
           );
         }
       })
-      .subscribe();
+      .subscribe((status) => {
+        if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT') {
+          void reconnectSupabaseRealtime();
+        }
+      });
 
     return () => {
       void supabase.removeChannel(inboxChannel);
@@ -4418,6 +5184,9 @@ export default function App() {
     (senderId: string, callId: string) => {
       const uid = currentUserRef.current?.id;
       if (!callId) return;
+      dismissedCallIdsRef.current.add(callId);
+      polledCallIdsRef.current.delete(callId);
+      void syncCallsTableRow('update', { callId, status: 'rejected' });
       void dismissCallNotificationInSw(callId);
 
       const curr = activeCallSessionRef.current;
@@ -4451,7 +5220,7 @@ export default function App() {
         }
       });
     },
-    []
+    [syncCallsTableRow]
   );
 
   const activateIncomingCallFromNotification = useCallback(
@@ -9666,6 +10435,16 @@ export default function App() {
           phase: 'outgoing_ringing',
         });
 
+        // Best-effort insert into `calls` table so mobile polling fallback can pick up ringing calls immediately
+        void syncCallsTableRow('insert', {
+          callId,
+          roomId,
+          callerId: currentUser.id,
+          receiverId: activePeer.id,
+          callType,
+          status: 'ringing',
+        });
+
         // Also send high-priority lock-screen FCM push alert
         void triggerServerPushNotification({
           receiverId: activePeer.id,
@@ -9686,7 +10465,7 @@ export default function App() {
         );
       }
     },
-    [activePeer, currentUser, showToast]
+    [activePeer, currentUser, showToast, syncCallsTableRow]
   );
 
   const handleToggleReaction = useCallback(
@@ -13834,7 +14613,9 @@ export default function App() {
                   <div className={`divide-y ${activeTheme.sidebarDividerClass}`}>
                     {acceptedChats.map(({ peer, lastMessage, unreadCount }) => {
                       const isActive = activeChatPeerId === peer.id;
-                      const isPeerOnline = Boolean(onlineUserIds[peer.id]);
+                      const isPeerOnline = Boolean(
+                        effectiveOnlineUserIds[peer.id]
+                      );
                       const peerLastSeenText = !isPeerOnline
                         ? formatLastSeenLabel(
                             peerLastSeenMap[peer.id] || peer.last_seen_at
@@ -14141,7 +14922,7 @@ export default function App() {
                 messages={activeChatMessages}
                 wallpaperId={wallpaperId}
                 wallpaperClass={activeWallpaperClass}
-                isPeerOnline={Boolean(onlineUserIds[activePeer.id])}
+                isPeerOnline={Boolean(effectiveOnlineUserIds[activePeer.id])}
                 isPeerTyping={Boolean(
                   typingByRoom[getChatRoomId(currentUser.id, activePeer.id)]
                 )}
@@ -14533,7 +15314,9 @@ export default function App() {
           activityTableMissing={
             canOpenSuperAdminDashboard ? activityTableMissing : false
           }
-          onlineUserIds={canOpenSuperAdminDashboard ? onlineUserIds : undefined}
+          onlineUserIds={
+            canOpenSuperAdminDashboard ? effectiveOnlineUserIds : undefined
+          }
           onlineDeviceIds={
             canOpenSuperAdminDashboard ? onlineDeviceIds : undefined
           }
@@ -14656,6 +15439,12 @@ export default function App() {
           onEndAndAcceptWaitingCall={handleEndAndAcceptWaitingCall}
           onClose={() => {
             const closingCallId = activeCallSession.callId;
+            dismissedCallIdsRef.current.add(closingCallId);
+            polledCallIdsRef.current.delete(closingCallId);
+            void syncCallsTableRow('update', {
+              callId: closingCallId,
+              status: 'ended',
+            });
             void dismissCallNotificationInSw(closingCallId);
             setAutoAcceptCallId((prev) =>
               prev === closingCallId ? null : prev
@@ -15255,6 +16044,7 @@ export default function App() {
         />
       )}
 
+      <AppUpdateBanner paused={Boolean(activeCallSession)} />
       <OfflineIndicator />
     </div>
     </BackNavigationProvider>

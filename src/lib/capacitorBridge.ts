@@ -537,6 +537,35 @@ export async function registerCapacitorBackButton(
   }
 }
 
+export async function registerCapacitorAppStateChange(
+  onStateChange: (isActive: boolean) => void
+): Promise<() => void> {
+  if (!isCapacitorPluginAvailable('App')) {
+    return () => undefined;
+  }
+  try {
+    const handle = await CapacitorApp.addListener(
+      'appStateChange',
+      ({ isActive }) => {
+        try {
+          onStateChange(Boolean(isActive));
+        } catch {
+          // Ignore handler runtime error inside native listener
+        }
+      }
+    );
+    return () => {
+      try {
+        void handle.remove().catch(() => undefined);
+      } catch {
+        // ignore
+      }
+    };
+  } catch {
+    return () => undefined;
+  }
+}
+
 export function exitCapacitorApp(): void {
   if (!isCapacitorPluginAvailable('App')) return;
   try {

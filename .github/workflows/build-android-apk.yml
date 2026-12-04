@@ -7,6 +7,9 @@ on:
       - master
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
   build-android-apk:
     name: Build Debug APK
@@ -15,6 +18,15 @@ jobs:
     steps:
       - name: Checkout Repository
         uses: actions/checkout@v4
+
+      - name: Compute Build Version Metadata
+        id: build_meta
+        run: |
+          BUILD_TIME_UTC="$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
+          SHORT_SHA="$(printf '%s' "${GITHUB_SHA}" | cut -c1-7)"
+          echo "build_time=${BUILD_TIME_UTC}" >> "$GITHUB_OUTPUT"
+          echo "short_sha=${SHORT_SHA}" >> "$GITHUB_OUTPUT"
+          echo "Build #${GITHUB_RUN_NUMBER} (${SHORT_SHA}) at ${BUILD_TIME_UTC}"
 
       - name: Prepare Firebase google-services.json (if provided via root or Secret)
         env:
@@ -47,6 +59,9 @@ jobs:
       - name: Build Web Bundle
         env:
           CAPACITOR_BUILD: 'true'
+          VITE_APP_BUILD_NUMBER: ${{ github.run_number }}
+          VITE_APP_BUILD_SHA: ${{ github.sha }}
+          VITE_APP_BUILD_TIME: ${{ steps.build_meta.outputs.build_time }}
           VITE_SUPABASE_URL: ${{ secrets.VITE_SUPABASE_URL }}
           VITE_SUPABASE_ANON_KEY: ${{ secrets.VITE_SUPABASE_ANON_KEY }}
           VITE_API_BASE_URL: ${{ secrets.VITE_API_BASE_URL }}
@@ -88,3 +103,47 @@ jobs:
           name: FamilyDeenChat.apk
           path: FamilyDeenChat.apk
           retention-days: 30
+
+      - name: Publish Latest GitHub Release (Overwrite latest Tag)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          BUILD_TIME_UTC: ${{ steps.build_meta.outputs.build_time }}
+          SHORT_SHA: ${{ steps.build_meta.outputs.short_sha }}
+        run: |
+          set -euo pipefail
+          TAG="latest"
+          TITLE="Family Deen Chat (Build #${GITHUB_RUN_NUMBER} · ${SHORT_SHA})"
+          NOTES_FILE="$(mktemp)"
+          cat > "$NOTES_FILE" <<EOF
+          Latest automatic Android APK build for **Family Deen Chat**.
+
+          - **Direct APK Download:** https://github.com/${GITHUB_REPOSITORY}/releases/latest/download/FamilyDeenChat.apk
+          - **Build:** #${GITHUB_RUN_NUMBER}
+          - **Commit:** \`${SHORT_SHA}\`
+          - **Built (UTC):** ${BUILD_TIME_UTC}
+
+          <!-- FDC_META:BUILD_NUMBER=${GITHUB_RUN_NUMBER};BUILD_SHA=${GITHUB_SHA};BUILD_TIME=${BUILD_TIME_UTC} -->
+          EOF
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git tag -f "$TAG" "$GITHUB_SHA"
+          git push origin "refs/tags/$TAG" --force
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" FamilyDeenChat.apk --clobber
+            gh release edit "$TAG" \
+              --title "$TITLE" \
+              --notes-file "$NOTES_FILE" \
+              --target "$GITHUB_SHA" \
+              --latest \
+              --draft=false \
+              --prerelease=false
+          else
+            gh release create "$TAG" FamilyDeenChat.apk \
+              --title "$TITLE" \
+              --notes-file "$NOTES_FILE" \
+              --target "$GITHUB_SHA" \
+              --latest
+          fi
+          rm -f "$NOTES_FILE"
