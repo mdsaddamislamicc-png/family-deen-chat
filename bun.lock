@@ -11,6 +11,7 @@
         "@capacitor/core": "^9.0.0",
         "@capacitor/geolocation": "^9.0.0",
         "@capacitor/push-notifications": "^9.0.2",
+        "@capacitor/splash-screen": "^9.0.2",
         "@google/genai": "^3.5.0",
         "@supabase/supabase-js": "^2.119.0",
         "@tailwindcss/vite": "^4.3.3",
@@ -238,6 +239,8 @@
     "@capacitor/geolocation": ["@capacitor/geolocation@9.0.0", "", { "dependencies": { "@capacitor/synapse": "^1.0.4" }, "peerDependencies": { "@capacitor/core": ">=9.0.0" } }, "sha512-ii1GpUdW6FwmBjyHWhHmOm/lrt4F0k697WC0bcC1yAwM2V7uvvWhAHQfxHSDYxcs1xG7oreb2A8eGlJhtmbRHg=="],
 
     "@capacitor/push-notifications": ["@capacitor/push-notifications@9.0.2", "", { "peerDependencies": { "@capacitor/core": ">=9.0.0" } }, "sha512-OIQ84EOjeUSX8ioPu9cZ8X6sh2+phWrQ6oFt6U4/+VbhZwfvz5F+eZBol5hd6++P2P3/2N4iqwPNpGrA73X7XA=="],
+
+    "@capacitor/splash-screen": ["@capacitor/splash-screen@9.0.2", "", { "peerDependencies": { "@capacitor/core": ">=9.0.0" } }, "sha512-QqgT53tX5Pi1GcdDdvjUAX5bV3sn5+ULZh+F53VIpYvc+vh804zkcgoGYHHFxfv/dicXe+mYZ/YX3r1ZKaFwTA=="],
 
     "@capacitor/synapse": ["@capacitor/synapse@1.0.4", "", {}, "sha512-/C1FUo8/OkKuAT4nCIu/34ny9siNHr9qtFezu4kxm6GY1wNFxrCFWjfYx5C1tUhVGz3fxBABegupkpjXvjCHrw=="],
 

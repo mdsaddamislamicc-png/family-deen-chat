@@ -14,8 +14,8 @@
     <meta name="apple-mobile-web-app-capable" content="yes" />
     <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
     <meta name="apple-mobile-web-app-title" content="Deen Chat" />
-    <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
-    <link rel="icon" type="image/svg+xml" href="/icon.svg" />
+    <link rel="apple-touch-icon" href="./apple-touch-icon.png" />
+    <link rel="icon" type="image/svg+xml" href="./icon.svg" />
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
     <link href="https://fonts.googleapis.com/css2?family=Amiri:wght@400;700&family=JetBrains+Mono:wght@500;600;700&family=Lora:ital,wght@0,500;0,600;0,700;1,400&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap" rel="stylesheet" />
@@ -263,18 +263,55 @@
     <script>
       (function () {
         try {
+          var el = document.getElementById('app-loading');
+          var hideSplashNow = function () {
+            if (!el) return;
+            el.classList.add('fdc-splash-hidden');
+            el.style.display = 'none';
+            if (el.parentNode) el.parentNode.removeChild(el);
+          };
+
           var q = window.location.search || '';
           if (q.indexOf('callAction=') !== -1 || q.indexOf('incomingCallId=') !== -1) {
-            var el = document.getElementById('app-loading');
-            if (el) {
-              el.classList.add('fdc-splash-hidden');
-              el.style.display = 'none';
-            }
+            hideSplashNow();
           }
+
+          var isCapacitorNative = Boolean(
+            window.Capacitor &&
+              typeof window.Capacitor.isNativePlatform === 'function' &&
+              window.Capacitor.isNativePlatform()
+          );
+          if (isCapacitorNative && 'serviceWorker' in navigator) {
+            navigator.serviceWorker
+              .getRegistrations()
+              .then(function (regs) {
+                for (var i = 0; i < regs.length; i++) {
+                  regs[i].unregister();
+                }
+              })
+              .catch(function () {});
+          }
+
+          // Pure-HTML safety ceiling if module script fails to mount on slow/broken WebView
+          window.setTimeout(function () {
+            if (!window.__FDC_SPLASH_HANDLED__) {
+              hideSplashNow();
+            }
+          }, 5000);
+
+          window.addEventListener(
+            'error',
+            function () {
+              if (!window.__FDC_APP_MOUNTED__) {
+                window.setTimeout(hideSplashNow, 1500);
+              }
+            },
+            { once: true }
+          );
         } catch (e) {}
       })();
     </script>
-    <script src="/firebase-config.js"></script>
+    <script src="./firebase-config.js" async></script>
     <script type="module" src="/src/main.tsx"></script>
   </body>
 </html>

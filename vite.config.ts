@@ -9,142 +9,152 @@ import {VitePWA} from 'vite-plugin-pwa';
 const configDir = path.dirname(fileURLToPath(import.meta.url));
 
 export default defineConfig(() => {
-  return {    base: './',
-          
+  const isCapacitorBuild =
+    process.env.CAPACITOR_BUILD === 'true' ||
+    process.env.VITE_CAPACITOR_BUILD === 'true' ||
+    process.env.DISABLE_PWA === 'true';
+
+  return {
+    base: './',
     plugins: [
       react(),
       tailwindcss(),
-      VitePWA({
-        registerType: 'autoUpdate',
-        manifestFilename: 'manifest.json',
-        includeAssets: [
-          'icon.svg',
-          'apple-touch-icon.png',
-          'pwa-192x192.png',
-          'pwa-512x512.png',
-          'pwa-maskable-512x512.png',
-          'offline.html',
-        ],
-        manifest: {
-          id: '/',
-          name: 'Family Deen Chat — Saddam Family',
-          short_name: 'Deen Chat',
-          description:
-            'Private, verified family messaging for the Saddam Family with real-time presence and push notifications.',
-          theme_color: '#081E15',
-          background_color: '#081E15',
-          display: 'standalone',
-          start_url: '/',
-          scope: '/',
-          icons: [
-            {
-              src: '/pwa-192x192.png',
-              sizes: '192x192',
-              type: 'image/png',
-              purpose: 'any',
-            },
-            {
-              src: '/pwa-512x512.png',
-              sizes: '512x512',
-              type: 'image/png',
-              purpose: 'any',
-            },
-            {
-              src: '/pwa-maskable-512x512.png',
-              sizes: '512x512',
-              type: 'image/png',
-              purpose: 'maskable',
-            },
-          ],
-        },
-        workbox: {
-          maximumFileSizeToCacheInBytes: 8 * 1024 * 1024,
-          globPatterns: ['**/*.{js,css,html,ico,png,svg,woff,woff2}'],
-          globIgnores: ['**/index.html'],
-          navigateFallback: undefined,
-          navigateFallbackDenylist: [
-            /^\/api\//,
-            /^\/firebase-messaging-sw\.js$/,
-            /^\/firebase-config\.js$/,
-          ],
-          runtimeCaching: [
-            {
-              urlPattern: ({ request, url }) =>
-                request.mode === 'navigate' &&
-                !url.pathname.startsWith('/api/') &&
-                url.pathname !== '/firebase-messaging-sw.js' &&
-                url.pathname !== '/firebase-config.js',
-              handler: 'NetworkOnly',
-              options: {
-                precacheFallback: {
-                  fallbackURL: '/offline.html',
-                },
+      ...(!isCapacitorBuild
+        ? [
+            VitePWA({
+              registerType: 'autoUpdate',
+              injectRegister: null,
+              manifestFilename: 'manifest.json',
+              includeAssets: [
+                'icon.svg',
+                'apple-touch-icon.png',
+                'pwa-192x192.png',
+                'pwa-512x512.png',
+                'pwa-maskable-512x512.png',
+                'offline.html',
+              ],
+              manifest: {
+                id: '/',
+                name: 'Family Deen Chat — Saddam Family',
+                short_name: 'Deen Chat',
+                description:
+                  'Private, verified family messaging for the Saddam Family with real-time presence and push notifications.',
+                theme_color: '#081E15',
+                background_color: '#081E15',
+                display: 'standalone',
+                start_url: '/',
+                scope: '/',
+                icons: [
+                  {
+                    src: '/pwa-192x192.png',
+                    sizes: '192x192',
+                    type: 'image/png',
+                    purpose: 'any',
+                  },
+                  {
+                    src: '/pwa-512x512.png',
+                    sizes: '512x512',
+                    type: 'image/png',
+                    purpose: 'any',
+                  },
+                  {
+                    src: '/pwa-maskable-512x512.png',
+                    sizes: '512x512',
+                    type: 'image/png',
+                    purpose: 'maskable',
+                  },
+                ],
               },
-            },
-            {
-              urlPattern: /^https:\/\/fonts\.googleapis\.com\/.*/i,
-              handler: 'CacheFirst',
-              options: {
-                cacheName: 'google-fonts-cache',
-                expiration: {
-                  maxEntries: 10,
-                  maxAgeSeconds: 60 * 60 * 24 * 365,
-                },
-                cacheableResponse: {
-                  statuses: [0, 200],
-                },
+              workbox: {
+                maximumFileSizeToCacheInBytes: 8 * 1024 * 1024,
+                globPatterns: ['**/*.{js,css,html,ico,png,svg,woff,woff2}'],
+                globIgnores: ['**/index.html'],
+                navigateFallback: undefined,
+                navigateFallbackDenylist: [
+                  /^\/api\//,
+                  /^\/firebase-messaging-sw\.js$/,
+                  /^\/firebase-config\.js$/,
+                ],
+                runtimeCaching: [
+                  {
+                    urlPattern: ({ request, url }) =>
+                      request.mode === 'navigate' &&
+                      !url.pathname.startsWith('/api/') &&
+                      url.pathname !== '/firebase-messaging-sw.js' &&
+                      url.pathname !== '/firebase-config.js',
+                    handler: 'NetworkOnly',
+                    options: {
+                      precacheFallback: {
+                        fallbackURL: '/offline.html',
+                      },
+                    },
+                  },
+                  {
+                    urlPattern: /^https:\/\/fonts\.googleapis\.com\/.*/i,
+                    handler: 'CacheFirst',
+                    options: {
+                      cacheName: 'google-fonts-cache',
+                      expiration: {
+                        maxEntries: 10,
+                        maxAgeSeconds: 60 * 60 * 24 * 365,
+                      },
+                      cacheableResponse: {
+                        statuses: [0, 200],
+                      },
+                    },
+                  },
+                  {
+                    urlPattern: /^https:\/\/fonts\.gstatic\.com\/.*/i,
+                    handler: 'CacheFirst',
+                    options: {
+                      cacheName: 'gstatic-fonts-cache',
+                      expiration: {
+                        maxEntries: 10,
+                        maxAgeSeconds: 60 * 60 * 24 * 365,
+                      },
+                      cacheableResponse: {
+                        statuses: [0, 200],
+                      },
+                    },
+                  },
+                  {
+                    urlPattern: ({ url }) =>
+                      url.pathname === '/firebase-config.js' ||
+                      url.pathname === '/api/firebase-config',
+                    handler: 'StaleWhileRevalidate',
+                    options: {
+                      cacheName: 'firebase-config-cache',
+                      expiration: {
+                        maxEntries: 4,
+                        maxAgeSeconds: 60 * 60 * 24 * 7,
+                      },
+                      cacheableResponse: {
+                        statuses: [0, 200],
+                      },
+                    },
+                  },
+                  {
+                    urlPattern: /^https:\/\/www\.gstatic\.com\/firebasejs\/.*/i,
+                    handler: 'CacheFirst',
+                    options: {
+                      cacheName: 'firebase-sdk-cdn-cache',
+                      expiration: {
+                        maxEntries: 10,
+                        maxAgeSeconds: 60 * 60 * 24 * 30,
+                      },
+                      cacheableResponse: {
+                        statuses: [0, 200],
+                      },
+                    },
+                  },
+                ],
               },
-            },
-            {
-              urlPattern: /^https:\/\/fonts\.gstatic\.com\/.*/i,
-              handler: 'CacheFirst',
-              options: {
-                cacheName: 'gstatic-fonts-cache',
-                expiration: {
-                  maxEntries: 10,
-                  maxAgeSeconds: 60 * 60 * 24 * 365,
-                },
-                cacheableResponse: {
-                  statuses: [0, 200],
-                },
+              devOptions: {
+                enabled: false,
               },
-            },
-            {
-              urlPattern: ({ url }) =>
-                url.pathname === '/firebase-config.js' ||
-                url.pathname === '/api/firebase-config',
-              handler: 'StaleWhileRevalidate',
-              options: {
-                cacheName: 'firebase-config-cache',
-                expiration: {
-                  maxEntries: 4,
-                  maxAgeSeconds: 60 * 60 * 24 * 7,
-                },
-                cacheableResponse: {
-                  statuses: [0, 200],
-                },
-              },
-            },
-            {
-              urlPattern: /^https:\/\/www\.gstatic\.com\/firebasejs\/.*/i,
-              handler: 'CacheFirst',
-              options: {
-                cacheName: 'firebase-sdk-cdn-cache',
-                expiration: {
-                  maxEntries: 10,
-                  maxAgeSeconds: 60 * 60 * 24 * 30,
-                },
-                cacheableResponse: {
-                  statuses: [0, 200],
-                },
-              },
-            },
-          ],
-        },
-        devOptions: {
-          enabled: false,
-        },
-      }),
+            }),
+          ]
+        : []),
       // Copies src/assets into dist/ so root-relative URLs like
       // "/src/assets/images/..." (e.g. generate_image output) still resolve
       // in production builds. Do not remove.

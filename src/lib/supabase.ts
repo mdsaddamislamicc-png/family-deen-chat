@@ -1,3 +1,4 @@
+import { Capacitor } from '@capacitor/core';
 import { createClient, User } from '@supabase/supabase-js';
 
 export const SUPABASE_URL =
@@ -6,11 +7,38 @@ export const SUPABASE_ANON_KEY =
   import.meta.env.VITE_SUPABASE_ANON_KEY ||
   'sb_publishable_ndJG4bbRjTgu4uYt4zWINA_F-y4BTZE';
 
+const isCapacitorNativeRuntime = (() => {
+  try {
+    return typeof window !== 'undefined' && Capacitor.isNativePlatform();
+  } catch {
+    return false;
+  }
+})();
+
+const inMemoryAuthLockChains = new Map<string, Promise<unknown>>();
+const capacitorSafeAuthLock = async <R>(
+  name: string,
+  _acquireTimeout: number,
+  fn: () => Promise<R>
+): Promise<R> => {
+  const prev = inMemoryAuthLockChains.get(name) ?? Promise.resolve();
+  const run = prev.then(
+    () => fn(),
+    () => fn()
+  );
+  inMemoryAuthLockChains.set(
+    name,
+    run.catch(() => undefined)
+  );
+  return run;
+};
+
 export const supabase = createClient(SUPABASE_URL, SUPABASE_ANON_KEY, {
   auth: {
     persistSession: true,
     autoRefreshToken: true,
-    detectSessionInUrl: true,
+    detectSessionInUrl: !isCapacitorNativeRuntime,
+    ...(isCapacitorNativeRuntime ? { lock: capacitorSafeAuthLock } : {}),
   },
 });
 

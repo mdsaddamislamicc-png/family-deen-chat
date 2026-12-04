@@ -280,6 +280,7 @@ import {
 } from './lib/safeCheckIn';
 import {
   exitCapacitorApp,
+  hideNativeSplashScreen,
   isNativeCapacitorPlatform,
   registerCapacitorBackButton,
 } from './lib/capacitorBridge';
@@ -1335,7 +1336,17 @@ export default function App() {
   useEffect(() => {
     if (!initializing && typeof window !== 'undefined') {
       window.dispatchEvent(new Event('fdc:app-ready'));
+      void hideNativeSplashScreen();
+      return;
     }
+    if (typeof window === 'undefined') return;
+    const failsafeTimer = window.setTimeout(() => {
+      setInitializing(false);
+      window.dispatchEvent(new Event('fdc:app-ready'));
+      window.dispatchEvent(new Event('fdc:dismiss-splash'));
+      void hideNativeSplashScreen();
+    }, 4500);
+    return () => window.clearTimeout(failsafeTimer);
   }, [initializing]);
   useEffect(() => {
     waitingCallRef.current = waitingCall;
@@ -1702,16 +1713,28 @@ export default function App() {
   }> => {
     let session = null;
     try {
-      const sessionRes = await retryOnNetworkError(
-        async () => {
-          const res = await supabase.auth.getSession();
-          return { data: res.data, error: res.error };
-        },
-        1,
-        450
-      );
+      const sessionRes = await Promise.race([
+        retryOnNetworkError(
+          async () => {
+            const res = await supabase.auth.getSession();
+            return { data: res.data, error: res.error };
+          },
+          1,
+          450
+        ),
+        new Promise<{ data: { session: null }; error: Error }>((resolve) =>
+          window.setTimeout(
+            () =>
+              resolve({
+                data: { session: null },
+                error: new Error('Startup session check timed out.'),
+              }),
+            4200
+          )
+        ),
+      ]);
       if (sessionRes.error) {
-        // Never wipe or demote session on transient auth/network errors
+        // Never block Login/cached workspace on transient auth/network errors or timeout
         setInitializing(false);
         return {
           profile: currentUserRef.current,
@@ -2826,6 +2849,13 @@ export default function App() {
     const promise = (async () => {
       try {
         return await runLoadAppData();
+      } catch {
+        setInitializing(false);
+        return {
+          profile: currentUserRef.current,
+          schemaMissing: false,
+          rlsBlocked: false,
+        };
       } finally {
         loadInFlightRef.current = null;
         if (loadQueuedRef.current) {

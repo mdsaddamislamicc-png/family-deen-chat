@@ -2,6 +2,7 @@ import { Capacitor, registerPlugin } from '@capacitor/core';
 import { App as CapacitorApp } from '@capacitor/app';
 import { Geolocation as CapacitorGeolocation } from '@capacitor/geolocation';
 import { PushNotifications as CapacitorPushNotifications } from '@capacitor/push-notifications';
+import { SplashScreen } from '@capacitor/splash-screen';
 
 interface ScreenSecurityPluginInterface {
   setSecureScreen(options: { secure: boolean }): Promise<void>;
@@ -40,6 +41,28 @@ export function isWebPwaStandalone(): boolean {
     return Boolean(standaloneMedia || iosStandalone);
   } catch {
     return false;
+  }
+}
+
+export async function hideNativeSplashScreen(): Promise<void> {
+  if (!isNativeCapacitorPlatform()) return;
+  try {
+    await SplashScreen.hide();
+  } catch {
+    // Gracefully ignore when native SplashScreen plugin is already hidden/unavailable
+  }
+}
+
+export async function unregisterWebViewServiceWorkers(): Promise<void> {
+  if (!isNativeCapacitorPlatform() || typeof navigator === 'undefined') return;
+  if (!('serviceWorker' in navigator)) return;
+  try {
+    const registrations = await navigator.serviceWorker.getRegistrations();
+    await Promise.all(
+      registrations.map((reg) => reg.unregister().catch(() => false))
+    );
+  } catch {
+    // ignore
   }
 }
 
