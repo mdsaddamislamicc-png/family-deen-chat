@@ -1,4 +1,5 @@
 import {
+  buildBackendApiUrl,
   getCapacitorCurrentPosition,
   isNativeCapacitorPlatform,
 } from './capacitorBridge';
@@ -915,7 +916,17 @@ export async function requestSosAiTriage(params: {
         });
       }
 
-      const resp = await fetch('/api/sos-triage', {
+      const triageUrl = buildBackendApiUrl('/api/sos-triage');
+      if (!triageUrl) {
+        return buildClientFallbackTriage({
+          emergencyText: params.emergencyText,
+          addressLabel: params.addressLabel,
+          hasPhoto,
+          reason: 'native_offline_triage',
+        });
+      }
+
+      const resp = await fetch(triageUrl, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -931,12 +942,13 @@ export async function requestSosAiTriage(params: {
         signal: AbortSignal.timeout(16_000),
       });
 
-      if (!resp.ok) {
+      const contentType = resp.headers.get('content-type') || '';
+      if (!resp.ok || !contentType.includes('application/json')) {
         return buildClientFallbackTriage({
           emergencyText: params.emergencyText,
           addressLabel: params.addressLabel,
           hasPhoto,
-          reason: `http_${resp.status}`,
+          reason: resp.ok ? 'non_json_response' : `http_${resp.status}`,
         });
       }
 

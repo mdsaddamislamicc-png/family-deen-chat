@@ -79,7 +79,9 @@ import {
 import { ChatWallpaperId, getChatTheme } from '../lib/chatThemes';
 import { useBackHandler } from '../lib/backNavigation';
 import {
+  isNativeAndroidApk,
   isNativeTtsAvailable,
+  showNativeAndroidTestNotification,
   speakNativeTts,
   stopNativeTts,
 } from '../lib/capacitorBridge';
@@ -698,7 +700,9 @@ export const SafetyShieldModal: React.FC<SafetyShieldModalProps> = ({
         if (kind === 'microphone') setMicPermission('denied');
         else setCameraPermission('denied');
         setCallReadinessNote(
-          `${kind === 'microphone' ? 'Microphone' : 'Camera'} was blocked. Open browser Site Settings -> Permissions to allow it.`
+          isNativeAndroidApk()
+            ? `${kind === 'microphone' ? 'Microphone' : 'Camera'} permission was denied. Allow ${kind} access in Android Settings -> Apps -> Family Deen Chat -> Permissions.`
+            : `${kind === 'microphone' ? 'Microphone' : 'Camera'} was blocked. Open browser Site Settings -> Permissions to allow it.`
         );
       } else {
         setCallReadinessNote(
@@ -735,17 +739,26 @@ export const SafetyShieldModal: React.FC<SafetyShieldModalProps> = ({
       },
     });
 
+    const title = '📹 Test Incoming Call — Family Deen Chat';
+    const body =
+      'Incoming call ring & banner verified! Calls can ring on this device.';
     let bannerShown = false;
-    if (
+
+    if (isNativeAndroidApk()) {
+      const nativeTest = await showNativeAndroidTestNotification({
+        title,
+        body,
+      });
+      bannerShown = nativeTest.triggered;
+    } else if (
       typeof Notification !== 'undefined' &&
       Notification.permission === 'granted'
     ) {
-      const title = '📹 Test Incoming Call — Family Deen Chat';
       const notifOptions: NotificationOptions & {
         vibrate?: number[];
         renotify?: boolean;
       } = {
-        body: 'Incoming call ring & banner verified! Calls can ring on this device.',
+        body,
         icon: new URL('/pwa-192x192.png', window.location.origin).href,
         badge: new URL('/notification-badge.png', window.location.origin).href,
         tag: 'fdc-call-readiness-test',

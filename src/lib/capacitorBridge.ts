@@ -51,6 +51,10 @@ interface ScreenSecurityPluginInterface {
     fileName: string;
     mimeType: string;
   }): Promise<{ saved?: boolean; uri?: string; location?: string }>;
+  showTestNotification(options: {
+    title?: string;
+    body?: string;
+  }): Promise<{ triggered?: boolean; channelId?: string; reason?: string }>;
 }
 
 interface NativeAudioPlayerPluginInterface {
@@ -542,6 +546,28 @@ export function exitCapacitorApp(): void {
   }
 }
 
+export function openExternalUrlSafely(rawUrl: string): void {
+  if (typeof window === 'undefined' || typeof document === 'undefined') return;
+  try {
+    const parsed = new URL(rawUrl, window.location.href);
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:' && parsed.protocol !== 'tel:' && parsed.protocol !== 'mailto:') {
+      return;
+    }
+    const anchor = document.createElement('a');
+    anchor.href = parsed.href;
+    if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
+      anchor.target = '_blank';
+      anchor.rel = 'noopener noreferrer';
+    }
+    anchor.style.display = 'none';
+    document.body.appendChild(anchor);
+    anchor.click();
+    document.body.removeChild(anchor);
+  } catch {
+    // Ignore malformed external URLs
+  }
+}
+
 export async function getCapacitorCurrentPosition(options?: {
   enableHighAccuracy?: boolean;
   timeout?: number;
@@ -563,22 +589,49 @@ export async function getCapacitorCurrentPosition(options?: {
         return null;
       }
     }
-    const pos = await CapacitorGeolocation.getCurrentPosition({
-      enableHighAccuracy: options?.enableHighAccuracy ?? true,
-      timeout: options?.timeout ?? 9000,
-      maximumAge: options?.maximumAge ?? 15000,
-    });
-    if (
-      typeof pos?.coords?.latitude === 'number' &&
-      typeof pos?.coords?.longitude === 'number'
-    ) {
-      return {
-        latitude: pos.coords.latitude,
-        longitude: pos.coords.longitude,
-        accuracy: Number.isFinite(pos.coords.accuracy)
-          ? pos.coords.accuracy
-          : 0,
-      };
+
+    const extractCoords = (
+      pos: { coords?: { latitude?: number; longitude?: number; accuracy?: number } } | null | undefined
+    ) => {
+      if (
+        typeof pos?.coords?.latitude === 'number' &&
+        typeof pos?.coords?.longitude === 'number'
+      ) {
+        return {
+          latitude: pos.coords.latitude,
+          longitude: pos.coords.longitude,
+          accuracy: Number.isFinite(pos.coords.accuracy)
+            ? Number(pos.coords.accuracy)
+            : 0,
+        };
+      }
+      return null;
+    };
+
+    try {
+      const pos = await CapacitorGeolocation.getCurrentPosition({
+        enableHighAccuracy: options?.enableHighAccuracy ?? true,
+        timeout: options?.timeout ?? 9000,
+        maximumAge: options?.maximumAge ?? 15000,
+      });
+      const extracted = extractCoords(pos);
+      if (extracted) return extracted;
+    } catch {
+      // Fall through to cached/network coarse fix indoors
+    }
+
+    if (options?.enableHighAccuracy !== false) {
+      try {
+        const fallbackPos = await CapacitorGeolocation.getCurrentPosition({
+          enableHighAccuracy: false,
+          timeout: 6500,
+          maximumAge: Math.max(options?.maximumAge ?? 15000, 60_000),
+        });
+        const extracted = extractCoords(fallbackPos);
+        if (extracted) return extracted;
+      } catch {
+        // Ignore fallback failure
+      }
     }
     return null;
   } catch {
@@ -612,11 +665,41 @@ async function ensureNativeAndroidNotificationChannels(): Promise<void> {
   }
 }
 
+export async function showNativeAndroidTestNotification(options: {
+  title: string;
+  body: string;
+}): Promise<{ triggered: boolean; channelId?: string; reason?: string }> {
+  if (!isNativeAndroidApk() || !isCapacitorPluginAvailable('ScreenSecurity')) {
+    return {
+      triggered: false,
+      reason: 'Native Android notification plugin unavailable.',
+    };
+  }
+  try {
+    const res = await ScreenSecurity.showTestNotification({
+      title: options.title,
+      body: options.body,
+    });
+    return {
+      triggered: Boolean(res?.triggered),
+      channelId: res?.channelId,
+      reason: res?.reason,
+    };
+  } catch (err) {
+    return {
+      triggered: false,
+      reason:
+        err instanceof Error
+          ? err.message
+          : 'Failed to trigger native Android test notification.',
+    };
+  }
+}
+
 export async function getNativeAndroidPushPermissionStatus(): Promise<
   'granted' | 'denied' | 'default' | 'unsupported'
 > {
-  const ready = await isNativeAndroidFirebaseReady();
-  if (!ready || !isCapacitorPluginAvailable('PushNotifications')) {
+  if (!isNativeAndroidApk() || !isCapacitorPluginAvailable('PushNotifications')) {
     return 'unsupported';
   }
   try {

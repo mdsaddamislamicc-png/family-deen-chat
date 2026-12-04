@@ -1,3 +1,7 @@
+import {
+  isNativeAndroidApk,
+  showNativeAndroidTestNotification,
+} from './capacitorBridge';
 import { readDeviceBatterySnapshot } from './deviceTelemetry';
 import { triggerServerPushNotification } from './pushNotifications';
 import {
@@ -692,6 +696,11 @@ export async function showSafeCheckDeviceNotification(
   tag = 'safe-checkin-alert',
   targetUrl = '/?openModal=safe-checkin&tab=family'
 ): Promise<boolean> {
+  if (isNativeAndroidApk()) {
+    const nativeRes = await showNativeAndroidTestNotification({ title, body });
+    return nativeRes.triggered;
+  }
+
   try {
     if (
       typeof window === 'undefined' ||

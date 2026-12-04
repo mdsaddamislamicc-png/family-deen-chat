@@ -8,6 +8,7 @@ import {
   HardDrive,
   RefreshCw,
 } from 'lucide-react';
+import { buildBackendApiUrl } from '../lib/capacitorBridge';
 import { supabase } from '../lib/supabase';
 
 export interface AdminBucketUsageItem {
@@ -44,11 +45,21 @@ export async function fetchAdminUsageStats(): Promise<AdminUsageStats> {
     throw new Error('Missing Super Admin session token.');
   }
 
-  const resp = await fetch('/api/admin/usage-stats', {
+  const statsUrl = buildBackendApiUrl('/api/admin/usage-stats');
+  if (!statsUrl) {
+    throw new Error('Server usage endpoint is unavailable in offline APK mode.');
+  }
+
+  const resp = await fetch(statsUrl, {
     headers: {
       Authorization: `Bearer ${accessToken}`,
     },
   });
+
+  const contentType = resp.headers.get('content-type') || '';
+  if (!contentType.includes('application/json')) {
+    throw new Error('Usage stats server returned a non-JSON response.');
+  }
 
   const payload = (await resp.json().catch(() => ({}))) as Partial<AdminUsageStats> & {
     error?: string;

@@ -8,11 +8,15 @@ import {
 } from 'firebase/messaging';
 import {
   buildBackendApiUrl,
+  getBackendApiBaseUrl,
+  getNativeAndroidPushPermissionStatus,
+  isCapacitorPluginAvailable,
   isNativeAndroidApk,
   isNativeAndroidFirebaseReady,
   isNativeAndroidPushEnabled,
   isWebPwaStandalone,
   registerNativeAndroidPushToken,
+  showNativeAndroidTestNotification,
   subscribeNativeAndroidPushEvents,
 } from './capacitorBridge';
 import { supabase } from './supabase';
@@ -823,6 +827,9 @@ export interface PushDiagnosticsReport {
   checkedAt: string;
   origin: string;
   platform: string;
+  isNativeApp: boolean;
+  nativeFirebaseConfigured: boolean;
+  backendBaseUrl: string | null;
   userAgent: string;
   notificationSupported: boolean;
   notificationPermission: 'default' | 'granted' | 'denied' | 'unsupported';
@@ -860,6 +867,9 @@ export interface TestPushResult {
   getTokenError: string | null;
   upsertOk: boolean;
   upsertError: string | null;
+  localFallbackUsed?: boolean;
+  localNotificationTriggered?: boolean;
+  backendError?: string | null;
   serverResponse: unknown;
   error: string | null;
 }
@@ -904,8 +914,155 @@ export async function runPushDiagnostics(
   const checkedAt = new Date().toISOString();
   const origin = typeof window !== 'undefined' ? window.location.origin : '';
   const platform = getDevicePlatform();
+  const isNativeApp = isNativeAndroidApk();
+  const backendBaseUrl = getBackendApiBaseUrl() || null;
   const userAgent =
     typeof navigator !== 'undefined' ? navigator.userAgent : 'unknown';
+
+  if (isNativeApp) {
+    const nativeFirebaseConfigured = await isNativeAndroidFirebaseReady();
+    const pushPluginAvailable = isCapacitorPluginAvailable('PushNotifications');
+    const notificationPermission = await getNativeAndroidPushPermissionStatus();
+
+    let runtimeFetchOk = false;
+    let runtimeFetchError: string | null = null;
+    let serverAdminConfigured: boolean | null = null;
+    const runtimeCfgUrl = buildBackendApiUrl('/api/firebase-config');
+    if (runtimeCfgUrl) {
+      try {
+        const resp = await fetch(runtimeCfgUrl, {
+          cache: 'no-store',
+          signal: AbortSignal.timeout(3500),
+        });
+        if (!resp.ok) {
+          runtimeFetchError = `HTTP ${resp.status} ${resp.statusText}`;
+        } else {
+          const json = (await resp.json().catch(() => null)) as {
+            adminConfigured?: boolean;
+          } | null;
+          if (json && typeof json === 'object') {
+            if (typeof json.adminConfigured === 'boolean') {
+              serverAdminConfigured = json.adminConfigured;
+            }
+            runtimeFetchOk = true;
+          }
+        }
+      } catch (err) {
+        runtimeFetchError =
+          err instanceof Error ? err.message : 'Backend unreachable';
+      }
+    }
+
+    let cachedToken: string | null = null;
+    try {
+      cachedToken = window.localStorage.getItem(LAST_FCM_TOKEN_STORAGE_KEY);
+    } catch {
+      cachedToken = null;
+    }
+
+    let liveToken: string | null = null;
+    let fcmTokenError: string | null = null;
+
+    if (!nativeFirebaseConfigured) {
+      fcmTokenError =
+        'google-services.json is not initialized in this Android APK build.';
+    } else if (!pushPluginAvailable) {
+      fcmTokenError =
+        '@capacitor/push-notifications plugin is unavailable on this device.';
+    } else if (notificationPermission === 'granted') {
+      const nativeRes = await registerNativeAndroidPushToken();
+      if (nativeRes.token) {
+        liveToken = nativeRes.token;
+        persistLocalFcmToken(nativeRes.token);
+      } else if (cachedToken) {
+        liveToken = cachedToken;
+      } else {
+        fcmTokenError =
+          nativeRes.error || 'Native Android FCM token could not be fetched.';
+      }
+    } else {
+      if (cachedToken) {
+        liveToken = cachedToken;
+      }
+      fcmTokenError =
+        notificationPermission === 'denied'
+          ? 'Android notification permission is denied. Enable notifications in Android App Settings.'
+          : "Tap 'Enable Lock-Screen Alerts' to grant Android notification permission and sync FCM token.";
+    }
+
+    let dbTokenSaved: boolean | null = null;
+    let dbCurrentTokenMatch: boolean | null = null;
+    let dbTokenCountForUser: number | null = null;
+    let dbError: string | null = null;
+
+    if (userId) {
+      try {
+        const { data, error } = await supabase
+          .from('user_push_tokens')
+          .select('token, device_platform, updated_at')
+          .eq('user_id', userId);
+
+        if (error) {
+          dbError = `${error.code ? `[${error.code}] ` : ''}${error.message}`;
+          dbTokenSaved = false;
+        } else {
+          const rows = Array.isArray(data) ? data : [];
+          dbTokenCountForUser = rows.length;
+          dbTokenSaved = rows.length > 0;
+          if (liveToken) {
+            dbCurrentTokenMatch = rows.some((r) => r.token === liveToken);
+          } else {
+            dbCurrentTokenMatch = null;
+          }
+        }
+      } catch (err) {
+        dbError =
+          err instanceof Error
+            ? err.message
+            : 'Failed to query user_push_tokens table.';
+        dbTokenSaved = false;
+      }
+    } else {
+      dbError = 'No authenticated user session.';
+    }
+
+    return {
+      checkedAt,
+      origin,
+      platform,
+      isNativeApp: true,
+      nativeFirebaseConfigured,
+      backendBaseUrl,
+      userAgent,
+      notificationSupported: pushPluginAvailable,
+      notificationPermission,
+      serviceWorkerSupported: false,
+      fcmSupported: nativeFirebaseConfigured && pushPluginAvailable,
+      isStandalone: true,
+      swRegistered: false,
+      swScope: 'Native Android FirebaseMessagingService (No Service Worker needed)',
+      swScriptUrl: null,
+      swActiveState: nativeFirebaseConfigured ? 'native-active' : 'unconfigured',
+      swInstallingState: null,
+      swWaitingState: null,
+      swError: null,
+      allSwRegistrations: [],
+      windowFirebaseConfigPresent: nativeFirebaseConfigured,
+      runtimeFetchOk,
+      runtimeFetchError,
+      serverAdminConfigured,
+      configFields: [],
+      missingConfigKeys: nativeFirebaseConfigured ? [] : ['google-services.json'],
+      fcmTokenMasked: maskPushToken(liveToken),
+      fcmTokenLength: liveToken ? liveToken.length : null,
+      fcmTokenError,
+      dbTokenSaved,
+      dbCurrentTokenMatch,
+      dbTokenCountForUser,
+      dbError,
+    };
+  }
+
   const notificationSupported =
     typeof window !== 'undefined' &&
     typeof Notification !== 'undefined' &&
@@ -1152,6 +1309,9 @@ export async function runPushDiagnostics(
     checkedAt,
     origin,
     platform,
+    isNativeApp: false,
+    nativeFirebaseConfigured: false,
+    backendBaseUrl,
     userAgent,
     notificationSupported,
     notificationPermission,
@@ -1301,6 +1461,43 @@ export async function testTokenAndSendSamplePush(params: {
       err instanceof Error ? err.message : 'Supabase user_push_tokens upsert failed.';
   }
 
+  const triggerNativeLocalFallback = async (
+    backendReason: string,
+    httpStatus: number | null = null,
+    serverResponse: unknown = null
+  ): Promise<TestPushResult | null> => {
+    if (!isNativeAndroidApk()) return null;
+    const masked = maskPushToken(fcmToken);
+    const localRes = await showNativeAndroidTestNotification({
+      title: 'Family Deen Chat · Native Test Alert',
+      body: upsertOk
+        ? `Android lock-screen alerts active! Native FCM token (${masked || 'ready'}) is saved in Supabase.`
+        : 'Local Android lock-screen test notification triggered.',
+    });
+    return {
+      testedAt,
+      ok: localRes.triggered,
+      httpStatus,
+      fcmTokenMasked: masked,
+      getTokenError: null,
+      upsertOk,
+      upsertError,
+      localFallbackUsed: true,
+      localNotificationTriggered: localRes.triggered,
+      backendError: backendReason,
+      serverResponse: serverResponse ?? {
+        fallback: 'native-android-local-notification',
+        channelId: localRes.channelId || 'family_deen_test_alerts',
+        nativeNotificationTriggered: localRes.triggered,
+        dbTokenSaved: upsertOk,
+        backendReason,
+      },
+      error: localRes.triggered
+        ? null
+        : localRes.reason || backendReason,
+    };
+  };
+
   try {
     const {
       data: { session },
@@ -1322,6 +1519,10 @@ export async function testTokenAndSendSamplePush(params: {
 
     const sendPushUrl = buildBackendApiUrl('/api/send-push');
     if (!sendPushUrl) {
+      const fallbackResult = await triggerNativeLocalFallback(
+        'VITE_API_BASE_URL is not configured in this APK build.'
+      );
+      if (fallbackResult) return fallbackResult;
       return {
         testedAt,
         ok: false,
@@ -1341,6 +1542,7 @@ export async function testTokenAndSendSamplePush(params: {
         'Content-Type': 'application/json',
         Authorization: `Bearer ${accessToken}`,
       },
+      signal: AbortSignal.timeout(8000),
       body: JSON.stringify({
         receiverId: params.userId,
         senderId: params.userId,
@@ -1352,11 +1554,21 @@ export async function testTokenAndSendSamplePush(params: {
     });
 
     const rawText = await resp.text();
+    const isHtmlResponse = rawText.trim().toLowerCase().startsWith('<!doctype');
     let parsed: unknown = rawText;
     try {
       parsed = JSON.parse(rawText);
     } catch {
       // Keep raw text when response is not JSON
+    }
+
+    if (isNativeAndroidApk() && (isHtmlResponse || (!resp.ok && resp.status === 404))) {
+      const fallbackResult = await triggerNativeLocalFallback(
+        `Backend /api/send-push returned HTTP ${resp.status} (non-JSON endpoint).`,
+        resp.status,
+        typeof parsed === 'object' ? parsed : undefined
+      );
+      if (fallbackResult) return fallbackResult;
     }
 
     const sentOk =
@@ -1391,6 +1603,8 @@ export async function testTokenAndSendSamplePush(params: {
   } catch (err) {
     const message =
       err instanceof Error ? err.message : 'Failed to call /api/send-push.';
+    const fallbackResult = await triggerNativeLocalFallback(message);
+    if (fallbackResult) return fallbackResult;
     return {
       testedAt,
       ok: false,
@@ -1414,44 +1628,60 @@ export function formatPushDiagnosticsText(
     `Checked At: ${report.checkedAt}`,
     `Origin: ${report.origin}`,
     `Platform: ${report.platform}`,
-    `PWA Standalone Mode: ${report.isStandalone ? 'Yes (Installed)' : 'No (Browser Tab)'}`,
-    `Notification.permission: ${report.notificationPermission}`,
-    `FCM Browser Support (isSupported): ${report.fcmSupported ? 'Yes' : 'No'}`,
-    '',
-    '--- Service Worker (/firebase-messaging-sw.js) ---',
-    `Registered: ${report.swRegistered ? 'Yes' : 'No'}`,
-    `Scope: ${report.swScope || 'N/A'}`,
-    `Script URL: ${report.swScriptUrl || 'N/A'}`,
-    `States: active=${report.swActiveState || 'none'}, installing=${report.swInstallingState || 'none'}, waiting=${report.swWaitingState || 'none'}`,
-    `SW Error: ${report.swError || 'None'}`,
-    `All Registered SW Scopes (${report.allSwRegistrations.length}): ${
-      report.allSwRegistrations.length > 0
-        ? report.allSwRegistrations
-            .map(
-              (r) =>
-                `${r.scope} [active=${r.activeState || 'none'}, script=${r.scriptURL || 'unknown'}]`
-            )
-            .join('; ')
-        : 'None'
-    }`,
-    '',
-    '--- Runtime Firebase Config (window.__FIREBASE_CONFIG__) ---',
-    `window.__FIREBASE_CONFIG__ present: ${report.windowFirebaseConfigPresent ? 'Yes' : 'No'}`,
-    `/api/firebase-config fetch: ${report.runtimeFetchOk ? 'OK' : `Failed (${report.runtimeFetchError || 'unknown'})`}`,
-    `Server Firebase Admin (FIREBASE_SERVICE_ACCOUNT): ${
-      report.serverAdminConfigured === null
-        ? 'Unknown'
-        : report.serverAdminConfigured
-          ? 'Configured'
-          : 'Missing or Invalid JSON'
-    }`,
-    ...report.configFields.map(
-      (f) => `  ${f.key}: ${f.present ? `LOADED (${f.preview})` : 'MISSING'}`
-    ),
+    `Native Android APK Mode: ${report.isNativeApp ? 'Yes' : 'No'}`,
+  ];
+
+  if (report.isNativeApp) {
+    lines.push(
+      `PushNotifications.checkPermissions(): ${report.notificationPermission}`,
+      `Native Firebase (google-services.json): ${report.nativeFirebaseConfigured ? 'Initialized (Native FCM Active)' : 'Missing'}`,
+      `Background Transport: Android FirebaseMessagingService (No Service Worker needed)`,
+      `Backend API Base URL: ${report.backendBaseUrl || 'Not configured (Local fallback ready)'}`
+    );
+  } else {
+    lines.push(
+      `PWA Standalone Mode: ${report.isStandalone ? 'Yes (Installed)' : 'No (Browser Tab)'}`,
+      `Notification.permission: ${report.notificationPermission}`,
+      `FCM Browser Support (isSupported): ${report.fcmSupported ? 'Yes' : 'No'}`,
+      '',
+      '--- Service Worker (/firebase-messaging-sw.js) ---',
+      `Registered: ${report.swRegistered ? 'Yes' : 'No'}`,
+      `Scope: ${report.swScope || 'N/A'}`,
+      `Script URL: ${report.swScriptUrl || 'N/A'}`,
+      `States: active=${report.swActiveState || 'none'}, installing=${report.swInstallingState || 'none'}, waiting=${report.swWaitingState || 'none'}`,
+      `SW Error: ${report.swError || 'None'}`,
+      `All Registered SW Scopes (${report.allSwRegistrations.length}): ${
+        report.allSwRegistrations.length > 0
+          ? report.allSwRegistrations
+              .map(
+                (r) =>
+                  `${r.scope} [active=${r.activeState || 'none'}, script=${r.scriptURL || 'unknown'}]`
+              )
+              .join('; ')
+          : 'None'
+      }`,
+      '',
+      '--- Runtime Firebase Config (window.__FIREBASE_CONFIG__) ---',
+      `window.__FIREBASE_CONFIG__ present: ${report.windowFirebaseConfigPresent ? 'Yes' : 'No'}`,
+      `/api/firebase-config fetch: ${report.runtimeFetchOk ? 'OK' : `Failed (${report.runtimeFetchError || 'unknown'})`}`,
+      `Server Firebase Admin (FIREBASE_SERVICE_ACCOUNT): ${
+        report.serverAdminConfigured === null
+          ? 'Unknown'
+          : report.serverAdminConfigured
+            ? 'Configured'
+            : 'Missing or Invalid JSON'
+      }`,
+      ...report.configFields.map(
+        (f) => `  ${f.key}: ${f.present ? `LOADED (${f.preview})` : 'MISSING'}`
+      )
+    );
+  }
+
+  lines.push(
     '',
     '--- Live FCM Token & Supabase user_push_tokens ---',
     `FCM Token: ${report.fcmTokenMasked || 'Unavailable'}${report.fcmTokenLength ? ` (len ${report.fcmTokenLength})` : ''}`,
-    `getToken() Error: ${report.fcmTokenError || 'None'}`,
+    `Token Error: ${report.fcmTokenError || 'None'}`,
     `Saved in Supabase user_push_tokens: ${
       report.dbTokenSaved === null ? 'Unknown' : report.dbTokenSaved ? 'Yes' : 'No'
     }`,
@@ -1463,8 +1693,8 @@ export function formatPushDiagnosticsText(
           : 'No'
     }`,
     `Total Tokens Saved for User: ${report.dbTokenCountForUser ?? 'N/A'}`,
-    `Supabase Token Query Error: ${report.dbError || 'None'}`,
-  ];
+    `Supabase Token Query Error: ${report.dbError || 'None'}`
+  );
 
   if (testResult) {
     lines.push(
@@ -1472,12 +1702,14 @@ export function formatPushDiagnosticsText(
       '--- Test Token & Sample Push (/api/send-push) ---',
       `Tested At: ${testResult.testedAt}`,
       `Overall Success: ${testResult.ok ? 'Yes' : 'No'}`,
+      `Local Native Fallback Used: ${testResult.localFallbackUsed ? 'Yes' : 'No'}`,
       `HTTP Status: ${testResult.httpStatus ?? 'N/A'}`,
       `FCM Token: ${testResult.fcmTokenMasked || 'N/A'}`,
-      `getToken Error: ${testResult.getTokenError || 'None'}`,
+      `Token Error: ${testResult.getTokenError || 'None'}`,
       `DB Upsert OK: ${testResult.upsertOk ? 'Yes' : `No (${testResult.upsertError || 'N/A'})`}`,
+      `Backend Error: ${testResult.backendError || 'None'}`,
       `Error Summary: ${testResult.error || 'None'}`,
-      `Server JSON Response: ${JSON.stringify(testResult.serverResponse, null, 2)}`
+      `Response: ${JSON.stringify(testResult.serverResponse, null, 2)}`
     );
   }
 

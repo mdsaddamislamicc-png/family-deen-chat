@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { Film, HeartHandshake, Loader2, Search, Smile, X } from 'lucide-react';
+import { buildBackendApiUrl } from '../lib/capacitorBridge';
 import { supabase } from '../lib/supabase';
 import {
   ISLAMIC_GREETING_CARDS,
@@ -91,12 +92,29 @@ export const ComposerMediaDrawer: React.FC<ComposerMediaDrawerProps> = ({
 
       const params = new URLSearchParams();
       if (cleanSearch) params.set('q', cleanSearch);
-      const resp = await fetch(`/api/gifs?${params.toString()}`, {
+      const gifsUrl = buildBackendApiUrl(`/api/gifs?${params.toString()}`);
+      if (!gifsUrl) {
+        cacheRef.current[cacheKey] = { configured: false };
+        setGifConfigured(false);
+        setGifResults([]);
+        setGifMessage(null);
+        return;
+      }
+
+      const resp = await fetch(gifsUrl, {
         headers: {
           Authorization: `Bearer ${accessToken}`,
         },
         signal: controller.signal,
       });
+      const contentType = resp.headers.get('content-type') || '';
+      if (!contentType.includes('application/json')) {
+        cacheRef.current[cacheKey] = { configured: false };
+        setGifConfigured(false);
+        setGifResults([]);
+        setGifMessage(null);
+        return;
+      }
       const json = (await resp.json().catch(() => ({}))) as GifSearchResponse;
       if (controller.signal.aborted) return;
 

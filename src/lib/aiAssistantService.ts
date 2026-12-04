@@ -8,6 +8,7 @@ import {
   searchOfflineQuranKeyword,
   searchQuranHindiKeyword,
 } from './quranService';
+import { buildBackendApiUrl } from './capacitorBridge';
 import { supabase } from './supabase';
 
 export type AiAssistantMode = 'deen' | 'general';
@@ -564,7 +565,14 @@ export async function sendAiAssistantMessage(params: {
     }));
 
   const hasImage = Boolean(params.imageBase64 && params.imageBase64.trim());
-  const resp = await fetch('/api/ai-assistant', {
+  const aiApiUrl = buildBackendApiUrl('/api/ai-assistant');
+  if (!aiApiUrl) {
+    throw new Error(
+      'AI Assistant server URL is not configured for this offline APK build.'
+    );
+  }
+
+  const resp = await fetch(aiApiUrl, {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
@@ -588,6 +596,13 @@ export async function sendAiAssistantMessage(params: {
     }),
     signal: params.signal ?? AbortSignal.timeout(hasImage ? 35_000 : 25_000),
   });
+
+  const contentType = resp.headers.get('content-type') || '';
+  if (!contentType.includes('application/json')) {
+    throw new Error(
+      'AI Assistant backend is unreachable right now. Please try again later.'
+    );
+  }
 
   if (!resp.ok) {
     const errPayload = (await resp.json().catch(() => ({}))) as {
@@ -654,7 +669,14 @@ export async function translateAiReplyToHindiDevanagari(params: {
     throw new Error('Please sign in to translate AI replies.');
   }
 
-  const resp = await fetch('/api/ai-assistant', {
+  const aiTranslateUrl = buildBackendApiUrl('/api/ai-assistant');
+  if (!aiTranslateUrl) {
+    throw new Error(
+      'Hindi translation server is not configured for this offline APK build.'
+    );
+  }
+
+  const resp = await fetch(aiTranslateUrl, {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
@@ -666,6 +688,13 @@ export async function translateAiReplyToHindiDevanagari(params: {
     }),
     signal: params.signal ?? AbortSignal.timeout(25_000),
   });
+
+  const contentType = resp.headers.get('content-type') || '';
+  if (!contentType.includes('application/json')) {
+    throw new Error(
+      'Hindi translation service is unreachable right now. Please try again later.'
+    );
+  }
 
   if (!resp.ok) {
     const errPayload = (await resp.json().catch(() => ({}))) as {

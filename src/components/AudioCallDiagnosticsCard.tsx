@@ -16,6 +16,7 @@ import {
   stopCallRingtonePreview,
   unlockCallRingtoneAudio,
 } from '../lib/callRingtoneService';
+import { showNativeAndroidTestNotification } from '../lib/capacitorBridge';
 import { formatBytesCompact } from '../lib/mediaOptimization';
 import { runPushDiagnostics } from '../lib/pushNotifications';
 import { listOfflineAudioSurahs } from '../lib/quranService';
@@ -623,27 +624,40 @@ export const AudioCallDiagnosticsCard: React.FC<
     appendLog('INFO', '--- Test 2: Call Ringtone & Push Wake-Up ---');
 
     try {
-      // 1. Check Notification.permission, Service Worker registration, & FCM Token via read-only runPushDiagnostics
+      // 1. Check Push Permission, Background Transport, & FCM Token via runPushDiagnostics
       const pushReport = await runPushDiagnostics(userId);
       if (callTestCancelledRef.current) return;
 
       appendLog(
         pushReport.notificationPermission === 'granted' ? 'PASS' : 'FAIL',
-        `Notification.permission: ${pushReport.notificationPermission} (Standalone=${
-          pushReport.isStandalone ? 'Yes' : 'No'
-        })`
+        pushReport.isNativeApp
+          ? `Native Push Permission: ${pushReport.notificationPermission} (Runtime=android-apk)`
+          : `Notification.permission: ${pushReport.notificationPermission} (Standalone=${
+              pushReport.isStandalone ? 'Yes' : 'No'
+            })`
       );
 
-      appendLog(
-        pushReport.swRegistered && pushReport.swActiveState === 'activated'
-          ? 'PASS'
-          : 'FAIL',
-        `Service Worker (firebase-messaging-sw.js): registered=${
-          pushReport.swRegistered ? 'yes' : 'no'
-        }, active=${pushReport.swActiveState || 'none'}${
-          pushReport.swError ? ` | error=${pushReport.swError}` : ''
-        }`
-      );
+      if (pushReport.isNativeApp) {
+        appendLog(
+          pushReport.nativeFirebaseConfigured ? 'PASS' : 'FAIL',
+          `Native Android FCM: ${
+            pushReport.nativeFirebaseConfigured
+              ? 'Native FCM Active (FirebaseMessagingService)'
+              : 'google-services.json missing in APK'
+          }`
+        );
+      } else {
+        appendLog(
+          pushReport.swRegistered && pushReport.swActiveState === 'activated'
+            ? 'PASS'
+            : 'FAIL',
+          `Service Worker (firebase-messaging-sw.js): registered=${
+            pushReport.swRegistered ? 'yes' : 'no'
+          }, active=${pushReport.swActiveState || 'none'}${
+            pushReport.swError ? ` | error=${pushReport.swError}` : ''
+          }`
+        );
+      }
 
       if (pushReport.fcmTokenMasked) {
         appendLog(
@@ -665,8 +679,24 @@ export const AudioCallDiagnosticsCard: React.FC<
         );
       }
 
-      // 2. Trigger local high-priority test notification via active Service Worker
-      if (
+      // 2. Trigger local high-priority test notification (Native Android channel or Web SW)
+      if (pushReport.isNativeApp) {
+        const localRes = await showNativeAndroidTestNotification({
+          title: '🔔 Test Incoming Call Alert',
+          body: 'Diagnostics check: verify lock-screen vibration & notification sound.',
+        });
+        if (localRes.triggered) {
+          appendLog(
+            'PASS',
+            `Native Android Test Notification: triggered via ${localRes.channelId || 'family_deen_test_alerts'}`
+          );
+        } else {
+          appendLog(
+            'WARN',
+            `Native Android Test Notification skipped: ${localRes.reason || 'Permission required'}`
+          );
+        }
+      } else if (
         typeof navigator !== 'undefined' &&
         'serviceWorker' in navigator &&
         typeof Notification !== 'undefined' &&

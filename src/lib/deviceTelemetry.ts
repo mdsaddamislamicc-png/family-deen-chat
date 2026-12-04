@@ -981,6 +981,38 @@ async function readGrantedBrowserCoordinates(): Promise<{
   latitude: number;
   longitude: number;
 } | null> {
+  try {
+    const { Capacitor } = await import('@capacitor/core');
+    if (
+      typeof window !== 'undefined' &&
+      Capacitor.isNativePlatform() &&
+      Capacitor.isPluginAvailable('Geolocation')
+    ) {
+      const { Geolocation } = await import('@capacitor/geolocation');
+      const perm = await Geolocation.checkPermissions();
+      if (perm.location !== 'granted' && perm.coarseLocation !== 'granted') {
+        return null;
+      }
+      const pos = await Geolocation.getCurrentPosition({
+        enableHighAccuracy: false,
+        timeout: 3500,
+        maximumAge: 300_000,
+      });
+      if (
+        Number.isFinite(pos?.coords?.latitude) &&
+        Number.isFinite(pos?.coords?.longitude)
+      ) {
+        return {
+          latitude: Number(pos.coords.latitude.toFixed(5)),
+          longitude: Number(pos.coords.longitude.toFixed(5)),
+        };
+      }
+      return null;
+    }
+  } catch {
+    // Fall through to browser geolocation check
+  }
+
   if (
     typeof navigator === 'undefined' ||
     !navigator.geolocation ||

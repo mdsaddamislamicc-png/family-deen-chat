@@ -1941,10 +1941,15 @@ public class NativeTTSPlugin extends Plugin {
 const SCREEN_SECURITY_PLUGIN_JAVA = `package ${APP_PACKAGE};
 
 import android.app.Activity;
+import android.app.Notification;
+import android.app.NotificationChannel;
+import android.app.NotificationManager;
+import android.app.PendingIntent;
 import android.content.ContentResolver;
 import android.content.ContentValues;
 import android.content.Context;
 import android.content.Intent;
+import android.content.pm.PackageManager;
 import android.media.MediaScannerConnection;
 import android.net.Uri;
 import android.os.Build;
@@ -1952,6 +1957,7 @@ import android.os.Environment;
 import android.provider.MediaStore;
 import android.util.Base64;
 import android.view.WindowManager;
+import androidx.core.app.NotificationCompat;
 import androidx.core.content.ContextCompat;
 import com.getcapacitor.JSObject;
 import com.getcapacitor.Plugin;
@@ -2188,6 +2194,88 @@ public class ScreenSecurityPlugin extends Plugin {
             call.reject("Unable to save file: " + err.getMessage());
         }
     }
+
+    @PluginMethod
+    public void showTestNotification(PluginCall call) {
+        Context ctx = getContext();
+        if (ctx == null) {
+            call.reject("Android context unavailable.");
+            return;
+        }
+        String title = call.getString("title", "Family Deen Chat · Native Test Alert");
+        String body = call.getString("body", "Local Android lock-screen notification check succeeded.");
+
+        if (Build.VERSION.SDK_INT >= 33) {
+            int perm = ContextCompat.checkSelfPermission(ctx, "android.permission.POST_NOTIFICATIONS");
+            if (perm != PackageManager.PERMISSION_GRANTED) {
+                JSObject denied = new JSObject();
+                denied.put("triggered", false);
+                denied.put("reason", "Android POST_NOTIFICATIONS permission not granted.");
+                call.resolve(denied);
+                return;
+            }
+        }
+
+        try {
+            NotificationManager nm = (NotificationManager) ctx.getSystemService(Context.NOTIFICATION_SERVICE);
+            if (nm == null) {
+                call.reject("NotificationManager unavailable.");
+                return;
+            }
+            String channelId = "family_deen_test_alerts";
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                NotificationChannel channel = nm.getNotificationChannel(channelId);
+                if (channel == null) {
+                    channel = new NotificationChannel(
+                        channelId,
+                        "Family Deen Test Alerts",
+                        NotificationManager.IMPORTANCE_HIGH
+                    );
+                    channel.setDescription("High-priority native Android lock-screen test alerts.");
+                    channel.setLockscreenVisibility(Notification.VISIBILITY_PUBLIC);
+                    channel.enableVibration(true);
+                    channel.enableLights(true);
+                    channel.setShowBadge(true);
+                    nm.createNotificationChannel(channel);
+                }
+            }
+
+            Intent launchIntent = new Intent(ctx, MainActivity.class);
+            launchIntent.addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP);
+            int piFlags = PendingIntent.FLAG_UPDATE_CURRENT;
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                piFlags |= PendingIntent.FLAG_IMMUTABLE;
+            }
+            PendingIntent pendingIntent = PendingIntent.getActivity(ctx, 41099, launchIntent, piFlags);
+
+            int iconRes = ctx.getApplicationInfo().icon;
+            if (iconRes == 0) {
+                iconRes = android.R.drawable.ic_dialog_info;
+            }
+
+            NotificationCompat.Builder builder = new NotificationCompat.Builder(ctx, channelId)
+                .setSmallIcon(iconRes)
+                .setContentTitle(title)
+                .setContentText(body)
+                .setStyle(new NotificationCompat.BigTextStyle().bigText(body))
+                .setContentIntent(pendingIntent)
+                .setAutoCancel(true)
+                .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+                .setPriority(NotificationCompat.PRIORITY_HIGH)
+                .setCategory(NotificationCompat.CATEGORY_MESSAGE)
+                .setDefaults(NotificationCompat.DEFAULT_ALL);
+
+            int notifId = (int) (System.currentTimeMillis() & 0x7fffffff);
+            nm.notify(notifId, builder.build());
+
+            JSObject res = new JSObject();
+            res.put("triggered", true);
+            res.put("channelId", channelId);
+            call.resolve(res);
+        } catch (Throwable err) {
+            call.reject("Unable to display test notification: " + err.getMessage());
+        }
+    }
 }
 `;
 
@@ -2208,23 +2296,104 @@ import android.webkit.PermissionRequest;
 import android.webkit.URLUtil;
 import android.webkit.ValueCallback;
 import android.webkit.WebView;
+import androidx.activity.result.ActivityResultLauncher;
+import androidx.activity.result.contract.ActivityResultContracts;
 import androidx.core.content.ContextCompat;
 import androidx.core.view.WindowCompat;
 import com.getcapacitor.Bridge;
 import com.getcapacitor.BridgeActivity;
 import com.getcapacitor.BridgeWebChromeClient;
 import java.util.ArrayList;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Set;
 
 public class MainActivity extends BridgeActivity {
     private volatile boolean keepWebViewAliveInBackground = false;
+    private PermissionRequest pendingWebPermissionRequest = null;
+    private String[] pendingWebPermissionResources = null;
+    private ActivityResultLauncher<String[]> webPermissionLauncher = null;
+
+    private void handlePendingWebPermissionResult(java.util.Map<String, Boolean> grants) {
+        PermissionRequest req = pendingWebPermissionRequest;
+        String[] resources = pendingWebPermissionResources;
+        pendingWebPermissionRequest = null;
+        pendingWebPermissionResources = null;
+        if (req == null || resources == null) {
+            return;
+        }
+        List<String> grantedResources = new ArrayList<>();
+        for (String res : resources) {
+            if (PermissionRequest.RESOURCE_VIDEO_CAPTURE.equals(res)) {
+                boolean camOk = ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
+                    || Boolean.TRUE.equals(grants.get(Manifest.permission.CAMERA));
+                if (camOk) {
+                    grantedResources.add(res);
+                }
+            } else if (PermissionRequest.RESOURCE_AUDIO_CAPTURE.equals(res)) {
+                boolean micOk = ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+                    || Boolean.TRUE.equals(grants.get(Manifest.permission.RECORD_AUDIO));
+                if (micOk) {
+                    grantedResources.add(res);
+                }
+            } else {
+                grantedResources.add(res);
+            }
+        }
+        runOnUiThread(() -> {
+            try {
+                if (!grantedResources.isEmpty()) {
+                    req.grant(grantedResources.toArray(new String[0]));
+                } else {
+                    req.deny();
+                }
+            } catch (Throwable ignored) {
+            }
+        });
+    }
+
+    private void requestWebViewRuntimePermissions(
+        final PermissionRequest request,
+        final String[] resources,
+        final String[] missingPermissions
+    ) {
+        runOnUiThread(() -> {
+            if (pendingWebPermissionRequest != null && pendingWebPermissionRequest != request) {
+                try {
+                    pendingWebPermissionRequest.deny();
+                } catch (Throwable ignored) {
+                }
+            }
+            if (webPermissionLauncher == null) {
+                try {
+                    request.deny();
+                } catch (Throwable ignored) {
+                }
+                return;
+            }
+            pendingWebPermissionRequest = request;
+            pendingWebPermissionResources = resources;
+            try {
+                webPermissionLauncher.launch(missingPermissions);
+            } catch (Throwable err) {
+                pendingWebPermissionRequest = null;
+                pendingWebPermissionResources = null;
+                try {
+                    request.deny();
+                } catch (Throwable ignored) {
+                }
+            }
+        });
+    }
 
     private static class FamilyDeenWebChromeClient extends BridgeWebChromeClient {
         private final Bridge bridgeRef;
+        private final MainActivity activityRef;
 
-        FamilyDeenWebChromeClient(Bridge bridge) {
+        FamilyDeenWebChromeClient(Bridge bridge, MainActivity activity) {
             super(bridge);
             this.bridgeRef = bridge;
+            this.activityRef = activity;
         }
 
         @Override
@@ -2239,25 +2408,28 @@ public class MainActivity extends BridgeActivity {
                 return;
             }
 
-            List<String> needed = new ArrayList<>();
+            Set<String> needed = new LinkedHashSet<>();
             for (String res : resources) {
                 if (PermissionRequest.RESOURCE_VIDEO_CAPTURE.equals(res)) {
                     needed.add(Manifest.permission.CAMERA);
                 } else if (PermissionRequest.RESOURCE_AUDIO_CAPTURE.equals(res)) {
                     needed.add(Manifest.permission.RECORD_AUDIO);
-                    needed.add(Manifest.permission.MODIFY_AUDIO_SETTINGS);
                 }
             }
 
-            boolean allGranted = true;
+            if (needed.isEmpty()) {
+                super.onPermissionRequest(request);
+                return;
+            }
+
+            List<String> missing = new ArrayList<>();
             for (String perm : needed) {
                 if (ContextCompat.checkSelfPermission(bridgeRef.getContext(), perm) != PackageManager.PERMISSION_GRANTED) {
-                    allGranted = false;
-                    break;
+                    missing.add(perm);
                 }
             }
 
-            if (allGranted) {
+            if (missing.isEmpty()) {
                 bridgeRef.getActivity().runOnUiThread(() -> {
                     try {
                         request.grant(resources);
@@ -2267,7 +2439,11 @@ public class MainActivity extends BridgeActivity {
                 return;
             }
 
-            super.onPermissionRequest(request);
+            activityRef.requestWebViewRuntimePermissions(
+                request,
+                resources,
+                missing.toArray(new String[0])
+            );
         }
 
         @Override
@@ -2301,6 +2477,10 @@ public class MainActivity extends BridgeActivity {
         registerPlugin(ScreenSecurityPlugin.class);
         registerPlugin(NativeAudioPlayerPlugin.class);
         registerPlugin(NativeTTSPlugin.class);
+        webPermissionLauncher = registerForActivityResult(
+            new ActivityResultContracts.RequestMultiplePermissions(),
+            this::handlePendingWebPermissionResult
+        );
         super.onCreate(savedInstanceState);
         try {
             WindowCompat.setDecorFitsSystemWindows(getWindow(), true);
@@ -2314,7 +2494,7 @@ public class MainActivity extends BridgeActivity {
         try {
             if (this.bridge != null && this.bridge.getWebView() != null) {
                 WebView webView = this.bridge.getWebView();
-                webView.setWebChromeClient(new FamilyDeenWebChromeClient(this.bridge));
+                webView.setWebChromeClient(new FamilyDeenWebChromeClient(this.bridge, this));
                 webView.setDownloadListener((url, userAgent, contentDisposition, mimeType, contentLength) -> {
                     if (url == null || url.startsWith("blob:") || url.startsWith("data:")) {
                         return;
@@ -2426,6 +2606,8 @@ import android.webkit.PermissionRequest
 import android.webkit.URLUtil
 import android.webkit.ValueCallback
 import android.webkit.WebView
+import androidx.activity.result.ActivityResultLauncher
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.content.ContextCompat
 import androidx.core.view.WindowCompat
 import com.getcapacitor.Bridge
@@ -2435,8 +2617,86 @@ import com.getcapacitor.BridgeWebChromeClient
 class MainActivity : BridgeActivity() {
     @Volatile
     private var keepWebViewAliveInBackground: Boolean = false
+    private var pendingWebPermissionRequest: PermissionRequest? = null
+    private var pendingWebPermissionResources: Array<String>? = null
+    private var webPermissionLauncher: ActivityResultLauncher<Array<String>>? = null
 
-    private class FamilyDeenWebChromeClient(private val bridgeRef: Bridge) : BridgeWebChromeClient(bridgeRef) {
+    private fun handlePendingWebPermissionResult(grants: Map<String, Boolean>) {
+        val req = pendingWebPermissionRequest
+        val resources = pendingWebPermissionResources
+        pendingWebPermissionRequest = null
+        pendingWebPermissionResources = null
+        if (req == null || resources == null) {
+            return
+        }
+        val grantedResources = mutableListOf<String>()
+        for (res in resources) {
+            when (res) {
+                PermissionRequest.RESOURCE_VIDEO_CAPTURE -> {
+                    val camOk = ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED ||
+                        grants[Manifest.permission.CAMERA] == true
+                    if (camOk) grantedResources.add(res)
+                }
+                PermissionRequest.RESOURCE_AUDIO_CAPTURE -> {
+                    val micOk = ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED ||
+                        grants[Manifest.permission.RECORD_AUDIO] == true
+                    if (micOk) grantedResources.add(res)
+                }
+                else -> grantedResources.add(res)
+            }
+        }
+        runOnUiThread {
+            try {
+                if (grantedResources.isNotEmpty()) {
+                    req.grant(grantedResources.toTypedArray())
+                } else {
+                    req.deny()
+                }
+            } catch (_: Throwable) {
+            }
+        }
+    }
+
+    private fun requestWebViewRuntimePermissions(
+        request: PermissionRequest,
+        resources: Array<String>,
+        missingPermissions: Array<String>
+    ) {
+        runOnUiThread {
+            val prev = pendingWebPermissionRequest
+            if (prev != null && prev != request) {
+                try {
+                    prev.deny()
+                } catch (_: Throwable) {
+                }
+            }
+            val launcher = webPermissionLauncher
+            if (launcher == null) {
+                try {
+                    request.deny()
+                } catch (_: Throwable) {
+                }
+                return@runOnUiThread
+            }
+            pendingWebPermissionRequest = request
+            pendingWebPermissionResources = resources
+            try {
+                launcher.launch(missingPermissions)
+            } catch (_: Throwable) {
+                pendingWebPermissionRequest = null
+                pendingWebPermissionResources = null
+                try {
+                    request.deny()
+                } catch (_: Throwable) {
+                }
+            }
+        }
+    }
+
+    private class FamilyDeenWebChromeClient(
+        private val bridgeRef: Bridge,
+        private val activityRef: MainActivity
+    ) : BridgeWebChromeClient(bridgeRef) {
         override fun onPermissionRequest(request: PermissionRequest?) {
             val resources = request?.resources
             if (request == null || resources == null || resources.isEmpty()) {
@@ -2444,21 +2704,25 @@ class MainActivity : BridgeActivity() {
                 return
             }
 
-            val needed = mutableListOf<String>()
+            val needed = linkedSetOf<String>()
             for (res in resources) {
                 if (res == PermissionRequest.RESOURCE_VIDEO_CAPTURE) {
                     needed.add(Manifest.permission.CAMERA)
                 } else if (res == PermissionRequest.RESOURCE_AUDIO_CAPTURE) {
                     needed.add(Manifest.permission.RECORD_AUDIO)
-                    needed.add(Manifest.permission.MODIFY_AUDIO_SETTINGS)
                 }
             }
 
-            val allGranted = needed.all {
-                ContextCompat.checkSelfPermission(bridgeRef.context, it) == PackageManager.PERMISSION_GRANTED
+            if (needed.isEmpty()) {
+                super.onPermissionRequest(request)
+                return
             }
 
-            if (allGranted) {
+            val missing = needed.filter {
+                ContextCompat.checkSelfPermission(bridgeRef.context, it) != PackageManager.PERMISSION_GRANTED
+            }
+
+            if (missing.isEmpty()) {
                 bridgeRef.activity?.runOnUiThread {
                     try {
                         request.grant(resources)
@@ -2468,7 +2732,11 @@ class MainActivity : BridgeActivity() {
                 return
             }
 
-            super.onPermissionRequest(request)
+            activityRef.requestWebViewRuntimePermissions(
+                request,
+                resources,
+                missing.toTypedArray()
+            )
         }
 
         override fun onShowFileChooser(
@@ -2497,6 +2765,11 @@ class MainActivity : BridgeActivity() {
         registerPlugin(ScreenSecurityPlugin::class.java)
         registerPlugin(NativeAudioPlayerPlugin::class.java)
         registerPlugin(NativeTTSPlugin::class.java)
+        webPermissionLauncher = registerForActivityResult(
+            ActivityResultContracts.RequestMultiplePermissions()
+        ) { grants ->
+            handlePendingWebPermissionResult(grants)
+        }
         super.onCreate(savedInstanceState)
         try {
             WindowCompat.setDecorFitsSystemWindows(window, true)
@@ -2511,7 +2784,7 @@ class MainActivity : BridgeActivity() {
             val currentBridge = this.bridge
             val webView = currentBridge?.webView
             if (currentBridge != null && webView != null) {
-                webView.webChromeClient = FamilyDeenWebChromeClient(currentBridge)
+                webView.webChromeClient = FamilyDeenWebChromeClient(currentBridge, this)
                 webView.setDownloadListener { url, userAgent, contentDisposition, mimeType, _ ->
                     if (url.isNullOrBlank() || url.startsWith("blob:") || url.startsWith("data:")) {
                         return@setDownloadListener

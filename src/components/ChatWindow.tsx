@@ -52,7 +52,9 @@ import {
   uploadChatVoiceNoteToSupabase,
 } from '../lib/profileUtils';
 import {
+  buildBackendApiUrl,
   isNativeAndroidApk,
+  openExternalUrlSafely,
   saveNativeMediaToDevice,
 } from '../lib/capacitorBridge';
 import {
@@ -1191,6 +1193,16 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
   const hasActiveQuarantinedLinks =
     latestQuarantineExpiryMs > 0 && linkNowMs < latestQuarantineExpiryMs;
 
+  const hasActiveExpiringMedia = useMemo(
+    () =>
+      messages.some((m) => {
+        if (!m.media_expires_at || isDeletedMessage(m)) return false;
+        const expiryMs = new Date(m.media_expires_at).getTime();
+        return Number.isFinite(expiryMs) && expiryMs > linkNowMs;
+      }),
+    [messages, linkNowMs]
+  );
+
   useEffect(() => {
     setLinkNowMs(Date.now());
   }, [messages.length, latestQuarantineExpiryMs]);
@@ -1202,6 +1214,14 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
     }, 1000);
     return () => window.clearInterval(intervalId);
   }, [hasActiveQuarantinedLinks]);
+
+  useEffect(() => {
+    if (!hasActiveExpiringMedia) return;
+    const intervalId = window.setInterval(() => {
+      setLinkNowMs(Date.now());
+    }, 15000);
+    return () => window.clearInterval(intervalId);
+  }, [hasActiveExpiringMedia]);
 
   useEffect(() => {
     if (!onAutoPurgeUnsafeLink) return;
@@ -1791,7 +1811,7 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
       return;
     }
     setActiveLinkUrl(null);
-    window.open(verdict.normalizedUrl, '_blank', 'noopener,noreferrer');
+    openExternalUrlSafely(verdict.normalizedUrl);
   };
 
   const renderTextWithClickableLinks = (
@@ -1965,18 +1985,25 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
     });
 
     try {
+      const translateUrl = buildBackendApiUrl(
+        `/api/translate?text=${encodeURIComponent(cleanSource)}&tl=hi`
+      );
+      if (!translateUrl) {
+        throw new Error('Translation server unavailable on offline APK.');
+      }
       const { data: sessionData } = await supabase.auth.getSession();
       const accessToken = sessionData.session?.access_token;
-      const resp = await fetch(
-        `/api/translate?text=${encodeURIComponent(cleanSource)}&tl=hi`,
-        {
-          headers: accessToken
-            ? { Authorization: `Bearer ${accessToken}` }
-            : undefined,
-        }
-      );
+      const resp = await fetch(translateUrl, {
+        headers: accessToken
+          ? { Authorization: `Bearer ${accessToken}` }
+          : undefined,
+      });
       if (!resp.ok) {
         throw new Error(`HTTP ${resp.status}`);
+      }
+      const contentType = resp.headers.get('content-type') || '';
+      if (!contentType.includes('application/json')) {
+        throw new Error('Translation server unavailable');
       }
       const data = (await resp.json()) as {
         translatedText?: string;
@@ -2626,7 +2653,7 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
     : undefined;
   const selectedMediaExpired = Boolean(
     singleSelectedMessage?.media_expires_at &&
-      new Date(singleSelectedMessage.media_expires_at).getTime() <= Date.now()
+      new Date(singleSelectedMessage.media_expires_at).getTime() <= linkNowMs
   );
   const canDownloadSelected = Boolean(
     singleSelectedMessage &&
@@ -3021,7 +3048,7 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
             const mediaBroken = brokenMediaIds[msg.id];
             const mediaExpired =
               msg.media_expires_at &&
-              new Date(msg.media_expires_at).getTime() <= Date.now();
+              new Date(msg.media_expires_at).getTime() <= linkNowMs;
             const isAudio = cachedEntry
               ? cachedEntry.kind === 'voice'
               : isVoiceNoteMedia(msg);
@@ -3033,7 +3060,8 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
             const showMedia = Boolean(
               !isMsgDeleted &&
                 resolvedMediaUrl &&
-                (hasLocalCachedMedia || (!mediaBroken && !mediaExpired))
+                !mediaExpired &&
+                (hasLocalCachedMedia || !mediaBroken)
             );
             const isSelected = selectedMessageIds.includes(msg.id);
             const callHistory = !isMsgDeleted
@@ -3341,11 +3369,7 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
                               notifyUser('Unable to open this PDF link safely.');
                               return;
                             }
-                            window.open(
-                              safePdfUrl,
-                              '_blank',
-                              'noopener,noreferrer'
-                            );
+                            openExternalUrlSafely(safePdfUrl);
                           }}
                           onTouchStart={(e) => e.stopPropagation()}
                           onMouseDown={(e) => e.stopPropagation()}

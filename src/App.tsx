@@ -183,9 +183,12 @@ import {
 import {
   cleanupExpiredBroadcastMedia,
   cleanupExpiredChatVideos,
+  cleanupExpiredSafeCheckInSelfies,
   cleanupExpiredVerificationVideos,
+  cleanupOldChatMedia,
   extractStoragePathFromUrl,
   FullMediaCleanupSummary,
+  getAutoCleanOldChatMediaEnabled,
   runFullMediaStorageCleanup,
 } from './lib/storageCleanup';
 import { renderWatermarkedImageBlob } from './lib/mediaOptimization';
@@ -280,6 +283,7 @@ import {
   triggerJourneyOverdueAlert,
 } from './lib/safeCheckIn';
 import {
+  buildBackendApiUrl,
   disableNativeSecureScreen,
   exitCapacitorApp,
   getNativeAndroidPushPermissionStatus,
@@ -3511,10 +3515,15 @@ export default function App() {
     const runExpiredVideoPurge = async () => {
       if (!active) return;
       await cleanupExpiredVerificationVideos().catch(() => undefined);
-      const [chatVideoRes, broadcastMediaRes] = await Promise.all([
-        cleanupExpiredChatVideos().catch(() => null),
-        cleanupExpiredBroadcastMedia().catch(() => null),
-      ]);
+      const [chatVideoRes, broadcastMediaRes, safeCheckInRes, oldChatRes] =
+        await Promise.all([
+          cleanupExpiredChatVideos().catch(() => null),
+          cleanupExpiredBroadcastMedia().catch(() => null),
+          cleanupExpiredSafeCheckInSelfies().catch(() => null),
+          getAutoCleanOldChatMediaEnabled()
+            ? cleanupOldChatMedia(30).catch(() => null)
+            : Promise.resolve(null),
+        ]);
       if (
         active &&
         ((chatVideoRes &&
@@ -3522,7 +3531,13 @@ export default function App() {
             chatVideoRes.deletedStorageFiles > 0)) ||
           (broadcastMediaRes &&
             (broadcastMediaRes.clearedDbMessages > 0 ||
-              broadcastMediaRes.deletedStorageFiles > 0)))
+              broadcastMediaRes.deletedStorageFiles > 0)) ||
+          (safeCheckInRes &&
+            (safeCheckInRes.deletedDbRows > 0 ||
+              safeCheckInRes.deletedStorageFiles > 0)) ||
+          (oldChatRes &&
+            (oldChatRes.clearedMessageRecords > 0 ||
+              oldChatRes.deletedStorageFiles > 0)))
       ) {
         void loadAppData();
       }
@@ -7298,8 +7313,9 @@ export default function App() {
     try {
       const { data: sessionData } = await supabase.auth.getSession();
       const accessToken = sessionData.session?.access_token;
-      if (accessToken) {
-        const resp = await fetch('/api/delete-account', {
+      const deleteEndpoint = buildBackendApiUrl('/api/delete-account');
+      if (accessToken && deleteEndpoint) {
+        const resp = await fetch(deleteEndpoint, {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
@@ -10993,8 +11009,9 @@ export default function App() {
     try {
       const { data: sessionData } = await supabase.auth.getSession();
       const accessToken = sessionData.session?.access_token;
-      if (accessToken) {
-        const resp = await fetch('/api/delete-account', {
+      const deleteEndpoint = buildBackendApiUrl('/api/delete-account');
+      if (accessToken && deleteEndpoint) {
+        const resp = await fetch(deleteEndpoint, {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
@@ -11999,8 +12016,9 @@ export default function App() {
       try {
         const { data: sessionData } = await supabase.auth.getSession();
         const accessToken = sessionData.session?.access_token;
-        if (accessToken) {
-          const serverResp = await fetch('/api/chat-requests/unblock', {
+        const unblockEndpoint = buildBackendApiUrl('/api/chat-requests/unblock');
+        if (accessToken && unblockEndpoint) {
+          const serverResp = await fetch(unblockEndpoint, {
             method: 'POST',
             headers: {
               'Content-Type': 'application/json',
@@ -12012,22 +12030,25 @@ export default function App() {
               nextStatus: 'accepted',
             }),
           });
-          const serverJson = (await serverResp.json().catch(() => ({}))) as {
-            updated?: boolean;
-            configured?: boolean;
-            error?: string;
-            reason?: string;
-          };
-          if (serverResp.ok && serverJson.updated) {
-            restored = true;
-          } else if (serverJson.configured === false) {
-            showToast(
-              `Only ${peerName} (recipient) or the Super Admin with server service-role configured can reopen this declined/blocked chat.`
-            );
-            return false;
-          } else if (serverJson.error) {
-            showToast(serverJson.error);
-            return false;
+          const contentType = serverResp.headers.get('content-type') || '';
+          if (contentType.includes('application/json')) {
+            const serverJson = (await serverResp.json().catch(() => ({}))) as {
+              updated?: boolean;
+              configured?: boolean;
+              error?: string;
+              reason?: string;
+            };
+            if (serverResp.ok && serverJson.updated) {
+              restored = true;
+            } else if (serverJson.configured === false) {
+              showToast(
+                `Only ${peerName} (recipient) or the Super Admin with server service-role configured can reopen this declined/blocked chat.`
+              );
+              return false;
+            } else if (serverJson.error) {
+              showToast(serverJson.error);
+              return false;
+            }
           }
         }
       } catch (err) {

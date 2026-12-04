@@ -170,7 +170,9 @@ export const PushDiagnosticsModal: React.FC<PushDiagnosticsModalProps> = ({
                 Push &amp; SW Diagnostics
               </h2>
               <p className="text-[11px] sm:text-xs text-[#4A6355] truncate">
-                Live Android/iOS FCM, Service Worker &amp; server check
+                {report?.isNativeApp
+                  ? 'Live Native Android FCM, permissions & Supabase token sync'
+                  : 'Live Android/iOS FCM, Service Worker & server check'}
               </p>
             </div>
           </div>
@@ -211,33 +213,56 @@ export const PushDiagnosticsModal: React.FC<PushDiagnosticsModalProps> = ({
           ) : (
             report && (
               <>
-                {/* 1. Notification Permission & PWA Standalone Mode */}
+                {/* 1. Notification Permission & Mode */}
                 <section className="rounded-2xl border border-[#E2EBE4] bg-[#FAFBF9] p-3.5 sm:p-4 space-y-2.5">
                   <div className="flex items-center justify-between gap-2">
                     <div className="flex items-center gap-2 min-w-0">
                       <Bell className="w-4 h-4 text-[#15803D] shrink-0" />
                       <h3 className="text-xs sm:text-sm font-semibold text-[#0F2419]">
-                        1. Permission &amp; PWA Mode
+                        {report.isNativeApp
+                          ? '1. Native Android Push & Permission'
+                          : '1. Permission & PWA Mode'}
                       </h3>
                     </div>
                     <StatusBadge
-                      ok={report.notificationPermission === 'granted'}
+                      ok={
+                        report.isNativeApp
+                          ? report.notificationPermission === 'granted' &&
+                            report.nativeFirebaseConfigured
+                          : report.notificationPermission === 'granted'
+                      }
                       warn={report.notificationPermission === 'default'}
-                      label={report.notificationPermission}
+                      label={
+                        report.isNativeApp &&
+                        report.notificationPermission === 'granted' &&
+                        report.nativeFirebaseConfigured
+                          ? 'Native FCM Active'
+                          : report.notificationPermission
+                      }
                     />
                   </div>
 
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-xs">
                     <div className="rounded-xl bg-white border border-[#E2EBE4] px-3 py-2 flex items-center justify-between gap-2">
-                      <span className="text-[#4A6355]">Notification API</span>
-                      <span className="font-mono font-semibold text-[#0F2419]">
+                      <span className="text-[#4A6355]">
+                        {report.isNativeApp
+                          ? 'Native Push Permission'
+                          : 'Notification API'}
+                      </span>
+                      <span
+                        className={`font-mono font-semibold ${
+                          report.notificationPermission === 'granted'
+                            ? 'text-[#15803D]'
+                            : 'text-[#0F2419]'
+                        }`}
+                      >
                         {report.notificationPermission}
                       </span>
                     </div>
                     <div className="rounded-xl bg-white border border-[#E2EBE4] px-3 py-2 flex items-center justify-between gap-2">
                       <span className="text-[#4A6355] flex items-center gap-1">
                         <Smartphone className="w-3.5 h-3.5 text-[#15803D]" />
-                        PWA Standalone
+                        {report.isNativeApp ? 'App Runtime' : 'PWA Standalone'}
                       </span>
                       <span
                         className={`font-semibold ${
@@ -246,17 +271,31 @@ export const PushDiagnosticsModal: React.FC<PushDiagnosticsModalProps> = ({
                             : 'text-amber-700'
                         }`}
                       >
-                        {report.isStandalone ? 'Yes (App Mode)' : 'No (Browser Tab)'}
+                        {report.isNativeApp
+                          ? 'Native Android APK'
+                          : report.isStandalone
+                            ? 'Yes (App Mode)'
+                            : 'No (Browser Tab)'}
                       </span>
                     </div>
                     <div className="rounded-xl bg-white border border-[#E2EBE4] px-3 py-2 flex items-center justify-between gap-2">
-                      <span className="text-[#4A6355]">FCM Browser Support</span>
+                      <span className="text-[#4A6355]">
+                        {report.isNativeApp
+                          ? 'Native FCM Engine'
+                          : 'FCM Browser Support'}
+                      </span>
                       <span
                         className={`font-semibold ${
                           report.fcmSupported ? 'text-[#15803D]' : 'text-red-700'
                         }`}
                       >
-                        {report.fcmSupported ? 'Supported' : 'Unsupported'}
+                        {report.isNativeApp
+                          ? report.fcmSupported
+                            ? 'Native FCM Active'
+                            : 'Unavailable'
+                          : report.fcmSupported
+                            ? 'Supported'
+                            : 'Unsupported'}
                       </span>
                     </div>
                     <div className="rounded-xl bg-white border border-[#E2EBE4] px-3 py-2 flex items-center justify-between gap-2">
@@ -287,160 +326,263 @@ export const PushDiagnosticsModal: React.FC<PushDiagnosticsModalProps> = ({
                     )}
                 </section>
 
-                {/* 2. Service Worker Registration Status */}
-                <section className="rounded-2xl border border-[#E2EBE4] bg-[#FAFBF9] p-3.5 sm:p-4 space-y-2.5">
-                  <div className="flex items-center justify-between gap-2">
-                    <div className="flex items-center gap-2 min-w-0">
-                      <Activity className="w-4 h-4 text-[#15803D] shrink-0" />
-                      <h3 className="text-xs sm:text-sm font-semibold text-[#0F2419]">
-                        2. Service Worker (/firebase-messaging-sw.js)
-                      </h3>
+                {/* 2. Background Transport (Native FCM on APK vs Service Worker on Web/PWA) */}
+                {report.isNativeApp ? (
+                  <section className="rounded-2xl border border-[#E2EBE4] bg-[#FAFBF9] p-3.5 sm:p-4 space-y-2.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="flex items-center gap-2 min-w-0">
+                        <Activity className="w-4 h-4 text-[#15803D] shrink-0" />
+                        <h3 className="text-xs sm:text-sm font-semibold text-[#0F2419]">
+                          2. Native Background Delivery (Android FCM)
+                        </h3>
+                      </div>
+                      <StatusBadge
+                        ok={report.nativeFirebaseConfigured}
+                        label={
+                          report.nativeFirebaseConfigured
+                            ? 'Native FCM Active'
+                            : 'google-services.json Missing'
+                        }
+                      />
                     </div>
-                    <StatusBadge
-                      ok={report.swRegistered && report.swActiveState === 'activated'}
-                      warn={report.swRegistered && report.swActiveState !== 'activated'}
-                      label={
-                        report.swRegistered
-                          ? report.swActiveState || 'registered'
-                          : 'not registered'
-                      }
-                    />
-                  </div>
 
-                  <div className="rounded-xl bg-white border border-[#E2EBE4] p-3 text-xs space-y-1.5">
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="text-[#4A6355]">Registered</span>
-                      <span className="font-semibold text-[#0F2419]">
-                        {report.swRegistered ? 'Yes' : 'No'}
-                      </span>
-                    </div>
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="text-[#4A6355]">Active / Installing / Waiting</span>
-                      <span className="font-mono text-[11px] text-[#0F2419] text-right">
-                        {report.swActiveState || 'none'} /{' '}
-                        {report.swInstallingState || 'none'} /{' '}
-                        {report.swWaitingState || 'none'}
-                      </span>
-                    </div>
-                    <div className="pt-1 border-t border-[#E2EBE4]/70">
-                      <span className="text-[#4A6355] block mb-0.5">Scope</span>
-                      <code className="block font-mono text-[11px] text-[#0F2419] break-all">
-                        {report.swScope || 'Not registered yet'}
-                      </code>
-                    </div>
-                    {report.swScriptUrl && (
-                      <div>
-                        <span className="text-[#4A6355] block mb-0.5">
-                          Script URL
+                    <div className="rounded-xl bg-white border border-[#E2EBE4] p-3 text-xs space-y-1.5">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-[#4A6355]">Transport</span>
+                        <span className="font-semibold text-[#15803D] text-right">
+                          @capacitor/push-notifications (FCM)
                         </span>
-                        <code className="block font-mono text-[11px] text-[#0F2419] break-all">
-                          {report.swScriptUrl}
-                        </code>
                       </div>
-                    )}
-                    {report.swError && (
-                      <div className="rounded-lg bg-red-50 border border-red-200 px-2.5 py-2 text-[11px] text-red-800 break-words">
-                        <strong>SW Error:</strong> {report.swError}
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-[#4A6355]">Service Worker</span>
+                        <span className="text-[#4A6355] text-right">
+                          Not required in Android APK
+                        </span>
                       </div>
-                    )}
-                    {report.allSwRegistrations.length > 0 && (
+                      <div className="pt-1 border-t border-[#E2EBE4]/70 text-[11px] text-[#4A6355]">
+                        Background &amp; lock-screen push messages are handled directly by Android FirebaseMessagingService.
+                      </div>
+                    </div>
+                  </section>
+                ) : (
+                  <section className="rounded-2xl border border-[#E2EBE4] bg-[#FAFBF9] p-3.5 sm:p-4 space-y-2.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="flex items-center gap-2 min-w-0">
+                        <Activity className="w-4 h-4 text-[#15803D] shrink-0" />
+                        <h3 className="text-xs sm:text-sm font-semibold text-[#0F2419]">
+                          2. Service Worker (/firebase-messaging-sw.js)
+                        </h3>
+                      </div>
+                      <StatusBadge
+                        ok={report.swRegistered && report.swActiveState === 'activated'}
+                        warn={report.swRegistered && report.swActiveState !== 'activated'}
+                        label={
+                          report.swRegistered
+                            ? report.swActiveState || 'registered'
+                            : 'not registered'
+                        }
+                      />
+                    </div>
+
+                    <div className="rounded-xl bg-white border border-[#E2EBE4] p-3 text-xs space-y-1.5">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-[#4A6355]">Registered</span>
+                        <span className="font-semibold text-[#0F2419]">
+                          {report.swRegistered ? 'Yes' : 'No'}
+                        </span>
+                      </div>
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-[#4A6355]">Active / Installing / Waiting</span>
+                        <span className="font-mono text-[11px] text-[#0F2419] text-right">
+                          {report.swActiveState || 'none'} /{' '}
+                          {report.swInstallingState || 'none'} /{' '}
+                          {report.swWaitingState || 'none'}
+                        </span>
+                      </div>
                       <div className="pt-1 border-t border-[#E2EBE4]/70">
-                        <span className="text-[#4A6355] block mb-1">
-                          All Registered SW Scopes ({report.allSwRegistrations.length})
-                        </span>
-                        <div className="space-y-1">
-                          {report.allSwRegistrations.map((reg, idx) => (
-                            <div
-                              key={`${reg.scope}-${idx}`}
-                              className="font-mono text-[10px] text-[#4A6355] bg-[#FAFBF9] px-2 py-1 rounded-lg break-all"
-                            >
-                              {reg.scope} · active={reg.activeState || 'none'}
-                            </div>
-                          ))}
-                        </div>
-                      </div>
-                    )}
-                  </div>
-                </section>
-
-                {/* 3. Runtime Firebase Config Check */}
-                <section className="rounded-2xl border border-[#E2EBE4] bg-[#FAFBF9] p-3.5 sm:p-4 space-y-2.5">
-                  <div className="flex items-center justify-between gap-2">
-                    <div className="flex items-center gap-2 min-w-0">
-                      <KeyRound className="w-4 h-4 text-[#15803D] shrink-0" />
-                      <h3 className="text-xs sm:text-sm font-semibold text-[#0F2419]">
-                        3. Runtime Firebase Config
-                      </h3>
-                    </div>
-                    <StatusBadge
-                      ok={
-                        report.windowFirebaseConfigPresent &&
-                        report.missingConfigKeys.length === 0
-                      }
-                      label={
-                        report.missingConfigKeys.length === 0
-                          ? '5/5 Loaded'
-                          : `${report.missingConfigKeys.length} Missing`
-                      }
-                    />
-                  </div>
-
-                  <div className="rounded-xl bg-white border border-[#E2EBE4] p-3 text-xs space-y-1.5">
-                    <div className="flex items-center justify-between gap-2 pb-1 border-b border-[#E2EBE4]/70">
-                      <span className="text-[#4A6355]">window.__FIREBASE_CONFIG__</span>
-                      <span className="font-semibold text-[#0F2419]">
-                        {report.windowFirebaseConfigPresent ? 'Present' : 'Missing'} ·{' '}
-                        {report.runtimeFetchOk
-                          ? '/api/firebase-config OK'
-                          : `/api/firebase-config Err`}
-                      </span>
-                    </div>
-                    <div className="flex items-center justify-between gap-2 pb-1 border-b border-[#E2EBE4]/70">
-                      <span className="text-[#4A6355]">
-                        Server Firebase Admin JSON
-                      </span>
-                      <span
-                        className={`font-semibold ${
-                          report.serverAdminConfigured
-                            ? 'text-[#15803D]'
-                            : report.serverAdminConfigured === false
-                              ? 'text-red-700'
-                              : 'text-[#4A6355]'
-                        }`}
-                      >
-                        {report.serverAdminConfigured === null
-                          ? 'Unknown'
-                          : report.serverAdminConfigured
-                            ? 'Parsed & Ready'
-                            : 'Missing or Invalid JSON'}
-                      </span>
-                    </div>
-                    {report.runtimeFetchError && (
-                      <div className="rounded-lg bg-amber-50 border border-amber-200 px-2.5 py-1.5 text-[11px] text-amber-900">
-                        {report.runtimeFetchError}
-                      </div>
-                    )}
-                    {report.configFields.map((field) => (
-                      <div
-                        key={field.key}
-                        className="flex items-center justify-between gap-2 py-0.5"
-                      >
-                        <code className="font-mono text-[11px] text-[#4A6355]">
-                          {field.key}
+                        <span className="text-[#4A6355] block mb-0.5">Scope</span>
+                        <code className="block font-mono text-[11px] text-[#0F2419] break-all">
+                          {report.swScope || 'Not registered yet'}
                         </code>
+                      </div>
+                      {report.swScriptUrl && (
+                        <div>
+                          <span className="text-[#4A6355] block mb-0.5">
+                            Script URL
+                          </span>
+                          <code className="block font-mono text-[11px] text-[#0F2419] break-all">
+                            {report.swScriptUrl}
+                          </code>
+                        </div>
+                      )}
+                      {report.swError && (
+                        <div className="rounded-lg bg-red-50 border border-red-200 px-2.5 py-2 text-[11px] text-red-800 break-words">
+                          <strong>SW Error:</strong> {report.swError}
+                        </div>
+                      )}
+                      {report.allSwRegistrations.length > 0 && (
+                        <div className="pt-1 border-t border-[#E2EBE4]/70">
+                          <span className="text-[#4A6355] block mb-1">
+                            All Registered SW Scopes ({report.allSwRegistrations.length})
+                          </span>
+                          <div className="space-y-1">
+                            {report.allSwRegistrations.map((reg, idx) => (
+                              <div
+                                key={`${reg.scope}-${idx}`}
+                                className="font-mono text-[10px] text-[#4A6355] bg-[#FAFBF9] px-2 py-1 rounded-lg break-all"
+                              >
+                                {reg.scope} · active={reg.activeState || 'none'}
+                              </div>
+                            ))}
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  </section>
+                )}
+
+                {/* 3. Firebase Config Check */}
+                {report.isNativeApp ? (
+                  <section className="rounded-2xl border border-[#E2EBE4] bg-[#FAFBF9] p-3.5 sm:p-4 space-y-2.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="flex items-center gap-2 min-w-0">
+                        <KeyRound className="w-4 h-4 text-[#15803D] shrink-0" />
+                        <h3 className="text-xs sm:text-sm font-semibold text-[#0F2419]">
+                          3. Native Firebase &amp; Backend Reachability
+                        </h3>
+                      </div>
+                      <StatusBadge
+                        ok={report.nativeFirebaseConfigured}
+                        label={
+                          report.nativeFirebaseConfigured
+                            ? 'Native FCM Ready'
+                            : 'Missing google-services.json'
+                        }
+                      />
+                    </div>
+
+                    <div className="rounded-xl bg-white border border-[#E2EBE4] p-3 text-xs space-y-1.5">
+                      <div className="flex items-center justify-between gap-2 pb-1 border-b border-[#E2EBE4]/70">
+                        <span className="text-[#4A6355]">google-services.json</span>
                         <span
-                          className={`font-mono text-[11px] truncate max-w-[60%] ${
-                            field.present
-                              ? 'text-[#15803D] font-medium'
-                              : 'text-red-700 font-semibold'
+                          className={`font-semibold ${
+                            report.nativeFirebaseConfigured
+                              ? 'text-[#15803D]'
+                              : 'text-red-700'
                           }`}
                         >
-                          {field.present ? field.preview : 'MISSING'}
+                          {report.nativeFirebaseConfigured
+                            ? 'Initialized (FirebaseApp Active)'
+                            : 'Not Configured'}
                         </span>
                       </div>
-                    ))}
-                  </div>
-                </section>
+                      <div className="flex items-center justify-between gap-2 pb-1 border-b border-[#E2EBE4]/70">
+                        <span className="text-[#4A6355]">Backend API URL</span>
+                        <code className="font-mono text-[11px] text-[#0F2419] truncate max-w-[58%]">
+                          {report.backendBaseUrl || 'Not set (Local fallback ready)'}
+                        </code>
+                      </div>
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-[#4A6355]">
+                          Server /api/firebase-config
+                        </span>
+                        <span
+                          className={`font-semibold ${
+                            report.runtimeFetchOk
+                              ? 'text-[#15803D]'
+                              : 'text-amber-700'
+                          }`}
+                        >
+                          {report.runtimeFetchOk
+                            ? report.serverAdminConfigured
+                              ? 'Reachable (Admin Ready)'
+                              : 'Reachable'
+                            : report.backendBaseUrl
+                              ? `Unreachable (${report.runtimeFetchError || 'offline'})`
+                              : 'Optional for Native APK'}
+                        </span>
+                      </div>
+                    </div>
+                  </section>
+                ) : (
+                  <section className="rounded-2xl border border-[#E2EBE4] bg-[#FAFBF9] p-3.5 sm:p-4 space-y-2.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="flex items-center gap-2 min-w-0">
+                        <KeyRound className="w-4 h-4 text-[#15803D] shrink-0" />
+                        <h3 className="text-xs sm:text-sm font-semibold text-[#0F2419]">
+                          3. Runtime Firebase Config
+                        </h3>
+                      </div>
+                      <StatusBadge
+                        ok={
+                          report.windowFirebaseConfigPresent &&
+                          report.missingConfigKeys.length === 0
+                        }
+                        label={
+                          report.missingConfigKeys.length === 0
+                            ? '5/5 Loaded'
+                            : `${report.missingConfigKeys.length} Missing`
+                        }
+                      />
+                    </div>
+
+                    <div className="rounded-xl bg-white border border-[#E2EBE4] p-3 text-xs space-y-1.5">
+                      <div className="flex items-center justify-between gap-2 pb-1 border-b border-[#E2EBE4]/70">
+                        <span className="text-[#4A6355]">window.__FIREBASE_CONFIG__</span>
+                        <span className="font-semibold text-[#0F2419]">
+                          {report.windowFirebaseConfigPresent ? 'Present' : 'Missing'} ·{' '}
+                          {report.runtimeFetchOk
+                            ? '/api/firebase-config OK'
+                            : `/api/firebase-config Err`}
+                        </span>
+                      </div>
+                      <div className="flex items-center justify-between gap-2 pb-1 border-b border-[#E2EBE4]/70">
+                        <span className="text-[#4A6355]">
+                          Server Firebase Admin JSON
+                        </span>
+                        <span
+                          className={`font-semibold ${
+                            report.serverAdminConfigured
+                              ? 'text-[#15803D]'
+                              : report.serverAdminConfigured === false
+                                ? 'text-red-700'
+                                : 'text-[#4A6355]'
+                          }`}
+                        >
+                          {report.serverAdminConfigured === null
+                            ? 'Unknown'
+                            : report.serverAdminConfigured
+                              ? 'Parsed & Ready'
+                              : 'Missing or Invalid JSON'}
+                        </span>
+                      </div>
+                      {report.runtimeFetchError && (
+                        <div className="rounded-lg bg-amber-50 border border-amber-200 px-2.5 py-1.5 text-[11px] text-amber-900">
+                          {report.runtimeFetchError}
+                        </div>
+                      )}
+                      {report.configFields.map((field) => (
+                        <div
+                          key={field.key}
+                          className="flex items-center justify-between gap-2 py-0.5"
+                        >
+                          <code className="font-mono text-[11px] text-[#4A6355]">
+                            {field.key}
+                          </code>
+                          <span
+                            className={`font-mono text-[11px] truncate max-w-[60%] ${
+                              field.present
+                                ? 'text-[#15803D] font-medium'
+                                : 'text-red-700 font-semibold'
+                            }`}
+                          >
+                            {field.present ? field.preview : 'MISSING'}
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  </section>
+                )}
 
                 {/* 4. Live FCM Token Status & Test Token / Sample Push */}
                 <section className="rounded-2xl border border-[#E2EBE4] bg-[#FAFBF9] p-3.5 sm:p-4 space-y-3">
@@ -448,7 +590,9 @@ export const PushDiagnosticsModal: React.FC<PushDiagnosticsModalProps> = ({
                     <div className="flex items-center gap-2 min-w-0">
                       <Database className="w-4 h-4 text-[#15803D] shrink-0" />
                       <h3 className="text-xs sm:text-sm font-semibold text-[#0F2419]">
-                        4. Live FCM Token &amp; Supabase Sync
+                        {report.isNativeApp
+                          ? '4. Native FCM Token & Supabase Sync'
+                          : '4. Live FCM Token & Supabase Sync'}
                       </h3>
                     </div>
                     <StatusBadge
@@ -460,7 +604,9 @@ export const PushDiagnosticsModal: React.FC<PushDiagnosticsModalProps> = ({
                       label={
                         report.fcmTokenMasked
                           ? report.dbCurrentTokenMatch
-                            ? 'Synced'
+                            ? report.isNativeApp
+                              ? 'Native FCM Active'
+                              : 'Synced'
                             : 'Token Ready'
                           : 'No Token'
                       }
@@ -469,7 +615,9 @@ export const PushDiagnosticsModal: React.FC<PushDiagnosticsModalProps> = ({
 
                   <div className="rounded-xl bg-white border border-[#E2EBE4] p-3 text-xs space-y-2">
                     <div className="flex items-center justify-between gap-2">
-                      <span className="text-[#4A6355]">Live FCM Token</span>
+                      <span className="text-[#4A6355]">
+                        {report.isNativeApp ? 'Live Native FCM Token' : 'Live FCM Token'}
+                      </span>
                       <code className="font-mono text-[11px] text-[#0F2419]">
                         {report.fcmTokenMasked || 'Unavailable'}
                       </code>
@@ -497,7 +645,10 @@ export const PushDiagnosticsModal: React.FC<PushDiagnosticsModalProps> = ({
 
                     {report.fcmTokenError && (
                       <div className="rounded-lg bg-red-50 border border-red-200 px-2.5 py-2 text-[11px] text-red-800 break-words">
-                        <strong>getToken() Error:</strong> {report.fcmTokenError}
+                        <strong>
+                          {report.isNativeApp ? 'Native FCM Error:' : 'getToken() Error:'}
+                        </strong>{' '}
+                        {report.fcmTokenError}
                       </div>
                     )}
 
@@ -536,19 +687,33 @@ export const PushDiagnosticsModal: React.FC<PushDiagnosticsModalProps> = ({
                       <div className="flex items-center justify-between gap-2 font-semibold">
                         <span>
                           {testResult.ok
-                            ? 'Sample Push Dispatched by Server'
+                            ? testResult.localFallbackUsed
+                              ? 'Native Test Alert Fired (Local Fallback)'
+                              : 'Sample Push Dispatched by Server'
                             : 'Sample Push Failed / Not Delivered'}
                         </span>
-                        {testResult.httpStatus !== null && (
+                        {testResult.httpStatus !== null ? (
                           <span className="font-mono text-[11px]">
                             HTTP {testResult.httpStatus}
                           </span>
-                        )}
+                        ) : testResult.localFallbackUsed && testResult.upsertOk ? (
+                          <span className="font-mono text-[11px] text-[#15803D]">
+                            DB Token Saved
+                          </span>
+                        ) : null}
                       </div>
+
+                      {testResult.localFallbackUsed && testResult.ok && (
+                        <p className="text-[11px] text-[#14532D] break-words">
+                          {testResult.upsertOk
+                            ? `Native FCM token (${testResult.fcmTokenMasked || 'active'}) is saved in Supabase user_push_tokens. Since /api/send-push was unreachable (${testResult.backendError || 'offline'}), a native Android lock-screen test notification was fired directly on this device.`
+                            : `Local Android lock-screen test notification was fired (${testResult.backendError || 'backend unreachable'}).`}
+                        </p>
+                      )}
 
                       {testResult.getTokenError && (
                         <p className="text-[11px] break-words">
-                          <strong>getToken Error:</strong>{' '}
+                          <strong>Token Error:</strong>{' '}
                           {testResult.getTokenError}
                         </p>
                       )}
@@ -566,7 +731,9 @@ export const PushDiagnosticsModal: React.FC<PushDiagnosticsModalProps> = ({
 
                       <div>
                         <p className="text-[11px] font-medium opacity-80 mb-1">
-                          Exact /api/send-push Response:
+                          {testResult.localFallbackUsed
+                            ? 'Diagnostics Details:'
+                            : 'Exact /api/send-push Response:'}
                         </p>
                         <pre className="text-[11px] font-mono bg-[#0F2419] text-[#E2EBE4] p-2.5 rounded-lg overflow-x-auto max-h-40 whitespace-pre-wrap break-all">
                           {typeof testResult.serverResponse === 'string'

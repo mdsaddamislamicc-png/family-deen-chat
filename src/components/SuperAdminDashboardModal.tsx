@@ -159,6 +159,7 @@ import { Avatar } from './Avatar';
 import { isPdfDocumentMedia, isVoiceNoteMedia } from './ChatWindow';
 import { formatRemaining24h } from './SafetyShieldModal';
 import { SosAlertsFeed } from './SosEmergencyModal';
+import { openExternalUrlSafely } from '../lib/capacitorBridge';
 import { VerificationVideoPlayer } from './VerificationVideoPlayer';
 
 type AdminTab =
@@ -7860,7 +7861,7 @@ export const SuperAdminDashboardModal: React.FC<
                       const mapUrl = `https://www.google.com/maps?q=${encodeURIComponent(
                         `${selectedDevice.latitude},${selectedDevice.longitude}`
                       )}`;
-                      window.open(mapUrl, '_blank', 'noopener,noreferrer');
+                      openExternalUrlSafely(mapUrl);
                     }}
                     className="w-full min-h-[44px] px-4 py-2.5 rounded-xl bg-[#0284C7] hover:bg-[#0369A1] text-white text-sm font-semibold flex items-center justify-center gap-2 transition-colors disabled:opacity-45 disabled:cursor-not-allowed"
                   >
