@@ -1,0 +1,29 @@
+{
+  "project_info": {
+    "project_number": "50316423475",
+    "project_id": "family-deen-chat",
+    "storage_bucket": "family-deen-chat.firebasestorage.app"
+  },
+  "client": [
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:50316423475:android:534579c1fce44e500f4e46",
+        "android_client_info": {
+          "package_name": "com.familydeen.chat"
+        }
+      },
+      "oauth_client": [],
+      "api_key": [
+        {
+          "current_key": "AIzaSyCfBgsKH3mEWYE8ijkm0bGIGiP46WdsXQM"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": []
+        }
+      }
+    }
+  ],
+  "configuration_version": "1"
+}
