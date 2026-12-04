@@ -14,8 +14,17 @@ export default defineConfig(() => {
     process.env.VITE_CAPACITOR_BUILD === 'true' ||
     process.env.DISABLE_PWA === 'true';
 
+  const hasGoogleServicesJson =
+    fs.existsSync(path.resolve(configDir, 'android/app/google-services.json')) ||
+    fs.existsSync(path.resolve(configDir, 'google-services.json'));
+
   return {
     base: './',
+    define: {
+      __CAPACITOR_GOOGLE_SERVICES_CONFIGURED__: JSON.stringify(
+        hasGoogleServicesJson
+      ),
+    },
     plugins: [
       react(),
       tailwindcss(),

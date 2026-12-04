@@ -6,6 +6,7 @@ import { SplashScreen } from '@capacitor/splash-screen';
 
 interface ScreenSecurityPluginInterface {
   setSecureScreen(options: { secure: boolean }): Promise<void>;
+  isFirebasePushAvailable(): Promise<{ available?: boolean }>;
 }
 
 const ScreenSecurity =
@@ -29,6 +30,48 @@ export function isNativeAndroidApk(): boolean {
   }
 }
 
+export function isCapacitorPluginAvailable(pluginName: string): boolean {
+  try {
+    return (
+      isNativeCapacitorPlatform() &&
+      typeof Capacitor.isPluginAvailable === 'function' &&
+      Capacitor.isPluginAvailable(pluginName)
+    );
+  } catch {
+    return false;
+  }
+}
+
+export function isNativeAndroidPushEnabled(): boolean {
+  try {
+    const flagEnabled =
+      String(import.meta.env?.VITE_ENABLE_NATIVE_PUSH ?? '')
+        .trim()
+        .toLowerCase() === 'true';
+    const hasGoogleServices =
+      typeof __CAPACITOR_GOOGLE_SERVICES_CONFIGURED__ === 'boolean' &&
+      __CAPACITOR_GOOGLE_SERVICES_CONFIGURED__;
+    return flagEnabled || hasGoogleServices;
+  } catch {
+    return false;
+  }
+}
+
+export async function isNativeAndroidFirebaseReady(): Promise<boolean> {
+  if (!isNativeAndroidApk() || !isNativeAndroidPushEnabled()) {
+    return false;
+  }
+  if (!isCapacitorPluginAvailable('ScreenSecurity')) {
+    return false;
+  }
+  try {
+    const res = await ScreenSecurity.isFirebasePushAvailable();
+    return Boolean(res?.available);
+  } catch {
+    return false;
+  }
+}
+
 export function isWebPwaStandalone(): boolean {
   if (typeof window === 'undefined') return false;
   try {
@@ -45,7 +88,7 @@ export function isWebPwaStandalone(): boolean {
 }
 
 export async function hideNativeSplashScreen(): Promise<void> {
-  if (!isNativeCapacitorPlatform()) return;
+  if (!isCapacitorPluginAvailable('SplashScreen')) return;
   try {
     await SplashScreen.hide();
   } catch {
@@ -55,8 +98,8 @@ export async function hideNativeSplashScreen(): Promise<void> {
 
 export async function unregisterWebViewServiceWorkers(): Promise<void> {
   if (!isNativeCapacitorPlatform() || typeof navigator === 'undefined') return;
-  if (!('serviceWorker' in navigator)) return;
   try {
+    if (!('serviceWorker' in navigator) || !navigator.serviceWorker) return;
     const registrations = await navigator.serviceWorker.getRegistrations();
     await Promise.all(
       registrations.map((reg) => reg.unregister().catch(() => false))
@@ -72,7 +115,9 @@ export async function unregisterWebViewServiceWorkers(): Promise<void> {
  * only while an authenticated WebRTC Video Call Screen Share is actively capturing.
  */
 export async function setNativeSecureScreen(secure: boolean): Promise<void> {
-  if (!isNativeAndroidApk()) return;
+  if (!isNativeAndroidApk() || !isCapacitorPluginAvailable('ScreenSecurity')) {
+    return;
+  }
   try {
     await ScreenSecurity.setSecureScreen({ secure });
   } catch {
@@ -83,15 +128,23 @@ export async function setNativeSecureScreen(secure: boolean): Promise<void> {
 export async function registerCapacitorBackButton(
   onBackPressed: () => void
 ): Promise<() => void> {
-  if (!isNativeCapacitorPlatform()) {
+  if (!isCapacitorPluginAvailable('App')) {
     return () => undefined;
   }
   try {
     const handle = await CapacitorApp.addListener('backButton', () => {
-      onBackPressed();
+      try {
+        onBackPressed();
+      } catch {
+        // Ignore handler runtime error inside native listener
+      }
     });
     return () => {
-      void handle.remove().catch(() => undefined);
+      try {
+        void handle.remove().catch(() => undefined);
+      } catch {
+        // ignore
+      }
     };
   } catch {
     return () => undefined;
@@ -99,7 +152,7 @@ export async function registerCapacitorBackButton(
 }
 
 export function exitCapacitorApp(): void {
-  if (!isNativeCapacitorPlatform()) return;
+  if (!isCapacitorPluginAvailable('App')) return;
   try {
     void CapacitorApp.exitApp().catch(() => undefined);
   } catch {
@@ -116,7 +169,7 @@ export async function getCapacitorCurrentPosition(options?: {
   longitude: number;
   accuracy: number;
 } | null> {
-  if (!isNativeCapacitorPlatform()) return null;
+  if (!isCapacitorPluginAvailable('Geolocation')) return null;
   try {
     const perm = await CapacitorGeolocation.checkPermissions();
     if (perm.location !== 'granted' && perm.coarseLocation !== 'granted') {
@@ -155,18 +208,55 @@ export async function registerNativeAndroidPushToken(): Promise<{
   permission: 'granted' | 'denied' | 'default';
   token: string | null;
   error: string | null;
+  skipped?: boolean;
 }> {
   if (!isNativeAndroidApk()) {
     return {
       permission: 'default',
       token: null,
-      error: 'Not running inside native Android APK.',
+      error: null,
+      skipped: true,
+    };
+  }
+
+  // Strictly block any call to @capacitor/push-notifications unless explicitly enabled
+  // or google-services.json was compiled into the Android project.
+  // Calling PushNotifications.register() without google-services.json causes a fatal
+  // native Java IllegalStateException ("Default FirebaseApp is not initialized").
+  if (!isNativeAndroidPushEnabled()) {
+    return {
+      permission: 'default',
+      token: null,
+      error: null,
+      skipped: true,
+    };
+  }
+
+  if (!isCapacitorPluginAvailable('PushNotifications')) {
+    return {
+      permission: 'default',
+      token: null,
+      error: null,
+      skipped: true,
     };
   }
 
   try {
+    const firebaseReady = await isNativeAndroidFirebaseReady();
+    if (!firebaseReady) {
+      return {
+        permission: 'default',
+        token: null,
+        error: null,
+        skipped: true,
+      };
+    }
+
     let status = await CapacitorPushNotifications.checkPermissions();
-    if (status.receive === 'prompt' || status.receive === 'prompt-with-rationale') {
+    if (
+      status.receive === 'prompt' ||
+      status.receive === 'prompt-with-rationale'
+    ) {
       status = await CapacitorPushNotifications.requestPermissions();
     }
     if (status.receive !== 'granted') {
@@ -186,6 +276,7 @@ export async function registerNativeAndroidPushToken(): Promise<{
         permission: 'granted' | 'denied' | 'default';
         token: string | null;
         error: string | null;
+        skipped?: boolean;
       }) => {
         if (settled) return;
         settled = true;
@@ -193,7 +284,11 @@ export async function registerNativeAndroidPushToken(): Promise<{
           window.clearTimeout(timer);
         }
         for (const h of cleanupHandles) {
-          void h.remove().catch(() => undefined);
+          try {
+            void h.remove().catch(() => undefined);
+          } catch {
+            // ignore
+          }
         }
         resolve(result);
       };

@@ -4893,46 +4893,59 @@ export default function App() {
 
   // Sync existing FCM push token + subscribe foreground alerts when unlocked
   useEffect(() => {
-    setPushStatus(getPushPermissionState());
+    try {
+      setPushStatus(getPushPermissionState());
+    } catch {
+      setPushStatus('unsupported');
+    }
     if (!currentUser || !isVerifiedForPresence) return;
 
-    void syncExistingPushTokenIfGranted(currentUser.id);
+    void syncExistingPushTokenIfGranted(currentUser.id).catch(() => undefined);
 
-    const unsubscribeForeground = subscribeForegroundPushMessages((payload) => {
-      const data = payload.data || {};
-      const senderId = data.senderId || data.chatPeerId;
-      const eventType = data.eventType;
-      const title =
-        payload.notification?.title || data.title || 'Family Deen Chat';
-      const body =
-        payload.notification?.body || data.body || 'New family activity';
+    let unsubscribeForeground: () => void = () => undefined;
+    try {
+      unsubscribeForeground = subscribeForegroundPushMessages((payload) => {
+        const data = payload.data || {};
+        const senderId = data.senderId || data.chatPeerId;
+        const eventType = data.eventType;
+        const title =
+          payload.notification?.title || data.title || 'Family Deen Chat';
+        const body =
+          payload.notification?.body || data.body || 'New family activity';
 
-      if (eventType === 'call' && senderId) {
-        if (!activeCallSessionRef.current) {
-          showToast(`${title}: ${body}`);
+        if (eventType === 'call' && senderId) {
+          if (!activeCallSessionRef.current) {
+            showToast(`${title}: ${body}`);
+          }
+          return;
         }
-        return;
-      }
 
-      if (eventType === 'safe_checkin') {
-        void fetchSafeCheckIns();
+        if (eventType === 'safe_checkin') {
+          void fetchSafeCheckIns();
+          showToast(`${title}: ${body}`);
+          return;
+        }
+
+        if (
+          eventType !== 'sos_emergency' &&
+          senderId &&
+          activeChatPeerIdRef.current === senderId &&
+          document.visibilityState === 'visible'
+        ) {
+          return;
+        }
         showToast(`${title}: ${body}`);
-        return;
-      }
-
-      if (
-        eventType !== 'sos_emergency' &&
-        senderId &&
-        activeChatPeerIdRef.current === senderId &&
-        document.visibilityState === 'visible'
-      ) {
-        return;
-      }
-      showToast(`${title}: ${body}`);
-    });
+      });
+    } catch {
+      unsubscribeForeground = () => undefined;
+    }
 
     return () => {
-      unsubscribeForeground();
+      try {
+        unsubscribeForeground();
+      } catch {
+        // ignore cleanup error
+      }
     };
   }, [currentUser?.id, isVerifiedForPresence, showToast]);
 
@@ -4943,6 +4956,9 @@ export default function App() {
       const result = await enablePushNotificationsForUser(currentUser.id);
       setPushStatus(result.permission);
       showToast(result.message);
+    } catch {
+      setPushStatus('unsupported');
+      showToast('Push notifications are unavailable on this build.');
     } finally {
       setEnablingPush(false);
     }
@@ -12142,13 +12158,15 @@ export default function App() {
       showToast('Press back again to exit', 2000);
     };
 
-    void registerCapacitorBackButton(handleNativeBackButton).then((cleanup) => {
-      if (disposed) {
-        cleanup();
-      } else {
-        removeNativeListener = cleanup;
-      }
-    });
+    void registerCapacitorBackButton(handleNativeBackButton)
+      .then((cleanup) => {
+        if (disposed) {
+          cleanup();
+        } else {
+          removeNativeListener = cleanup;
+        }
+      })
+      .catch(() => undefined);
 
     return () => {
       disposed = true;

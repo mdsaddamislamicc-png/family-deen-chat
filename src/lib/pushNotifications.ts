@@ -8,6 +8,7 @@ import {
 } from 'firebase/messaging';
 import {
   isNativeAndroidApk,
+  isNativeAndroidPushEnabled,
   isWebPwaStandalone,
   registerNativeAndroidPushToken,
 } from './capacitorBridge';
@@ -128,7 +129,7 @@ export type PushPermissionState =
 export function getPushPermissionState(): PushPermissionState {
   try {
     if (isNativeAndroidApk()) {
-      return 'default';
+      return isNativeAndroidPushEnabled() ? 'default' : 'unsupported';
     }
     if (
       typeof window === 'undefined' ||
@@ -320,42 +321,66 @@ export async function enablePushNotificationsForUser(
   userId: string
 ): Promise<EnablePushResult> {
   if (isNativeAndroidApk()) {
-    const nativeRes = await registerNativeAndroidPushToken();
-    if (nativeRes.token) {
-      persistLocalFcmToken(nativeRes.token);
-      const { error } = await supabase.from('user_push_tokens').upsert(
-        {
-          user_id: userId,
-          token: nativeRes.token,
-          device_platform: 'android-apk',
-          updated_at: new Date().toISOString(),
-        },
-        { onConflict: 'token' }
-      );
-      await supersedeWebPushTokensForUser(userId);
-      if (!error) {
-        try {
-          window.localStorage.setItem('fdc_push_enabled', 'true');
-        } catch {
-          // ignore
-        }
-      }
+    if (!isNativeAndroidPushEnabled()) {
       return {
-        enabled: true,
-        permission: 'granted',
-        token: nativeRes.token,
-        message: error
-          ? `Notifications allowed, token save warning: ${error.message}`
-          : 'Android APK push notifications enabled!',
+        enabled: false,
+        permission: 'unsupported',
+        message:
+          'Native Android push notifications are disabled in this APK build (google-services.json not configured).',
       };
     }
-    return {
-      enabled: false,
-      permission: nativeRes.permission,
-      message:
-        nativeRes.error ||
-        'Could not register native Android push token on this build.',
-    };
+    try {
+      const nativeRes = await registerNativeAndroidPushToken();
+      if (nativeRes.skipped) {
+        return {
+          enabled: false,
+          permission: 'unsupported',
+          message:
+            'Firebase google-services.json is not initialized in this APK build yet.',
+        };
+      }
+      if (nativeRes.token) {
+        persistLocalFcmToken(nativeRes.token);
+        const { error } = await supabase.from('user_push_tokens').upsert(
+          {
+            user_id: userId,
+            token: nativeRes.token,
+            device_platform: 'android-apk',
+            updated_at: new Date().toISOString(),
+          },
+          { onConflict: 'token' }
+        );
+        await supersedeWebPushTokensForUser(userId);
+        if (!error) {
+          try {
+            window.localStorage.setItem('fdc_push_enabled', 'true');
+          } catch {
+            // ignore
+          }
+        }
+        return {
+          enabled: true,
+          permission: 'granted',
+          token: nativeRes.token,
+          message: error
+            ? `Notifications allowed, token save warning: ${error.message}`
+            : 'Android APK push notifications enabled!',
+        };
+      }
+      return {
+        enabled: false,
+        permission: nativeRes.permission,
+        message:
+          nativeRes.error ||
+          'Could not register native Android push token on this build.',
+      };
+    } catch {
+      return {
+        enabled: false,
+        permission: 'unsupported',
+        message: 'Native Android push setup is currently unavailable.',
+      };
+    }
   }
 
   if (
@@ -492,19 +517,27 @@ export async function syncExistingPushTokenIfGranted(
   userId: string
 ): Promise<void> {
   if (isNativeAndroidApk()) {
-    await supersedeWebPushTokensForUser(userId);
-    const nativeRes = await registerNativeAndroidPushToken();
-    if (nativeRes.token) {
-      persistLocalFcmToken(nativeRes.token);
-      await supabase.from('user_push_tokens').upsert(
-        {
-          user_id: userId,
-          token: nativeRes.token,
-          device_platform: 'android-apk',
-          updated_at: new Date().toISOString(),
-        },
-        { onConflict: 'token' }
-      );
+    if (!isNativeAndroidPushEnabled()) {
+      return;
+    }
+    try {
+      const nativeRes = await registerNativeAndroidPushToken();
+      if (nativeRes.skipped) return;
+      if (nativeRes.token) {
+        await supersedeWebPushTokensForUser(userId);
+        persistLocalFcmToken(nativeRes.token);
+        await supabase.from('user_push_tokens').upsert(
+          {
+            user_id: userId,
+            token: nativeRes.token,
+            device_platform: 'android-apk',
+            updated_at: new Date().toISOString(),
+          },
+          { onConflict: 'token' }
+        );
+      }
+    } catch {
+      // Non-fatal native push skip
     }
     return;
   }
@@ -578,7 +611,13 @@ export async function unregisterFcmTokenForUser(userId: string): Promise<void> {
       tokenToRemove = null;
     }
 
-    if (!tokenToRemove && 'serviceWorker' in navigator && Notification.permission === 'granted') {
+    if (
+      !isNativeAndroidApk() &&
+      !tokenToRemove &&
+      typeof Notification !== 'undefined' &&
+      'serviceWorker' in navigator &&
+      Notification.permission === 'granted'
+    ) {
       await ensureRuntimeFirebaseConfig();
       if (isFirebaseClientConfigured()) {
         const reg = await navigator.serviceWorker.getRegistration(FCM_SW_SCOPE);
@@ -616,6 +655,10 @@ export async function unregisterFcmTokenForUser(userId: string): Promise<void> {
 export function subscribeForegroundPushMessages(
   handler: (payload: MessagePayload) => void
 ): () => void {
+  if (isNativeAndroidApk()) {
+    return () => undefined;
+  }
+
   let unsubscribeFcm: (() => void) | null = null;
   let cancelled = false;
 
@@ -1108,57 +1151,92 @@ export async function testTokenAndSendSamplePush(params: {
   let upsertOk = false;
   let upsertError: string | null = null;
 
-  try {
-    await ensureRuntimeFirebaseConfig();
-    if (!isFirebaseClientConfigured()) {
-      throw new Error('Firebase Web configuration is incomplete.');
+  if (isNativeAndroidApk()) {
+    if (!isNativeAndroidPushEnabled()) {
+      return {
+        testedAt,
+        ok: false,
+        httpStatus: null,
+        fcmTokenMasked: null,
+        getTokenError:
+          'Native Android push disabled (google-services.json not configured).',
+        upsertOk: false,
+        upsertError: null,
+        serverResponse: null,
+        error:
+          'Native Android push is skipped until google-services.json is configured.',
+      };
     }
-    if (
-      typeof window === 'undefined' ||
-      !('Notification' in window) ||
-      Notification.permission !== 'granted'
-    ) {
-      throw new Error(
-        `Notification permission is '${
-          typeof window !== 'undefined' && 'Notification' in window
-            ? Notification.permission
-            : 'unsupported'
-        }'. Grant permission first.`
-      );
+    const nativeRes = await registerNativeAndroidPushToken();
+    if (!nativeRes.token) {
+      return {
+        testedAt,
+        ok: false,
+        httpStatus: null,
+        fcmTokenMasked: null,
+        getTokenError:
+          nativeRes.error || 'Native Android FCM token unavailable.',
+        upsertOk: false,
+        upsertError: null,
+        serverResponse: null,
+        error: nativeRes.error || 'Native Android FCM token unavailable.',
+      };
     }
-
-    const supported = await isSupported().catch(() => false);
-    if (!supported) {
-      throw new Error('Firebase Messaging is not supported on this browser.');
-    }
-
-    const swRegistration = await registerFcmServiceWorker();
-    const app = await getOrInitFirebaseApp();
-    const messaging = getMessaging(app);
-    const cfg = getFirebaseWebConfig();
-    fcmToken = await getToken(messaging, {
-      vapidKey: cfg.vapidKey,
-      serviceWorkerRegistration: swRegistration,
-    });
-
-    if (!fcmToken) {
-      throw new Error('getToken() returned an empty token.');
-    }
+    fcmToken = nativeRes.token;
     persistLocalFcmToken(fcmToken);
-  } catch (err) {
-    getTokenError =
-      err instanceof Error ? err.message : 'Unable to obtain FCM token.';
-    return {
-      testedAt,
-      ok: false,
-      httpStatus: null,
-      fcmTokenMasked: maskPushToken(fcmToken),
-      getTokenError,
-      upsertOk: false,
-      upsertError: null,
-      serverResponse: null,
-      error: getTokenError,
-    };
+  } else {
+    try {
+      await ensureRuntimeFirebaseConfig();
+      if (!isFirebaseClientConfigured()) {
+        throw new Error('Firebase Web configuration is incomplete.');
+      }
+      if (
+        typeof window === 'undefined' ||
+        !('Notification' in window) ||
+        Notification.permission !== 'granted'
+      ) {
+        throw new Error(
+          `Notification permission is '${
+            typeof window !== 'undefined' && 'Notification' in window
+              ? Notification.permission
+              : 'unsupported'
+          }'. Grant permission first.`
+        );
+      }
+
+      const supported = await isSupported().catch(() => false);
+      if (!supported) {
+        throw new Error('Firebase Messaging is not supported on this browser.');
+      }
+
+      const swRegistration = await registerFcmServiceWorker();
+      const app = await getOrInitFirebaseApp();
+      const messaging = getMessaging(app);
+      const cfg = getFirebaseWebConfig();
+      fcmToken = await getToken(messaging, {
+        vapidKey: cfg.vapidKey,
+        serviceWorkerRegistration: swRegistration,
+      });
+
+      if (!fcmToken) {
+        throw new Error('getToken() returned an empty token.');
+      }
+      persistLocalFcmToken(fcmToken);
+    } catch (err) {
+      getTokenError =
+        err instanceof Error ? err.message : 'Unable to obtain FCM token.';
+      return {
+        testedAt,
+        ok: false,
+        httpStatus: null,
+        fcmTokenMasked: maskPushToken(fcmToken),
+        getTokenError,
+        upsertOk: false,
+        upsertError: null,
+        serverResponse: null,
+        error: getTokenError,
+      };
+    }
   }
 
   try {
