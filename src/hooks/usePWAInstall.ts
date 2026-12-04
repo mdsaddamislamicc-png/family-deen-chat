@@ -12,35 +12,52 @@ export function usePWAInstall() {
   const [isIOS, setIsIOS] = useState(false);
 
   useEffect(() => {
-    const isStandalone =
-      window.matchMedia('(display-mode: standalone)').matches ||
-      (window.navigator as unknown as { standalone?: boolean }).standalone ===
-        true;
-    setIsInstalled(isStandalone);
+    if (typeof window === 'undefined') return;
+    try {
+      const cap = (
+        window as unknown as {
+          Capacitor?: { isNativePlatform?: () => boolean };
+        }
+      ).Capacitor;
+      if (typeof cap?.isNativePlatform === 'function' && cap.isNativePlatform()) {
+        setIsInstalled(true);
+        return;
+      }
 
-    const userAgent = window.navigator.userAgent.toLowerCase();
-    setIsIOS(/iphone|ipad|ipod/.test(userAgent));
-
-    const handleBeforeInstallPrompt = (e: Event) => {
-      e.preventDefault();
-      setDeferredPrompt(e as BeforeInstallPromptEvent);
-    };
-
-    const handleAppInstalled = () => {
-      setIsInstalled(true);
-      setDeferredPrompt(null);
-    };
-
-    window.addEventListener('beforeinstallprompt', handleBeforeInstallPrompt);
-    window.addEventListener('appinstalled', handleAppInstalled);
-
-    return () => {
-      window.removeEventListener(
-        'beforeinstallprompt',
-        handleBeforeInstallPrompt
+      const isStandalone = Boolean(
+        (typeof window.matchMedia === 'function' &&
+          window.matchMedia('(display-mode: standalone)')?.matches) ||
+          (window.navigator as unknown as { standalone?: boolean })?.standalone ===
+            true
       );
-      window.removeEventListener('appinstalled', handleAppInstalled);
-    };
+      setIsInstalled(isStandalone);
+
+      const userAgent = (window.navigator?.userAgent || '').toLowerCase();
+      setIsIOS(/iphone|ipad|ipod/.test(userAgent));
+
+      const handleBeforeInstallPrompt = (e: Event) => {
+        e.preventDefault();
+        setDeferredPrompt(e as BeforeInstallPromptEvent);
+      };
+
+      const handleAppInstalled = () => {
+        setIsInstalled(true);
+        setDeferredPrompt(null);
+      };
+
+      window.addEventListener('beforeinstallprompt', handleBeforeInstallPrompt);
+      window.addEventListener('appinstalled', handleAppInstalled);
+
+      return () => {
+        window.removeEventListener(
+          'beforeinstallprompt',
+          handleBeforeInstallPrompt
+        );
+        window.removeEventListener('appinstalled', handleAppInstalled);
+      };
+    } catch {
+      return undefined;
+    }
   }, []);
 
   const install = async () => {

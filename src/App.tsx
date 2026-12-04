@@ -1117,11 +1117,16 @@ export default function App() {
   } | null>(null);
   const [isStandalonePwa, setIsStandalonePwa] = useState<boolean>(() => {
     if (typeof window === 'undefined') return false;
-    return (
-      window.matchMedia('(display-mode: standalone)').matches ||
-      (window.navigator as unknown as { standalone?: boolean }).standalone ===
-        true
-    );
+    try {
+      return Boolean(
+        (typeof window.matchMedia === 'function' &&
+          window.matchMedia('(display-mode: standalone)')?.matches) ||
+          (window.navigator as unknown as { standalone?: boolean })?.standalone ===
+            true
+      );
+    } catch {
+      return false;
+    }
   });
 
   // Realtime Presence, Last Seen, Typing & Lock-Screen Push Notification states
@@ -1333,6 +1338,12 @@ export default function App() {
       window.dispatchEvent(new Event('fdc:dismiss-splash'));
     }
   }, [activeCallSession]);
+  useEffect(() => {
+    if (typeof window !== 'undefined') {
+      (window as Window & { __FDC_UI_PAINTED__?: boolean }).__FDC_UI_PAINTED__ =
+        true;
+    }
+  }, []);
   useEffect(() => {
     if (!initializing && typeof window !== 'undefined') {
       window.dispatchEvent(new Event('fdc:app-ready'));
@@ -4662,7 +4673,18 @@ export default function App() {
       handleForegroundSafeCheckInClick
     );
 
-    if ('serviceWorker' in navigator) {
+    let hasSafeServiceWorker = false;
+    try {
+      hasSafeServiceWorker =
+        typeof navigator !== 'undefined' &&
+        'serviceWorker' in navigator &&
+        Boolean(navigator.serviceWorker) &&
+        !isNativeCapacitorPlatform();
+    } catch {
+      hasSafeServiceWorker = false;
+    }
+
+    if (hasSafeServiceWorker) {
       const handleSwMessage = (event: MessageEvent) => {
         const payload = event.data as
           | {
@@ -4789,50 +4811,68 @@ export default function App() {
   // Capture browser PWA beforeinstallprompt & standalone display-mode status
   useEffect(() => {
     if (typeof window === 'undefined') return;
-    const standaloneQuery = window.matchMedia('(display-mode: standalone)');
-    const syncStandalone = () => {
-      setIsStandalonePwa(
-        standaloneQuery.matches ||
-          (window.navigator as unknown as { standalone?: boolean })
-            .standalone === true
-      );
-    };
-    syncStandalone();
-
-    const handleBeforeInstallPrompt = (event: Event) => {
-      event.preventDefault();
-      const promptEvt = event as unknown as {
-        prompt?: () => Promise<void>;
-        userChoice?: Promise<{
-          outcome: 'accepted' | 'dismissed';
-          platform: string;
-        }>;
-      };
-      if (typeof promptEvt?.prompt === 'function' && promptEvt.userChoice) {
-        setDeferredInstallPrompt({
-          prompt: () => promptEvt.prompt!(),
-          userChoice: promptEvt.userChoice,
-        });
+    try {
+      if (isNativeCapacitorPlatform()) {
+        setIsStandalonePwa(true);
+        return;
       }
-    };
 
-    const handleAppInstalled = () => {
-      setIsStandalonePwa(true);
-      setDeferredInstallPrompt(null);
-    };
+      const standaloneQuery =
+        typeof window.matchMedia === 'function'
+          ? window.matchMedia('(display-mode: standalone)')
+          : null;
+      const syncStandalone = () => {
+        try {
+          setIsStandalonePwa(
+            Boolean(
+              standaloneQuery?.matches ||
+                (window.navigator as unknown as { standalone?: boolean })
+                  ?.standalone === true
+            )
+          );
+        } catch {
+          setIsStandalonePwa(false);
+        }
+      };
+      syncStandalone();
 
-    window.addEventListener('beforeinstallprompt', handleBeforeInstallPrompt);
-    window.addEventListener('appinstalled', handleAppInstalled);
-    standaloneQuery.addEventListener?.('change', syncStandalone);
+      const handleBeforeInstallPrompt = (event: Event) => {
+        event.preventDefault();
+        const promptEvt = event as unknown as {
+          prompt?: () => Promise<void>;
+          userChoice?: Promise<{
+            outcome: 'accepted' | 'dismissed';
+            platform: string;
+          }>;
+        };
+        if (typeof promptEvt?.prompt === 'function' && promptEvt.userChoice) {
+          setDeferredInstallPrompt({
+            prompt: () => promptEvt.prompt!(),
+            userChoice: promptEvt.userChoice,
+          });
+        }
+      };
 
-    return () => {
-      window.removeEventListener(
-        'beforeinstallprompt',
-        handleBeforeInstallPrompt
-      );
-      window.removeEventListener('appinstalled', handleAppInstalled);
-      standaloneQuery.removeEventListener?.('change', syncStandalone);
-    };
+      const handleAppInstalled = () => {
+        setIsStandalonePwa(true);
+        setDeferredInstallPrompt(null);
+      };
+
+      window.addEventListener('beforeinstallprompt', handleBeforeInstallPrompt);
+      window.addEventListener('appinstalled', handleAppInstalled);
+      standaloneQuery?.addEventListener?.('change', syncStandalone);
+
+      return () => {
+        window.removeEventListener(
+          'beforeinstallprompt',
+          handleBeforeInstallPrompt
+        );
+        window.removeEventListener('appinstalled', handleAppInstalled);
+        standaloneQuery?.removeEventListener?.('change', syncStandalone);
+      };
+    } catch {
+      return undefined;
+    }
   }, []);
 
   const handleTriggerInstallApp = useCallback(async (): Promise<boolean> => {
@@ -12123,7 +12163,7 @@ export default function App() {
   if (isSuperAdminFullGateLocked && currentUser) {
     if (initializing) {
       return (
-        <div className="min-h-[100dvh] flex items-center justify-center bg-[#FAFBF9] p-6">
+        <div className="min-h-screen min-h-[100dvh] flex items-center justify-center bg-[#FAFBF9] p-6">
           <Loader2 className="w-6 h-6 animate-spin text-[#15803D]" />
         </div>
       );
@@ -12157,8 +12197,8 @@ export default function App() {
         isVerifiedUser &&
         !isRegularMemberBlocked &&
         !isNewDeviceLocked
-          ? 'h-[100dvh] overflow-hidden lg:min-h-[100dvh] lg:h-auto lg:overflow-visible'
-          : 'min-h-[100dvh]'
+          ? 'h-screen h-[100dvh] overflow-hidden lg:min-h-screen lg:min-h-[100dvh] lg:h-auto lg:overflow-visible'
+          : 'min-h-screen min-h-[100dvh]'
       } flex flex-col ${activeTheme.appShellBgClass} ${activeTheme.appShellTextClass} transition-colors`}
     >
       {/* Persistent Top Header on EVERY Screen */}

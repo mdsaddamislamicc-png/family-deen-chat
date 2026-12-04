@@ -33,10 +33,46 @@ const capacitorSafeAuthLock = async <R>(
   return run;
 };
 
+const inMemoryStorageFallback = new Map<string, string>();
+const safeWebStorage = {
+  getItem: (key: string): string | null => {
+    try {
+      if (typeof window !== 'undefined' && window.localStorage) {
+        return window.localStorage.getItem(key);
+      }
+    } catch {
+      // fallback to memory store
+    }
+    return inMemoryStorageFallback.get(key) ?? null;
+  },
+  setItem: (key: string, value: string): void => {
+    try {
+      if (typeof window !== 'undefined' && window.localStorage) {
+        window.localStorage.setItem(key, value);
+        return;
+      }
+    } catch {
+      // fallback to memory store
+    }
+    inMemoryStorageFallback.set(key, value);
+  },
+  removeItem: (key: string): void => {
+    try {
+      if (typeof window !== 'undefined' && window.localStorage) {
+        window.localStorage.removeItem(key);
+      }
+    } catch {
+      // ignore
+    }
+    inMemoryStorageFallback.delete(key);
+  },
+};
+
 export const supabase = createClient(SUPABASE_URL, SUPABASE_ANON_KEY, {
   auth: {
     persistSession: true,
     autoRefreshToken: true,
+    storage: safeWebStorage,
     detectSessionInUrl: !isCapacitorNativeRuntime,
     ...(isCapacitorNativeRuntime ? { lock: capacitorSafeAuthLock } : {}),
   },

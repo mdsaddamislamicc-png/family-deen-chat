@@ -2523,9 +2523,16 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
     e: React.KeyboardEvent<HTMLTextAreaElement>
   ) => {
     if (e.key === 'Enter' && !e.shiftKey) {
-      const isTouch =
-        typeof window !== 'undefined' &&
-        window.matchMedia('(pointer: coarse)').matches;
+      let isTouch = false;
+      try {
+        isTouch = Boolean(
+          typeof window !== 'undefined' &&
+            typeof window.matchMedia === 'function' &&
+            window.matchMedia('(pointer: coarse)')?.matches
+        );
+      } catch {
+        isTouch = false;
+      }
       if (!isTouch) {
         e.preventDefault();
         void sendCurrentDraft();

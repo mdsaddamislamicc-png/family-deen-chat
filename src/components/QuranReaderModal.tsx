@@ -82,10 +82,18 @@ interface WakeLockSentinelLike {
 type BrowserNotifPermission = 'default' | 'granted' | 'denied' | 'unsupported';
 
 function readNotificationPermission(): BrowserNotifPermission {
-  if (typeof window === 'undefined' || !('Notification' in window)) {
+  try {
+    if (
+      typeof window === 'undefined' ||
+      typeof Notification === 'undefined' ||
+      !('Notification' in window)
+    ) {
+      return 'unsupported';
+    }
+    return Notification.permission;
+  } catch {
     return 'unsupported';
   }
-  return Notification.permission;
 }
 
 let cachedSilentGapWavUrl: string | null = null;

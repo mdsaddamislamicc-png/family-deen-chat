@@ -262,15 +262,120 @@
     <div id="root"></div>
     <script>
       (function () {
-        try {
-          var el = document.getElementById('app-loading');
-          var hideSplashNow = function () {
+        var bootErrorShown = false;
+
+        function hideSplashNow() {
+          try {
+            var el = document.getElementById('app-loading');
             if (!el) return;
             el.classList.add('fdc-splash-hidden');
             el.style.display = 'none';
             if (el.parentNode) el.parentNode.removeChild(el);
-          };
+          } catch (e) {}
+        }
 
+        function showBootErrorBox(title, message, stackText) {
+          try {
+            hideSplashNow();
+            if (bootErrorShown) return;
+            bootErrorShown = true;
+
+            var existing = document.getElementById('fdc-boot-error-box');
+            if (existing && existing.parentNode) {
+              existing.parentNode.removeChild(existing);
+            }
+
+            var wrap = document.createElement('div');
+            wrap.id = 'fdc-boot-error-box';
+            wrap.setAttribute(
+              'style',
+              'position:fixed;inset:0;z-index:99999;background:#FEF2F2;color:#7F1D1D;padding:20px;overflow:auto;font-family:system-ui,-apple-system,sans-serif;box-sizing:border-box;'
+            );
+
+            var card = document.createElement('div');
+            card.setAttribute(
+              'style',
+              'max-width:640px;margin:24px auto;background:#FFFFFF;border:2px solid #DC2626;border-radius:16px;overflow:hidden;box-shadow:0 12px 32px rgba(185,28,28,0.18);'
+            );
+
+            var header = document.createElement('div');
+            header.setAttribute(
+              'style',
+              'background:#DC2626;color:#FFFFFF;padding:14px 18px;font-weight:700;font-size:15px;'
+            );
+            header.textContent = title || 'Family Deen Chat — Startup Error';
+
+            var body = document.createElement('div');
+            body.setAttribute('style', 'padding:16px 18px;font-size:13px;line-height:1.5;');
+
+            var msgEl = document.createElement('div');
+            msgEl.setAttribute(
+              'style',
+              'background:#FEE2E2;border:1px solid #FCA5A5;border-radius:10px;padding:12px;font-weight:600;color:#991B1B;word-break:break-word;margin-bottom:12px;'
+            );
+            msgEl.textContent = message || 'Unknown startup error';
+
+            var stackPre = document.createElement('pre');
+            stackPre.setAttribute(
+              'style',
+              'background:#111827;color:#FCA5A5;border-radius:10px;padding:12px;font-size:11px;line-height:1.45;overflow:auto;max-height:260px;white-space:pre-wrap;word-break:break-word;margin:0 0 14px 0;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;'
+            );
+            stackPre.textContent =
+              (stackText ? String(stackText) + '\n\n' : '') +
+              'URL: ' +
+              window.location.href +
+              '\nUA: ' +
+              (navigator && navigator.userAgent ? navigator.userAgent : 'unknown');
+
+            var btnRow = document.createElement('div');
+            btnRow.setAttribute('style', 'display:flex;gap:10px;flex-wrap:wrap;');
+
+            var reloadBtn = document.createElement('button');
+            reloadBtn.type = 'button';
+            reloadBtn.textContent = 'Reload App';
+            reloadBtn.setAttribute(
+              'style',
+              'flex:1;min-height:44px;padding:10px 16px;border:none;border-radius:10px;background:#DC2626;color:#FFFFFF;font-weight:700;font-size:13px;cursor:pointer;'
+            );
+            reloadBtn.onclick = function () {
+              window.location.reload();
+            };
+
+            var copyBtn = document.createElement('button');
+            copyBtn.type = 'button';
+            copyBtn.textContent = 'Copy Error';
+            copyBtn.setAttribute(
+              'style',
+              'min-height:44px;padding:10px 16px;border:1px solid #FCA5A5;border-radius:10px;background:#FFFFFF;color:#991B1B;font-weight:700;font-size:13px;cursor:pointer;'
+            );
+            copyBtn.onclick = function () {
+              var fullText =
+                (message || '') + '\n\n' + (stackPre.textContent || '');
+              if (navigator.clipboard && navigator.clipboard.writeText) {
+                navigator.clipboard
+                  .writeText(fullText)
+                  .then(function () {
+                    copyBtn.textContent = 'Copied!';
+                  })
+                  .catch(function () {});
+              }
+            };
+
+            btnRow.appendChild(copyBtn);
+            btnRow.appendChild(reloadBtn);
+            body.appendChild(msgEl);
+            body.appendChild(stackPre);
+            body.appendChild(btnRow);
+            card.appendChild(header);
+            card.appendChild(body);
+            wrap.appendChild(card);
+            document.body.appendChild(wrap);
+          } catch (renderErr) {}
+        }
+
+        window.__FDC_SHOW_BOOT_ERROR__ = showBootErrorBox;
+
+        try {
           var q = window.location.search || '';
           if (q.indexOf('callAction=') !== -1 || q.indexOf('incomingCallId=') !== -1) {
             hideSplashNow();
@@ -281,7 +386,8 @@
               typeof window.Capacitor.isNativePlatform === 'function' &&
               window.Capacitor.isNativePlatform()
           );
-          if (isCapacitorNative && 'serviceWorker' in navigator) {
+
+          if (isCapacitorNative && 'serviceWorker' in navigator && navigator.serviceWorker) {
             navigator.serviceWorker
               .getRegistrations()
               .then(function (regs) {
@@ -292,26 +398,86 @@
               .catch(function () {});
           }
 
+          // Load Express dynamic firebase-config.js only on non-native web browsers
+          if (!isCapacitorNative) {
+            try {
+              var fbScript = document.createElement('script');
+              fbScript.src = './firebase-config.js';
+              fbScript.async = true;
+              fbScript.onerror = function () {};
+              document.head.appendChild(fbScript);
+            } catch (e) {}
+          }
+
           // Pure-HTML safety ceiling if module script fails to mount on slow/broken WebView
           window.setTimeout(function () {
             if (!window.__FDC_SPLASH_HANDLED__) {
               hideSplashNow();
+              var rootEl = document.getElementById('root');
+              if (!window.__FDC_APP_MOUNTED__ && (!rootEl || !rootEl.firstChild)) {
+                showBootErrorBox(
+                  'Startup Timeout — App Script Did Not Mount',
+                  'The app bundle failed to start in Android WebView.',
+                  '__FDC_APP_MOUNTED__=' +
+                    Boolean(window.__FDC_APP_MOUNTED__) +
+                    '\n__FDC_UI_PAINTED__=' +
+                    Boolean(window.__FDC_UI_PAINTED__)
+                );
+              }
             }
           }, 5000);
 
           window.addEventListener(
             'error',
-            function () {
-              if (!window.__FDC_APP_MOUNTED__) {
-                window.setTimeout(hideSplashNow, 1500);
+            function (event) {
+              var target = event && event.target;
+              if (target && target !== window && target.tagName) {
+                var tag = String(target.tagName).toUpperCase();
+                var resUrl = target.src || target.href || '';
+                if (
+                  tag === 'SCRIPT' &&
+                  resUrl.indexOf('firebase-config.js') === -1
+                ) {
+                  showBootErrorBox(
+                    'Script Load Error in WebView',
+                    'Failed to load script: ' + (resUrl || 'unknown'),
+                    'Tag: ' + tag
+                  );
+                }
+                return;
+              }
+              if (!window.__FDC_UI_PAINTED__) {
+                var err = event && event.error;
+                var msg =
+                  (err && err.message) ||
+                  (event && event.message) ||
+                  'Uncaught startup error';
+                var stack =
+                  (err && err.stack) ||
+                  ((event && event.filename ? event.filename : '') +
+                    ':' +
+                    (event && event.lineno ? event.lineno : 0) +
+                    ':' +
+                    (event && event.colno ? event.colno : 0));
+                showBootErrorBox('Startup JS Error', msg, stack);
               }
             },
-            { once: true }
+            true
           );
+
+          window.addEventListener('unhandledrejection', function (event) {
+            if (!window.__FDC_UI_PAINTED__) {
+              var reason = event && event.reason;
+              var msg =
+                (reason && reason.message) ||
+                (typeof reason === 'string' ? reason : 'Unhandled Promise Rejection');
+              var stack = (reason && reason.stack) || '';
+              showBootErrorBox('Startup Async Error', msg, stack);
+            }
+          });
         } catch (e) {}
       })();
     </script>
-    <script src="./firebase-config.js" async></script>
     <script type="module" src="/src/main.tsx"></script>
   </body>
 </html>

@@ -126,19 +126,28 @@ export type PushPermissionState =
   | 'denied';
 
 export function getPushPermissionState(): PushPermissionState {
-  if (
-    typeof window === 'undefined' ||
-    !('Notification' in window) ||
-    !('serviceWorker' in navigator)
-  ) {
+  try {
+    if (isNativeAndroidApk()) {
+      return 'default';
+    }
+    if (
+      typeof window === 'undefined' ||
+      typeof Notification === 'undefined' ||
+      !('Notification' in window) ||
+      typeof navigator === 'undefined' ||
+      !('serviceWorker' in navigator)
+    ) {
+      return 'unsupported';
+    }
+    if (!isFirebaseClientConfigured()) {
+      return 'unconfigured';
+    }
+    if (Notification.permission === 'granted') return 'granted';
+    if (Notification.permission === 'denied') return 'denied';
+    return 'default';
+  } catch {
     return 'unsupported';
   }
-  if (!isFirebaseClientConfigured()) {
-    return 'unconfigured';
-  }
-  if (Notification.permission === 'granted') return 'granted';
-  if (Notification.permission === 'denied') return 'denied';
-  return 'default';
 }
 
 async function getOrInitFirebaseApp() {
@@ -793,13 +802,17 @@ function maskConfigPreview(
 
 export function isPwaStandaloneMode(): boolean {
   if (typeof window === 'undefined') return false;
-  const displayModeStandalone =
-    typeof window.matchMedia === 'function' &&
-    window.matchMedia('(display-mode: standalone)').matches;
-  const iosStandalone =
-    (window.navigator as Navigator & { standalone?: boolean }).standalone ===
-    true;
-  return Boolean(displayModeStandalone || iosStandalone);
+  try {
+    const displayModeStandalone =
+      typeof window.matchMedia === 'function' &&
+      Boolean(window.matchMedia('(display-mode: standalone)')?.matches);
+    const iosStandalone =
+      (window.navigator as Navigator & { standalone?: boolean })?.standalone ===
+      true;
+    return Boolean(displayModeStandalone || iosStandalone);
+  } catch {
+    return false;
+  }
 }
 
 export async function runPushDiagnostics(
@@ -811,17 +824,26 @@ export async function runPushDiagnostics(
   const userAgent =
     typeof navigator !== 'undefined' ? navigator.userAgent : 'unknown';
   const notificationSupported =
-    typeof window !== 'undefined' && 'Notification' in window;
+    typeof window !== 'undefined' &&
+    typeof Notification !== 'undefined' &&
+    'Notification' in window;
   const serviceWorkerSupported =
-    typeof navigator !== 'undefined' && 'serviceWorker' in navigator;
-  const notificationPermission: PushDiagnosticsReport['notificationPermission'] =
-    !notificationSupported
+    typeof navigator !== 'undefined' &&
+    'serviceWorker' in navigator &&
+    Boolean(navigator.serviceWorker);
+  let notificationPermission: PushDiagnosticsReport['notificationPermission'] =
+    'unsupported';
+  try {
+    notificationPermission = !notificationSupported
       ? 'unsupported'
       : Notification.permission === 'granted'
         ? 'granted'
         : Notification.permission === 'denied'
           ? 'denied'
           : 'default';
+  } catch {
+    notificationPermission = 'unsupported';
+  }
   const isStandalone = isPwaStandaloneMode();
 
   let runtimeFetchOk = false;

@@ -8,6 +8,13 @@
 
 @layer base {
   html,
+  body,
+  #root {
+    min-height: 100%;
+    min-height: 100vh;
+  }
+
+  html,
   body {
     font-family: var(--font-sans);
     background-color: #FAFBF9;

@@ -692,10 +692,16 @@ export async function showSafeCheckDeviceNotification(
   tag = 'safe-checkin-alert',
   targetUrl = '/?openModal=safe-checkin&tab=family'
 ): Promise<boolean> {
-  if (typeof window === 'undefined' || !('Notification' in window)) {
-    return false;
-  }
-  if (Notification.permission !== 'granted') {
+  try {
+    if (
+      typeof window === 'undefined' ||
+      typeof Notification === 'undefined' ||
+      !('Notification' in window) ||
+      Notification.permission !== 'granted'
+    ) {
+      return false;
+    }
+  } catch {
     return false;
   }
   const notificationData = {
