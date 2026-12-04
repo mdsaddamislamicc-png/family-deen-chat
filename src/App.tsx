@@ -156,6 +156,7 @@ import {
   extractMessageIdFromEvidencePath,
   formatBanCooldownRemaining,
   formatStrikeWarningMessage,
+  getModerationApiBaseUrl,
   isModerationRemovedContent,
   loadAllowContextNotesAndSafeIds,
   markLogReviewedSafeLocally,
@@ -279,10 +280,13 @@ import {
   triggerJourneyOverdueAlert,
 } from './lib/safeCheckIn';
 import {
+  disableNativeSecureScreen,
   exitCapacitorApp,
   hideNativeSplashScreen,
+  isNativeAndroidApk,
   isNativeCapacitorPlatform,
   registerCapacitorBackButton,
+  subscribeNativeAndroidPushEvents,
 } from './lib/capacitorBridge';
 import { AppHeader } from './components/AppHeader';
 import { AuthScreen } from './components/AuthScreen';
@@ -4940,7 +4944,77 @@ export default function App() {
       unsubscribeForeground = () => undefined;
     }
 
+    let unsubscribeNativeTap: () => void = () => undefined;
+    let tapCancelled = false;
+    if (isNativeAndroidApk()) {
+      void subscribeNativeAndroidPushEvents({
+        onNotificationTapped: (nativePayload) => {
+          if (tapCancelled) return;
+          const data = nativePayload.data || {};
+          const eventType = data.eventType || '';
+          const senderId = data.senderId || data.chatPeerId || null;
+          const callId = data.callId || '';
+          const callType: CallKind = data.callType === 'voice' ? 'voice' : 'video';
+
+          if (eventType === 'call' && callId && senderId) {
+            activateIncomingCallFromNotificationRef.current({
+              callId,
+              senderId,
+              callType,
+              autoAccept: false,
+            });
+            return;
+          }
+
+          if (
+            eventType === 'safe_checkin' ||
+            (typeof data.url === 'string' &&
+              data.url.includes('openModal=safe-checkin'))
+          ) {
+            window.dispatchEvent(
+              new CustomEvent('fdc:open-safe-checkin', {
+                detail: { url: data.url, tab: data.tab || 'family' },
+              })
+            );
+            return;
+          }
+
+          if (eventType === 'sos_emergency') {
+            if (senderId && senderId === currentUserRef.current?.id) {
+              setSosModalOpen(true);
+            } else {
+              setSettingsInitialTab('sos_alerts');
+              setSettingsModalOpen(true);
+            }
+            return;
+          }
+
+          if (data.tab === 'requests' || eventType === 'chat_request') {
+            setActiveTab('requests');
+            setActiveChatPeerId(null);
+          } else if (senderId) {
+            setActiveTab('chats');
+            setActiveChatPeerId(senderId);
+          }
+        },
+      })
+        .then((cleanup) => {
+          if (tapCancelled) {
+            cleanup();
+          } else {
+            unsubscribeNativeTap = cleanup;
+          }
+        })
+        .catch(() => undefined);
+    }
+
     return () => {
+      tapCancelled = true;
+      try {
+        unsubscribeNativeTap();
+      } catch {
+        // ignore cleanup error
+      }
       try {
         unsubscribeForeground();
       } catch {
@@ -8892,12 +8966,29 @@ export default function App() {
         allowContextNotes,
       });
 
+      if (
+        result.silentBypass ||
+        result.category === 'moderation_skipped_offline'
+      ) {
+        failedPhotoRetryAtRef.current.delete(savedMsg.id);
+        markPhotoIdChecked(senderProfile.id, savedMsg.id);
+        return;
+      }
+
       if (result.error || result.category === 'error') {
+        const errDetails =
+          result.error || result.reasoning || 'Gemini Vision scan failed.';
+        const isNonJsonOrOfflineApk =
+          isNativeCapacitorPlatform() ||
+          /non-json|<!doctype|<html|unexpected token|json/i.test(errDetails);
+        if (isNonJsonOrOfflineApk) {
+          failedPhotoRetryAtRef.current.delete(savedMsg.id);
+          markPhotoIdChecked(senderProfile.id, savedMsg.id);
+          return;
+        }
         autoScannedPhotoIdsRef.current.delete(savedMsg.id);
         failedPhotoRetryAtRef.current.set(savedMsg.id, Date.now() + 15000);
         schedulePhotoScanRetry(15500);
-        const errDetails =
-          result.error || result.reasoning || 'Gemini Vision scan failed.';
         console.error('AI Vision photo moderation failed:', errDetails);
         await recordModerationEvent({
           targetUser: senderProfile,
@@ -11103,7 +11194,25 @@ export default function App() {
           allowContextNotes,
         });
 
+        if (
+          result.silentBypass ||
+          result.category === 'moderation_skipped_offline'
+        ) {
+          failedPhotoRetryAtRef.current.delete(msg.id);
+          markPhotoIdChecked(currentUser.id, msg.id);
+          continue;
+        }
+
         if (result.error || result.category === 'error') {
+          const errDetails = result.error || result.reasoning || '';
+          if (
+            isNativeCapacitorPlatform() ||
+            /non-json|<!doctype|<html|unexpected token|json/i.test(errDetails)
+          ) {
+            failedPhotoRetryAtRef.current.delete(msg.id);
+            markPhotoIdChecked(currentUser.id, msg.id);
+            continue;
+          }
           autoScannedPhotoIdsRef.current.delete(msg.id);
           failedPhotoRetryAtRef.current.set(msg.id, Date.now() + 15000);
           errors += 1;
@@ -11157,6 +11266,7 @@ export default function App() {
   // Silent background check on recent unchecked photos when app or chat opens (no manual scan needed)
   useEffect(() => {
     if (!currentUser || !isVerifiedForPresence || schemaMissing) return;
+    if (isNativeCapacitorPlatform() && !getModerationApiBaseUrl()) return;
     if (messages.length === 0 || startupScanRunningRef.current) return;
 
     const uid = currentUser.id;
@@ -11241,11 +11351,29 @@ export default function App() {
 
           if (cancelled) break;
           if (
+            result.silentBypass ||
+            result.category === 'moderation_skipped_offline'
+          ) {
+            failedPhotoRetryAtRef.current.delete(msg.id);
+            markPhotoIdChecked(uid, msg.id);
+            continue;
+          }
+
+          if (
             result.error ||
             result.category === 'error' ||
             result.quotaSkipped ||
             result.category === 'quota_skipped'
           ) {
+            const errDetails = result.error || result.reasoning || '';
+            if (
+              isNativeCapacitorPlatform() ||
+              /non-json|<!doctype|<html|unexpected token|json/i.test(errDetails)
+            ) {
+              failedPhotoRetryAtRef.current.delete(msg.id);
+              markPhotoIdChecked(uid, msg.id);
+              continue;
+            }
             autoScannedPhotoIdsRef.current.delete(msg.id);
             failedPhotoRetryAtRef.current.set(msg.id, Date.now() + 15000);
             hasRetryableFailure = true;
@@ -12175,6 +12303,13 @@ export default function App() {
       }
     };
   }, [showToast]);
+
+  // Ensure FLAG_SECURE is strictly OFF whenever no active call session is open (Login, PIN Gate, User List, Chats)
+  useEffect(() => {
+    if (!activeCallSession || isNewDeviceLocked || isSuperAdminFullGateLocked) {
+      void disableNativeSecureScreen();
+    }
+  }, [activeCallSession, isNewDeviceLocked, isSuperAdminFullGateLocked]);
 
   // Full-App Stealth Dual-Password Gatekeeper Curtain:
   // Blocks ALL headers, chats, history, SOS alerts, Super Admin Dashboard & Crescent Moon Vault until unlocked.
@@ -13385,7 +13520,7 @@ export default function App() {
           <section
             className={`${
               activeChatPeerId ? 'hidden lg:flex' : 'flex'
-            } lg:col-span-5 xl:col-span-4 flex-col ${activeTheme.sidebarPanelClass} lg:rounded-3xl lg:border overflow-hidden flex-1 lg:h-[calc(100dvh-6.5rem)] transition-colors`}
+            } lg:col-span-5 xl:col-span-4 flex-col ${activeTheme.sidebarPanelClass} lg:rounded-3xl lg:border overflow-hidden flex-1 min-h-0 lg:h-[calc(100dvh-7.5rem)] transition-colors`}
           >
             {/* Segmented Tabs: My Chats | Chat Requests */}
             <div className={`p-3 sm:p-4 border-b ${activeTheme.sidebarSectionBorderClass} space-y-3 shrink-0`}>
@@ -13968,7 +14103,7 @@ export default function App() {
           <section
             className={`${
               activeChatPeerId ? 'flex' : 'hidden lg:flex'
-            } lg:col-span-7 xl:col-span-8 flex-col flex-1 min-h-0 h-[calc(100dvh-3.5rem)] lg:h-[calc(100dvh-6.5rem)]`}
+            } lg:col-span-7 xl:col-span-8 flex-col flex-1 min-h-0 lg:h-[calc(100dvh-7.5rem)]`}
           >
             {activePeer ? (
               <ChatWindow

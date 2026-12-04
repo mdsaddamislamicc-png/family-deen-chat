@@ -28,6 +28,7 @@ import {
   X,
 } from 'lucide-react';
 import { useBackHandler } from '../lib/backNavigation';
+import { setNativeBackgroundSession } from '../lib/capacitorBridge';
 import { formatBytesCompact } from '../lib/mediaOptimization';
 import {
   getSurahMetaByNumber,
@@ -597,6 +598,9 @@ export const QuranReaderModal: React.FC<QuranReaderModalProps> = ({
       const trimmed = hindiText.trim();
       if (!trimmed || typeof window === 'undefined') return null;
 
+      const ttsUrl = buildHindiTtsAudioUrl(trimmed);
+      if (!ttsUrl) return null;
+
       const controller =
         typeof AbortController !== 'undefined' ? new AbortController() : null;
       const timeoutId = controller
@@ -612,14 +616,15 @@ export const QuranReaderModal: React.FC<QuranReaderModalProps> = ({
           accessToken = undefined;
         }
 
-        const resp = await fetch(buildHindiTtsAudioUrl(trimmed), {
+        const resp = await fetch(ttsUrl, {
           headers: accessToken
             ? { Authorization: `Bearer ${accessToken}` }
             : undefined,
           ...(controller ? { signal: controller.signal } : {}),
         });
 
-        if (!resp.ok) {
+        const contentType = (resp.headers.get('content-type') || '').toLowerCase();
+        if (!resp.ok || contentType.includes('text/html')) {
           return null;
         }
         const blob = await resp.blob();
@@ -1681,6 +1686,45 @@ export const QuranReaderModal: React.FC<QuranReaderModalProps> = ({
     };
   }, [isOpen, playbackStatus]);
 
+  // Native Android Foreground Service + Partial WakeLock + AudioFocus for screen-off Quran audio
+  useEffect(() => {
+    const isPlaying =
+      isOpen &&
+      (playbackStatus === 'playing_arabic' ||
+        playbackStatus === 'pausing_between' ||
+        playbackStatus === 'playing_hindi');
+
+    if (!isPlaying) {
+      void setNativeBackgroundSession({ active: false, mode: 'media' });
+      return;
+    }
+
+    const meta =
+      surahData?.meta ||
+      getSurahMetaByNumber(selectedSurahNum) ||
+      QURAN_SURAH_CATALOG[0];
+    const ayahNum =
+      surahData?.ayahs?.[activeAyahIndex]?.numberInSurah ??
+      activeAyahIndex + 1;
+    const subtitle =
+      playbackStatus === 'playing_arabic'
+        ? `Ayah ${ayahNum}/${meta.numberOfAyahs} · Arabic Recitation`
+        : playbackStatus === 'playing_hindi'
+          ? `Ayah ${ayahNum}/${meta.numberOfAyahs} · Hindi Translation`
+          : `Ayah ${ayahNum}/${meta.numberOfAyahs} · Next: Hindi`;
+
+    void setNativeBackgroundSession({
+      active: true,
+      mode: 'media',
+      title: `Al-Quran · ${meta.englishName}`,
+      subtitle,
+    });
+
+    return () => {
+      void setNativeBackgroundSession({ active: false, mode: 'media' });
+    };
+  }, [activeAyahIndex, isOpen, playbackStatus, selectedSurahNum, surahData]);
+
   // Instant autocomplete matches
   const colonJumpTarget = useMemo(() => {
     const match = searchQuery.trim().match(/^(\d{1,3})\s*[:./]\s*(\d{1,3})$/);
@@ -1765,7 +1809,7 @@ export const QuranReaderModal: React.FC<QuranReaderModalProps> = ({
       className="fixed inset-0 z-[70] bg-[#FAFBF9] text-[#0F2419] flex flex-col overflow-hidden"
     >
       {/* Top Compact Bar */}
-      <header className="h-14 px-2.5 sm:px-5 bg-white/95 backdrop-blur-md border-b border-[#E2EBE4] flex items-center justify-between gap-1.5 sm:gap-2 shrink-0">
+      <header className="min-h-14 pt-safe-header pb-2 px-2.5 sm:px-5 bg-white/95 backdrop-blur-md border-b border-[#E2EBE4] flex items-center justify-between gap-1.5 sm:gap-2 shrink-0">
         <div className="flex items-center gap-1 min-w-0 flex-1">
           <button
             type="button"
@@ -2589,7 +2633,7 @@ export const QuranReaderModal: React.FC<QuranReaderModalProps> = ({
             onClick={(e) => e.stopPropagation()}
             className="w-full max-w-md bg-white h-full border-r border-[#E2EBE4] shadow-2xl flex flex-col overflow-hidden"
           >
-            <div className="px-4 py-3.5 border-b border-[#E2EBE4] bg-[#FAFBF9] flex items-center justify-between gap-3 shrink-0">
+            <div className="px-4 pb-3.5 pt-safe-header border-b border-[#E2EBE4] bg-[#FAFBF9] flex items-center justify-between gap-3 shrink-0">
               <div>
                 <h2 className="font-serif text-base font-semibold text-[#0F2419]">
                   All 114 Surahs

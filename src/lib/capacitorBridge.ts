@@ -4,9 +4,28 @@ import { Geolocation as CapacitorGeolocation } from '@capacitor/geolocation';
 import { PushNotifications as CapacitorPushNotifications } from '@capacitor/push-notifications';
 import { SplashScreen } from '@capacitor/splash-screen';
 
+export interface NativeBackgroundSessionOptions {
+  active: boolean;
+  mode?: 'media' | 'call';
+  title?: string;
+  subtitle?: string;
+  callType?: 'voice' | 'video';
+  ringing?: boolean;
+}
+
 interface ScreenSecurityPluginInterface {
+  enable(): Promise<void>;
+  disable(): Promise<void>;
   setSecureScreen(options: { secure: boolean }): Promise<void>;
   isFirebasePushAvailable(): Promise<{ available?: boolean }>;
+  setBackgroundSessionState(
+    options: NativeBackgroundSessionOptions
+  ): Promise<{ active?: boolean }>;
+  saveMediaToDownloads(options: {
+    base64Data: string;
+    fileName: string;
+    mimeType: string;
+  }): Promise<{ saved?: boolean; uri?: string; location?: string }>;
 }
 
 const ScreenSecurity =
@@ -40,6 +59,25 @@ export function isCapacitorPluginAvailable(pluginName: string): boolean {
   } catch {
     return false;
   }
+}
+
+export function getBackendApiBaseUrl(): string {
+  try {
+    return String(import.meta.env?.VITE_API_BASE_URL ?? '')
+      .trim()
+      .replace(/\/+$/, '');
+  } catch {
+    return '';
+  }
+}
+
+export function buildBackendApiUrl(path: string): string | null {
+  const normalizedPath = path.startsWith('/') ? path : `/${path}`;
+  const base = getBackendApiBaseUrl();
+  if (isNativeCapacitorPlatform() && !base) {
+    return null;
+  }
+  return base ? `${base}${normalizedPath}` : normalizedPath;
 }
 
 export function isNativeAndroidPushEnabled(): boolean {
@@ -110,18 +148,106 @@ export async function unregisterWebViewServiceWorkers(): Promise<void> {
 }
 
 /**
- * Toggles Android WindowManager.LayoutParams.FLAG_SECURE natively via ScreenSecurityPlugin.
- * Enabled by default in MainActivity to block screenshots/recording; temporarily cleared
- * only while an authenticated WebRTC Video Call Screen Share is actively capturing.
+ * Enables Android WindowManager.LayoutParams.FLAG_SECURE natively via ScreenSecurityPlugin.
+ * Strictly reserved for active, non-minimized 1-on-1 Live Video Calls.
  */
-export async function setNativeSecureScreen(secure: boolean): Promise<void> {
+export async function enableNativeSecureScreen(): Promise<void> {
   if (!isNativeAndroidApk() || !isCapacitorPluginAvailable('ScreenSecurity')) {
     return;
   }
   try {
-    await ScreenSecurity.setSecureScreen({ secure });
+    await ScreenSecurity.enable();
   } catch {
     // Gracefully ignore when plugin is unavailable
+  }
+}
+
+/**
+ * Clears Android WindowManager.LayoutParams.FLAG_SECURE natively via ScreenSecurityPlugin.
+ * Active across Login, Dual-PIN Gate, User List, Chats, Voice Calls, Minimized PiP, and Screen Share.
+ */
+export async function disableNativeSecureScreen(): Promise<void> {
+  if (!isNativeAndroidApk() || !isCapacitorPluginAvailable('ScreenSecurity')) {
+    return;
+  }
+  try {
+    await ScreenSecurity.disable();
+  } catch {
+    // Gracefully ignore when plugin is unavailable
+  }
+}
+
+/**
+ * Toggles Android WindowManager.LayoutParams.FLAG_SECURE natively via ScreenSecurityPlugin.
+ */
+export async function setNativeSecureScreen(secure: boolean): Promise<void> {
+  if (secure) {
+    await enableNativeSecureScreen();
+  } else {
+    await disableNativeSecureScreen();
+  }
+}
+
+/**
+ * Starts/updates or stops the native Android KeepAliveForegroundService + WakeLock + AudioFocus
+ * so Quran/Hadith/Qasas audio and Voice/Video call ringing/streaming stay alive when locked.
+ */
+export async function setNativeBackgroundSession(
+  options: NativeBackgroundSessionOptions
+): Promise<void> {
+  if (!isNativeAndroidApk() || !isCapacitorPluginAvailable('ScreenSecurity')) {
+    return;
+  }
+  try {
+    await ScreenSecurity.setBackgroundSessionState(options);
+  } catch {
+    // Gracefully ignore when plugin method is unavailable on older native wrappers
+  }
+}
+
+function blobToBase64String(blob: Blob): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onloadend = () => {
+      if (typeof reader.result === 'string') {
+        resolve(reader.result);
+      } else {
+        reject(new Error('Failed to encode file data.'));
+      }
+    };
+    reader.onerror = () => reject(new Error('Failed to read media blob.'));
+    reader.readAsDataURL(blob);
+  });
+}
+
+/**
+ * Saves downloaded photos, videos, voice notes, or PDFs directly to Android MediaStore
+ * (Pictures/FamilyDeenChat, Movies/FamilyDeenChat, Music/FamilyDeenChat, Downloads/FamilyDeenChat)
+ * because Android WebView does not support <a download="blob:..."> natively.
+ */
+export async function saveNativeMediaToDevice(
+  blob: Blob,
+  fileName: string,
+  mimeType?: string
+): Promise<{ saved: boolean; location?: string }> {
+  if (!isNativeAndroidApk() || !isCapacitorPluginAvailable('ScreenSecurity')) {
+    return { saved: false };
+  }
+  try {
+    const base64Data = await blobToBase64String(blob);
+    const resolvedMime =
+      mimeType || blob.type || 'application/octet-stream';
+    const res = await ScreenSecurity.saveMediaToDownloads({
+      base64Data,
+      fileName,
+      mimeType: resolvedMime,
+    });
+    return {
+      saved: Boolean(res?.saved),
+      location: res?.location,
+    };
+  } catch {
+    return { saved: false };
   }
 }
 
@@ -204,6 +330,32 @@ export async function getCapacitorCurrentPosition(options?: {
   }
 }
 
+async function ensureNativeAndroidNotificationChannels(): Promise<void> {
+  if (!isCapacitorPluginAvailable('PushNotifications')) return;
+  try {
+    await CapacitorPushNotifications.createChannel({
+      id: 'family_deen_calls',
+      name: 'Incoming Family Calls',
+      description: 'High-priority ringing alerts for voice and video calls',
+      importance: 5,
+      visibility: 1,
+      vibration: true,
+      lights: true,
+    });
+    await CapacitorPushNotifications.createChannel({
+      id: 'family_deen_messages',
+      name: 'Family Messages & Alerts',
+      description: 'Real-time family messages, safe check-ins, and requests',
+      importance: 4,
+      visibility: 1,
+      vibration: true,
+      lights: true,
+    });
+  } catch {
+    // Ignore channel creation error on unsupported Android APIs
+  }
+}
+
 export async function registerNativeAndroidPushToken(): Promise<{
   permission: 'granted' | 'denied' | 'default';
   token: string | null;
@@ -251,6 +403,8 @@ export async function registerNativeAndroidPushToken(): Promise<{
         skipped: true,
       };
     }
+
+    await ensureNativeAndroidNotificationChannels();
 
     let status = await CapacitorPushNotifications.checkPermissions();
     if (
@@ -348,4 +502,78 @@ export async function registerNativeAndroidPushToken(): Promise<{
           : 'Native push notification setup failed.',
     };
   }
+}
+
+export interface NativePushPayload {
+  title?: string;
+  body?: string;
+  data?: Record<string, string>;
+}
+
+export async function subscribeNativeAndroidPushEvents(callbacks: {
+  onNotificationReceived?: (payload: NativePushPayload) => void;
+  onNotificationTapped?: (payload: NativePushPayload) => void;
+}): Promise<() => void> {
+  if (!(await isNativeAndroidFirebaseReady())) {
+    return () => undefined;
+  }
+  if (!isCapacitorPluginAvailable('PushNotifications')) {
+    return () => undefined;
+  }
+
+  const handles: Array<{ remove: () => Promise<void> }> = [];
+  const normalizeData = (raw: unknown): Record<string, string> => {
+    const out: Record<string, string> = {};
+    if (raw && typeof raw === 'object') {
+      for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+        if (v !== undefined && v !== null) {
+          out[k] = String(v);
+        }
+      }
+    }
+    return out;
+  };
+
+  try {
+    if (callbacks.onNotificationReceived) {
+      const h = await CapacitorPushNotifications.addListener(
+        'pushNotificationReceived',
+        (notif) => {
+          callbacks.onNotificationReceived?.({
+            title: notif?.title,
+            body: notif?.body,
+            data: normalizeData(notif?.data),
+          });
+        }
+      );
+      handles.push(h);
+    }
+
+    if (callbacks.onNotificationTapped) {
+      const h = await CapacitorPushNotifications.addListener(
+        'pushNotificationActionPerformed',
+        (action) => {
+          const notif = action?.notification;
+          callbacks.onNotificationTapped?.({
+            title: notif?.title,
+            body: notif?.body,
+            data: normalizeData(notif?.data),
+          });
+        }
+      );
+      handles.push(h);
+    }
+  } catch {
+    // Non-fatal listener attachment guard
+  }
+
+  return () => {
+    for (const h of handles) {
+      try {
+        void h.remove().catch(() => undefined);
+      } catch {
+        // ignore
+      }
+    }
+  };
 }

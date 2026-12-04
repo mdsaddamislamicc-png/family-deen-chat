@@ -7,10 +7,12 @@ import {
   onMessage,
 } from 'firebase/messaging';
 import {
+  buildBackendApiUrl,
   isNativeAndroidApk,
   isNativeAndroidPushEnabled,
   isWebPwaStandalone,
   registerNativeAndroidPushToken,
+  subscribeNativeAndroidPushEvents,
 } from './capacitorBridge';
 import { supabase } from './supabase';
 
@@ -85,9 +87,10 @@ export function isFirebaseClientConfigured(): boolean {
 }
 
 export async function ensureRuntimeFirebaseConfig(): Promise<FirebaseWebConfig> {
-  if (typeof window !== 'undefined') {
+  if (typeof window !== 'undefined' && !isNativeAndroidApk()) {
     try {
-      const resp = await fetch('/api/firebase-config', {
+      const cfgUrl = buildBackendApiUrl('/api/firebase-config') || '/api/firebase-config';
+      const resp = await fetch(cfgUrl, {
         cache: 'no-store',
         signal: AbortSignal.timeout(4000),
       });
@@ -655,12 +658,36 @@ export async function unregisterFcmTokenForUser(userId: string): Promise<void> {
 export function subscribeForegroundPushMessages(
   handler: (payload: MessagePayload) => void
 ): () => void {
-  if (isNativeAndroidApk()) {
-    return () => undefined;
-  }
-
   let unsubscribeFcm: (() => void) | null = null;
   let cancelled = false;
+
+  if (isNativeAndroidApk()) {
+    void subscribeNativeAndroidPushEvents({
+      onNotificationReceived: (nativePayload) => {
+        if (cancelled) return;
+        handler({
+          notification: {
+            title: nativePayload.title,
+            body: nativePayload.body,
+          },
+          data: nativePayload.data || {},
+        } as unknown as MessagePayload);
+      },
+    })
+      .then((cleanup) => {
+        if (cancelled) {
+          cleanup();
+        } else {
+          unsubscribeFcm = cleanup;
+        }
+      })
+      .catch(() => undefined);
+
+    return () => {
+      cancelled = true;
+      if (unsubscribeFcm) unsubscribeFcm();
+    };
+  }
 
   void ensureRuntimeFirebaseConfig()
     .then(async () => {
@@ -730,7 +757,10 @@ export async function triggerServerPushNotification(params: {
     const token = session?.access_token;
     if (!token) return;
 
-    const resp = await fetch('/api/send-push', {
+    const sendPushUrl = buildBackendApiUrl('/api/send-push');
+    if (!sendPushUrl) return;
+
+    const resp = await fetch(sendPushUrl, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -892,9 +922,10 @@ export async function runPushDiagnostics(
   let runtimeFetchOk = false;
   let runtimeFetchError: string | null = null;
   let serverAdminConfigured: boolean | null = null;
-  if (typeof window !== 'undefined') {
+  const runtimeCfgUrl = buildBackendApiUrl('/api/firebase-config');
+  if (typeof window !== 'undefined' && runtimeCfgUrl) {
     try {
-      const resp = await fetch('/api/firebase-config', {
+      const resp = await fetch(runtimeCfgUrl, {
         cache: 'no-store',
         signal: AbortSignal.timeout(4000),
       });
@@ -1278,7 +1309,22 @@ export async function testTokenAndSendSamplePush(params: {
       };
     }
 
-    const resp = await fetch('/api/send-push', {
+    const sendPushUrl = buildBackendApiUrl('/api/send-push');
+    if (!sendPushUrl) {
+      return {
+        testedAt,
+        ok: false,
+        httpStatus: null,
+        fcmTokenMasked: maskPushToken(fcmToken),
+        getTokenError: null,
+        upsertOk,
+        upsertError,
+        serverResponse: null,
+        error: 'VITE_API_BASE_URL is not configured for APK backend push.',
+      };
+    }
+
+    const resp = await fetch(sendPushUrl, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',

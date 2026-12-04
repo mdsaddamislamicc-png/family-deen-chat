@@ -765,7 +765,7 @@ export const AiAssistantModal: React.FC<AiAssistantModalProps> = ({
 
   return (
     <div
-      className="fixed inset-0 z-50 bg-[#0F2419]/60 backdrop-blur-xs flex items-end sm:items-center justify-center sm:p-4"
+      className="fixed inset-0 z-50 bg-[#0F2419]/60 backdrop-blur-xs flex items-end sm:items-center justify-center pt-safe-header sm:p-4"
       role="dialog"
       aria-modal="true"
       aria-label="Dual-Mode AI Assistant"

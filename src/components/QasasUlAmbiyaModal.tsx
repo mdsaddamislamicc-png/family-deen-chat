@@ -19,6 +19,7 @@ import {
   QASAS_UL_AMBIYA_STORIES,
 } from '../data/qasasUlAmbiya';
 import { useBackHandler } from '../lib/backNavigation';
+import { setNativeBackgroundSession } from '../lib/capacitorBridge';
 
 interface QasasUlAmbiyaModalProps {
   isOpen: boolean;
@@ -865,6 +866,33 @@ export const QasasUlAmbiyaModal: React.FC<QasasUlAmbiyaModalProps> = ({
     };
   }, [isOpen, narrationStatus]);
 
+  // Native Android Foreground Service + Partial WakeLock + AudioFocus for screen-off Qasas narration
+  useEffect(() => {
+    const isPlaying = isOpen && narrationStatus === 'playing';
+    if (!isPlaying) {
+      void setNativeBackgroundSession({ active: false, mode: 'media' });
+      return;
+    }
+
+    const sectionLabel =
+      activeNarrationTarget === 'sabaq'
+        ? 'Sabaq (Moral)'
+        : typeof activeNarrationTarget === 'number'
+          ? `Part ${activeNarrationTarget + 1}/${activeStory.paragraphsHi.length}`
+          : activeStory.titleHi;
+
+    void setNativeBackgroundSession({
+      active: true,
+      mode: 'media',
+      title: `Qasas-ul-Ambiya · ${activeStory.prophetName}`,
+      subtitle: sectionLabel,
+    });
+
+    return () => {
+      void setNativeBackgroundSession({ active: false, mode: 'media' });
+    };
+  }, [activeNarrationTarget, activeStory, isOpen, narrationStatus]);
+
   if (!isOpen) return null;
 
   const currentFontSpec =
@@ -988,7 +1016,7 @@ export const QasasUlAmbiyaModal: React.FC<QasasUlAmbiyaModalProps> = ({
     >
       <div className="w-full h-full sm:h-[92dvh] sm:max-w-5xl bg-[#FAFBF9] sm:rounded-3xl border border-[#E2EBE4] shadow-2xl flex flex-col overflow-hidden">
         {/* Top Masjid Emerald Header */}
-        <header className="bg-[#081E15] text-white px-3 sm:px-5 py-3 border-b border-[#14532D] flex items-center justify-between gap-2 shrink-0">
+        <header className="bg-[#081E15] text-white px-3 sm:px-5 pb-3 pt-safe-header sm:pt-3 border-b border-[#14532D] flex items-center justify-between gap-2 shrink-0">
           <div className="flex items-center gap-2 min-w-0">
             <button
               type="button"

@@ -1,3 +1,5 @@
+import { isNativeAndroidApk, saveNativeMediaToDevice } from './capacitorBridge';
+
 export interface CompressedImageResult {
   blob: Blob;
   dataUrl: string;
@@ -472,6 +474,14 @@ export async function downloadImageWithBrandWatermark(
 
   try {
     const exportedBlob = await renderWatermarkedImageBlob(imageUrl);
+    if (isNativeAndroidApk()) {
+      const nativeRes = await saveNativeMediaToDevice(
+        exportedBlob,
+        jpegFileName,
+        'image/jpeg'
+      );
+      if (nativeRes.saved) return;
+    }
     const downloadUrl = URL.createObjectURL(exportedBlob);
     triggerBrowserFileDownload(downloadUrl, jpegFileName);
     window.setTimeout(() => URL.revokeObjectURL(downloadUrl), 1500);
@@ -481,6 +491,14 @@ export async function downloadImageWithBrandWatermark(
       const resp = await fetch(imageUrl);
       if (resp.ok) {
         const rawBlob = await resp.blob();
+        if (isNativeAndroidApk()) {
+          const nativeRes = await saveNativeMediaToDevice(
+            rawBlob,
+            filename || jpegFileName,
+            rawBlob.type || 'image/jpeg'
+          );
+          if (nativeRes.saved) return;
+        }
         const objectUrl = URL.createObjectURL(rawBlob);
         triggerBrowserFileDownload(objectUrl, filename || jpegFileName);
         window.setTimeout(() => URL.revokeObjectURL(objectUrl), 1500);

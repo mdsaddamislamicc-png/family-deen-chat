@@ -1,3 +1,4 @@
+import { buildBackendApiUrl } from './capacitorBridge';
 import { getSurahMetaByNumber, QuranSurahMeta } from './quranCatalog';
 import { supabase } from './supabase';
 
@@ -113,7 +114,11 @@ export function buildArabicAudioUrl(
 }
 
 export function buildHindiTtsAudioUrl(hindiText: string): string {
-  return `/api/quran-hindi-tts?text=${encodeURIComponent(hindiText.trim())}`;
+  return (
+    buildBackendApiUrl(
+      `/api/quran-hindi-tts?text=${encodeURIComponent(hindiText.trim())}`
+    ) || ''
+  );
 }
 
 function openQuranDb(): Promise<IDBDatabase | null> {
@@ -414,8 +419,14 @@ export async function downloadSurahAudioForOffline(
         continue;
       }
 
+      if (!task.url) {
+        completed += 1;
+        onProgress?.(completed, total);
+        continue;
+      }
+
       let fetchHeaders: Record<string, string> | undefined;
-      if (task.url.startsWith('/api/')) {
+      if (task.url.includes('/api/')) {
         try {
           const { data: sessionData } = await supabase.auth.getSession();
           const token = sessionData.session?.access_token;
@@ -427,7 +438,8 @@ export async function downloadSurahAudioForOffline(
         }
       }
       const resp = await fetch(task.url, { signal, headers: fetchHeaders });
-      if (resp.ok) {
+      const contentType = (resp.headers.get('content-type') || '').toLowerCase();
+      if (resp.ok && !contentType.includes('text/html')) {
         const blob = await resp.blob();
         if (blob.size > 0) {
           totalBytes += blob.size;

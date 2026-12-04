@@ -1259,6 +1259,7 @@ export function startIncomingRingtone(overrideId?: CallRingtoneId): () => void {
         stopFallbackAudio();
         cadenceMs = playRingtoneBurst(engine, presetId);
       } else {
+        startFallbackAudio();
         if (engine && engine.ctx.state === 'suspended') {
           void engine.ctx
             .resume()
@@ -1269,7 +1270,6 @@ export function startIncomingRingtone(overrideId?: CallRingtoneId): () => void {
             })
             .catch(() => undefined);
         }
-        startFallbackAudio();
 
         if (!cleanupUnlockListeners) {
           const resumeOnGesture = () => {

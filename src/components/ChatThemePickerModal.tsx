@@ -137,7 +137,7 @@ export const ChatThemePickerModal: React.FC<ChatThemePickerModalProps> = ({
       aria-modal="true"
       aria-labelledby="chat-theme-picker-title"
       onClick={onClose}
-      className="fixed inset-0 z-[75] bg-black/60 backdrop-blur-xs flex items-end sm:items-center justify-center p-0 sm:p-4"
+      className="fixed inset-0 z-[75] bg-black/60 backdrop-blur-xs flex items-end sm:items-center justify-center p-0 pt-safe-header sm:p-4"
     >
       <div
         onClick={(e) => e.stopPropagation()}

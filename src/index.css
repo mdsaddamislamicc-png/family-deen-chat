@@ -63,6 +63,10 @@
   padding-bottom: env(safe-area-inset-bottom, 0px);
 }
 
+.pt-safe-header {
+  padding-top: max(env(safe-area-inset-top, 0px), 28px);
+}
+
 .no-native-callout {
   -webkit-touch-callout: none !important;
   -webkit-user-select: none !important;

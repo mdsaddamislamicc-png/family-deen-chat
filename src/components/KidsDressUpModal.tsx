@@ -2356,7 +2356,7 @@ export const KidsDressUpModal: React.FC<KidsDressUpModalProps> = ({
       className="fixed inset-0 z-[70] bg-[#FAFBF9] flex flex-col overflow-hidden select-none"
     >
       {/* Top Action Header */}
-      <header className="px-3 sm:px-5 py-2 bg-white border-b border-[#E2EBE4] flex items-center justify-between gap-2 shrink-0">
+      <header className="px-3 sm:px-5 pb-2 pt-safe-header bg-white border-b border-[#E2EBE4] flex items-center justify-between gap-2 shrink-0">
         <div className="flex items-center gap-2 min-w-0">
           <button
             type="button"

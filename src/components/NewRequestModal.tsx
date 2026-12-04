@@ -118,7 +118,7 @@ export const NewRequestModal: React.FC<NewRequestModalProps> = ({
       role="dialog"
       aria-modal="true"
       aria-label="Send Family Chat Request"
-      className="fixed inset-0 z-50 bg-black/45 backdrop-blur-xs flex items-end sm:items-center justify-center p-0 sm:p-4"
+      className="fixed inset-0 z-50 bg-black/45 backdrop-blur-xs flex items-end sm:items-center justify-center p-0 pt-safe-header sm:p-4"
     >
       <div className="w-full sm:max-w-lg bg-white rounded-t-3xl sm:rounded-3xl border border-[#E2EBE4] shadow-xl max-h-[88vh] flex flex-col overflow-hidden">
         <div className="sm:hidden w-10 h-1.5 bg-[#D4E2D7] rounded-full mx-auto mt-3 shrink-0" />

@@ -1021,7 +1021,7 @@ export const SafetyShieldModal: React.FC<SafetyShieldModalProps> = ({
       role="dialog"
       aria-modal="true"
       aria-label="Safety Shield and Family Privacy Center"
-      className="fixed inset-0 z-50 bg-black/45 backdrop-blur-xs flex items-end sm:items-center justify-center p-0 sm:p-4"
+      className="fixed inset-0 z-50 bg-black/45 backdrop-blur-xs flex items-end sm:items-center justify-center p-0 pt-safe-header sm:p-4"
     >
       <div
         className={`w-full sm:max-w-xl rounded-t-3xl sm:rounded-3xl border ${activeTheme.modalSurfaceClass} shadow-xl max-h-[90vh] flex flex-col overflow-hidden`}

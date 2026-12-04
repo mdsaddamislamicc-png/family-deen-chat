@@ -1,3 +1,4 @@
+import { buildBackendApiUrl } from './capacitorBridge';
 import {
   getHadithBookMeta,
   getSectionMeta,
@@ -148,7 +149,11 @@ export function writeHadithPrefs(prefs: HadithReaderPrefs): void {
 
 export function buildHadithTtsUrl(text: string, lang: 'ar' | 'hi'): string {
   const cleaned = text.replace(/\s+/g, ' ').trim().slice(0, 1800);
-  return `/api/hadith-tts?lang=${lang}&text=${encodeURIComponent(cleaned)}`;
+  return (
+    buildBackendApiUrl(
+      `/api/hadith-tts?lang=${lang}&text=${encodeURIComponent(cleaned)}`
+    ) || ''
+  );
 }
 
 function openHadithDb(): Promise<IDBDatabase | null> {
@@ -484,8 +489,12 @@ async function translateSingleChunkToHindi(
   signal?.addEventListener('abort', onParentAbort, { once: true });
 
   try {
+    const translateUrl = buildBackendApiUrl('/api/hadith-translate-hi');
+    if (!translateUrl) {
+      return texts.map(() => null);
+    }
     const authHeaders = await getSupabaseAuthHeaders();
-    const resp = await fetch('/api/hadith-translate-hi', {
+    const resp = await fetch(translateUrl, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -494,7 +503,8 @@ async function translateSingleChunkToHindi(
       body: JSON.stringify({ texts }),
       signal: controller.signal,
     });
-    if (!resp.ok) {
+    const contentType = (resp.headers.get('content-type') || '').toLowerCase();
+    if (!resp.ok || contentType.includes('text/html')) {
       return texts.map(() => null);
     }
     const data = (await resp.json()) as { translations?: string[] };
@@ -1136,14 +1146,21 @@ export async function downloadChapterAudioForOffline(
         continue;
       }
 
-      const authHeaders = task.url.startsWith('/api/')
+      if (!task.url) {
+        completed += 1;
+        onProgress?.(completed, total);
+        continue;
+      }
+
+      const authHeaders = task.url.includes('/api/')
         ? await getSupabaseAuthHeaders()
         : {};
       const resp = await fetch(task.url, {
         signal,
         headers: authHeaders,
       });
-      if (resp.ok) {
+      const contentType = (resp.headers.get('content-type') || '').toLowerCase();
+      if (resp.ok && !contentType.includes('text/html')) {
         const blob = await resp.blob();
         if (blob.size > 0) {
           totalBytes += blob.size;

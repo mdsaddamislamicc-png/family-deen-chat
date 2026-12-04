@@ -1402,7 +1402,7 @@ export const SafeCheckInModal: React.FC<SafeCheckInModalProps> = ({
 
   return (
     <div
-      className="fixed inset-0 z-50 bg-black/55 backdrop-blur-[2px] flex items-end sm:items-center justify-center p-0 sm:p-4"
+      className="fixed inset-0 z-50 bg-black/55 backdrop-blur-[2px] flex items-end sm:items-center justify-center p-0 pt-safe-header sm:p-4"
       role="dialog"
       aria-modal="true"
       aria-labelledby="safe-checkin-modal-title"

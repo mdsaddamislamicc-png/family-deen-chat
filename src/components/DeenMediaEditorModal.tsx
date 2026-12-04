@@ -1898,7 +1898,7 @@ export const DeenMediaEditorModal: React.FC<DeenMediaEditorModalProps> = ({
       className="fixed inset-0 z-50 bg-[#081E15] text-white flex flex-col overflow-hidden select-none"
     >
       {/* Top Toolbar */}
-      <header className="px-3 sm:px-5 py-2.5 pt-[max(0.625rem,env(safe-area-inset-top))] border-b border-[#E6C675]/15 bg-[#081E15]/95 backdrop-blur-md flex items-center justify-between gap-2 shrink-0">
+      <header className="px-3 sm:px-5 pb-2.5 pt-safe-header border-b border-[#E6C675]/15 bg-[#081E15]/95 backdrop-blur-md flex items-center justify-between gap-2 shrink-0">
         <div className="flex items-center gap-2 min-w-0">
           <button
             type="button"

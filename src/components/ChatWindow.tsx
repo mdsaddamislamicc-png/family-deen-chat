@@ -52,6 +52,10 @@ import {
   uploadChatVoiceNoteToSupabase,
 } from '../lib/profileUtils';
 import {
+  isNativeAndroidApk,
+  saveNativeMediaToDevice,
+} from '../lib/capacitorBridge';
+import {
   CompressedImageResult,
   downloadImageWithBrandWatermark,
   formatBytesCompact,
@@ -1567,10 +1571,22 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
 
       if (!isAudio && !isPdf && !isVideo) {
         if (cachedEntry?.blob && cachedEntry.isWatermarked) {
+          const cachedName = `family-deen-photo-${msg.id.slice(0, 8)}.jpg`;
+          if (isNativeAndroidApk()) {
+            const nativeRes = await saveNativeMediaToDevice(
+              cachedEntry.blob,
+              cachedName,
+              cachedEntry.blob.type || 'image/jpeg'
+            );
+            if (nativeRes.saved) {
+              notifyUser('Photo saved to Pictures/FamilyDeenChat.');
+              return;
+            }
+          }
           const objectUrl = URL.createObjectURL(cachedEntry.blob);
           const tempLink = document.createElement('a');
           tempLink.href = objectUrl;
-          tempLink.download = `family-deen-photo-${msg.id.slice(0, 8)}.jpg`;
+          tempLink.download = cachedName;
           tempLink.rel = 'noopener';
           document.body.appendChild(tempLink);
           tempLink.click();
@@ -1583,7 +1599,11 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
           effectiveMediaUrl,
           `family-deen-photo-${msg.id.slice(0, 8)}.jpg`
         );
-        notifyUser('Photo saved.');
+        notifyUser(
+          isNativeAndroidApk()
+            ? 'Photo saved to Pictures/FamilyDeenChat.'
+            : 'Photo saved.'
+        );
         return;
       }
 
@@ -1623,6 +1643,32 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
         : isVideo
           ? `family-deen-video-${msg.id.slice(0, 8)}.${ext}`
           : `family-deen-voice-${msg.id.slice(0, 8)}.${ext}`;
+
+      if (isNativeAndroidApk()) {
+        const resolvedMime =
+          mime ||
+          (isPdf
+            ? 'application/pdf'
+            : isVideo
+              ? `video/${ext}`
+              : `audio/${ext}`);
+        const nativeRes = await saveNativeMediaToDevice(
+          blob,
+          fileName,
+          resolvedMime
+        );
+        if (nativeRes.saved) {
+          notifyUser(
+            isPdf
+              ? 'PDF saved to Downloads/FamilyDeenChat.'
+              : isVideo
+                ? 'Video saved to Movies/FamilyDeenChat.'
+                : 'Voice note saved to Music/FamilyDeenChat.'
+          );
+          return;
+        }
+      }
+
       const objectUrl = URL.createObjectURL(blob);
       const tempLink = document.createElement('a');
       tempLink.href = objectUrl;
@@ -4478,7 +4524,7 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
           {/* Lightbox Header */}
           <div
             onClick={(e) => e.stopPropagation()}
-            className="px-4 py-3 flex items-center justify-between gap-3 text-white bg-black/40 shrink-0"
+            className="px-4 pb-3 pt-safe-header flex items-center justify-between gap-3 text-white bg-black/40 shrink-0"
           >
             <div className="min-w-0">
               <p className="text-sm font-semibold truncate">

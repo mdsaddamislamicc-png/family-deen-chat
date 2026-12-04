@@ -314,7 +314,7 @@ export const SecurityAuditModal: React.FC<SecurityAuditModalProps> = ({
       role="dialog"
       aria-modal="true"
       aria-label="About Family Deen Chat and Live Security Audit"
-      className="fixed inset-0 z-50 bg-[#0F2419]/60 backdrop-blur-xs flex items-end sm:items-center justify-center p-0 sm:p-4"
+      className="fixed inset-0 z-50 bg-[#0F2419]/60 backdrop-blur-xs flex items-end sm:items-center justify-center p-0 pt-safe-header sm:p-4"
       onClick={(e) => {
         if (e.target === e.currentTarget) {
           onClose();

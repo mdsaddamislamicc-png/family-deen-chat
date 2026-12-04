@@ -153,7 +153,7 @@ export const PushDiagnosticsModal: React.FC<PushDiagnosticsModalProps> = ({
       role="dialog"
       aria-modal="true"
       aria-label="Push Notifications and Service Worker Diagnostics"
-      className="fixed inset-0 z-50 bg-black/50 backdrop-blur-xs flex items-end sm:items-center justify-center p-0 sm:p-4"
+      className="fixed inset-0 z-50 bg-black/50 backdrop-blur-xs flex items-end sm:items-center justify-center p-0 pt-safe-header sm:p-4"
     >
       <div className="w-full sm:max-w-xl bg-white rounded-t-3xl sm:rounded-3xl border border-[#E2EBE4] shadow-2xl max-h-[92dvh] flex flex-col overflow-hidden">
         {/* Mobile bottom-sheet handle */}

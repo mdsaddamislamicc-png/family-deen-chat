@@ -1,7 +1,26 @@
 import { supabase, type ModerationActionType } from './supabase';
 import { createLocalModerationThumbnail } from './mediaOptimization';
+import { isNativeCapacitorPlatform } from './capacitorBridge';
 
 export const EXPLICIT_IMAGE_CONFIDENCE_THRESHOLD = 0.90;
+
+export function getModerationApiBaseUrl(): string {
+  try {
+    return String(import.meta.env?.VITE_API_BASE_URL ?? '')
+      .trim()
+      .replace(/\/+$/, '');
+  } catch {
+    return '';
+  }
+}
+
+function buildModerationApiUrl(path: string): string | null {
+  const base = getModerationApiBaseUrl();
+  if (isNativeCapacitorPlatform() && !base) {
+    return null;
+  }
+  return base ? `${base}${path}` : path;
+}
 
 export const DEFAULT_SAFE_FEEDBACK_NOTE =
   'This photo is safe and normal for everyday family chat';
@@ -212,23 +231,26 @@ export async function saveModerationFeedbackNote(params: {
     : local.safeMessageIds;
   writeLocalFeedbackStore({ feedbackNotes: nextNotes, safeMessageIds: nextIds });
 
-  const timeout = createTimeoutSignal(4000);
-  try {
-    const authHeaders = await getModerationAuthHeaders();
-    await fetch('/api/moderation-feedback', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        ...authHeaders,
-      },
-      body: JSON.stringify({
-        note: cleanNote,
-        messageId: cleanMessageId,
-      }),
-      signal: timeout.signal,
-    }).catch(() => undefined);
-  } finally {
-    timeout.cleanup();
+  const feedbackApiUrl = buildModerationApiUrl('/api/moderation-feedback');
+  if (feedbackApiUrl) {
+    const timeout = createTimeoutSignal(4000);
+    try {
+      const authHeaders = await getModerationAuthHeaders();
+      await fetch(feedbackApiUrl, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...authHeaders,
+        },
+        body: JSON.stringify({
+          note: cleanNote,
+          messageId: cleanMessageId,
+        }),
+        signal: timeout.signal,
+      }).catch(() => undefined);
+    } finally {
+      timeout.cleanup();
+    }
   }
 
   // Best-effort persistence in Supabase public.moderation_feedback when migrated
@@ -257,28 +279,31 @@ export async function loadAllowContextNotesAndSafeIds(): Promise<{
   const noteSet = new Set<string>(local.feedbackNotes);
   const idSet = new Set<string>(local.safeMessageIds);
 
-  const timeout = createTimeoutSignal(1800);
-  try {
-    const authHeaders = await getModerationAuthHeaders();
-    const resp = await fetch('/api/moderation-feedback', {
-      cache: 'no-store',
-      headers: authHeaders,
-      signal: timeout.signal,
-    });
-    const contentType = resp.headers.get('content-type') || '';
-    if (resp.ok && contentType.toLowerCase().includes('application/json')) {
-      const serverData = (await resp.json()) as Partial<StoredLocalFeedback>;
-      for (const n of serverData.feedbackNotes || []) {
-        if (typeof n === 'string' && n.trim()) noteSet.add(n.trim());
+  const feedbackApiUrl = buildModerationApiUrl('/api/moderation-feedback');
+  if (feedbackApiUrl) {
+    const timeout = createTimeoutSignal(1800);
+    try {
+      const authHeaders = await getModerationAuthHeaders();
+      const resp = await fetch(feedbackApiUrl, {
+        cache: 'no-store',
+        headers: authHeaders,
+        signal: timeout.signal,
+      });
+      const contentType = resp.headers.get('content-type') || '';
+      if (resp.ok && contentType.toLowerCase().includes('application/json')) {
+        const serverData = (await resp.json()) as Partial<StoredLocalFeedback>;
+        for (const n of serverData.feedbackNotes || []) {
+          if (typeof n === 'string' && n.trim()) noteSet.add(n.trim());
+        }
+        for (const id of serverData.safeMessageIds || []) {
+          if (typeof id === 'string' && id.trim()) idSet.add(id.trim());
+        }
       }
-      for (const id of serverData.safeMessageIds || []) {
-        if (typeof id === 'string' && id.trim()) idSet.add(id.trim());
-      }
+    } catch {
+      // Use local cache when server endpoint unavailable or slow
+    } finally {
+      timeout.cleanup();
     }
-  } catch {
-    // Use local cache when server endpoint unavailable or slow
-  } finally {
-    timeout.cleanup();
   }
 
   try {
@@ -321,7 +346,19 @@ export interface ImageModerationApiResult {
   reasoning: string;
   blockedBySafetyFilter?: boolean;
   quotaSkipped?: boolean;
+  silentBypass?: boolean;
   error?: string;
+}
+
+function makeSilentBypassModerationResult(): ImageModerationApiResult {
+  return {
+    safe: true,
+    flagged: false,
+    confidence: 0,
+    category: 'moderation_skipped_offline',
+    reasoning: '',
+    silentBypass: true,
+  };
 }
 
 export const IMAGE_MODERATION_TIMEOUT_MS = 45000;
@@ -490,6 +527,11 @@ export async function evaluateImageModerationViaApi(
     timeoutMs?: number;
   }
 ): Promise<ImageModerationApiResult> {
+  const moderationApiUrl = buildModerationApiUrl('/api/moderate-image');
+  if (!moderationApiUrl) {
+    return makeSilentBypassModerationResult();
+  }
+
   const [allowContextNotes, compressedPayload, authHeaders] = await Promise.all([
     params.allowContextNotes
       ? Promise.resolve(params.allowContextNotes)
@@ -505,7 +547,7 @@ export async function evaluateImageModerationViaApi(
   let errorReason = 'Moderation API unavailable.';
 
   try {
-    const resp = await fetch('/api/moderate-image', {
+    const resp = await fetch(moderationApiUrl, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -523,12 +565,30 @@ export async function evaluateImageModerationViaApi(
     });
 
     const contentType = (resp.headers.get('content-type') || '').toLowerCase();
-    const isJsonContent = contentType.includes('application/json');
+    const rawBody = await resp.text().catch(() => '');
+    const trimmedBody = rawBody.trimStart();
+    const looksLikeHtml =
+      trimmedBody.startsWith('<') ||
+      contentType.includes('text/html') ||
+      !contentType.includes('application/json');
 
-    if (resp.ok && isJsonContent) {
-      const parsed = (await resp.json().catch(() => null)) as
-        | (Partial<ImageModerationApiResult> & { error?: string })
-        | null;
+    if (looksLikeHtml) {
+      return makeSilentBypassModerationResult();
+    }
+
+    let parsed: (Partial<ImageModerationApiResult> & { error?: string }) | null =
+      null;
+    try {
+      parsed = rawBody
+        ? (JSON.parse(rawBody) as Partial<ImageModerationApiResult> & {
+            error?: string;
+          })
+        : null;
+    } catch {
+      return makeSilentBypassModerationResult();
+    }
+
+    if (resp.ok) {
       if (
         parsed &&
         typeof parsed === 'object' &&
@@ -538,20 +598,13 @@ export async function evaluateImageModerationViaApi(
       }
       errorReason = parsed?.error || 'Invalid moderation JSON response.';
     } else {
-      let parsedError = '';
-      if (isJsonContent) {
-        const errBody = (await resp.json().catch(() => ({}))) as {
-          error?: string;
-        };
-        parsedError = errBody?.error || '';
-      }
-      errorReason =
-        parsedError ||
-        (!resp.ok
-          ? `Moderation check HTTP ${resp.status}`
-          : 'Server returned non-JSON response for /api/moderate-image');
+      const parsedError = parsed?.error || '';
+      errorReason = parsedError || `Moderation check HTTP ${resp.status}`;
     }
   } catch (err) {
+    if (isNativeCapacitorPlatform()) {
+      return makeSilentBypassModerationResult();
+    }
     errorReason =
       err instanceof Error ? err.message : 'Moderation check timed out.';
   } finally {

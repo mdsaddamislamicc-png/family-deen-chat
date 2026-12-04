@@ -134,7 +134,7 @@ export const StealthDualPasswordLockScreen: React.FC<
   };
 
   return (
-    <div className="min-h-[100dvh] w-full bg-[#FAFBF9] text-[#0F2419] flex flex-col items-center justify-center p-4">
+    <div className="min-h-[100dvh] w-full bg-[#FAFBF9] text-[#0F2419] flex flex-col items-center justify-center px-4 pb-4 pt-safe-header">
       <div className="w-full max-w-md bg-white rounded-3xl border border-[#E2EBE4] shadow-xl overflow-hidden">
         {/* Stealth Disguised Header */}
         <div className="bg-[#14532D] px-6 py-5 text-white flex items-center gap-3">

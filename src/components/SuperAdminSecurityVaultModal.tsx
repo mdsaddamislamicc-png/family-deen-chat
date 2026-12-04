@@ -479,7 +479,7 @@ export const SuperAdminSecurityVaultModal: React.FC<
       role="dialog"
       aria-modal="true"
       aria-labelledby="security-vault-title"
-      className="fixed inset-0 z-[90] bg-[#0F2419]/70 backdrop-blur-xs flex items-end sm:items-center justify-center p-0 sm:p-4"
+      className="fixed inset-0 z-[90] bg-[#0F2419]/70 backdrop-blur-xs flex items-end sm:items-center justify-center p-0 pt-safe-header sm:p-4"
     >
       <div className="w-full sm:max-w-4xl bg-white rounded-t-3xl sm:rounded-3xl border border-[#E2EBE4] shadow-2xl h-[92vh] sm:max-h-[90vh] flex flex-col overflow-hidden">
         <div className="sm:hidden w-10 h-1.5 bg-[#D4E2D7] rounded-full mx-auto mt-3 shrink-0" />

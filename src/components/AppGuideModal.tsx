@@ -441,7 +441,7 @@ export const AppGuideModal: React.FC<AppGuideModalProps> = ({
       aria-modal="true"
       aria-label="How to Use and App Guide"
       onClick={onClose}
-      className="fixed inset-0 z-[70] bg-black/50 backdrop-blur-xs flex items-end sm:items-center justify-center p-0 sm:p-4"
+      className="fixed inset-0 z-[70] bg-black/50 backdrop-blur-xs flex items-end sm:items-center justify-center p-0 pt-safe-header sm:p-4"
     >
       <div
         onClick={(e) => e.stopPropagation()}

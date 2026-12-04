@@ -177,7 +177,7 @@ export const AppHeader: React.FC<AppHeaderProps> = ({
 
   return (
     <header
-      className={`sticky top-0 z-40 h-14 ${activeTheme.topHeaderBgClass} border-b ${activeTheme.topHeaderBorderClass} px-2.5 sm:px-5 flex items-center justify-between gap-2 shrink-0 transition-colors`}
+      className={`sticky top-0 z-40 min-h-14 pt-safe-header pb-2 ${activeTheme.topHeaderBgClass} border-b ${activeTheme.topHeaderBorderClass} px-2.5 sm:px-5 flex items-center justify-between gap-2 shrink-0 transition-colors`}
     >
       <div className="flex items-center gap-1.5 min-w-0">
         {showBack && onBack && (
@@ -303,7 +303,7 @@ export const AppHeader: React.FC<AppHeaderProps> = ({
               <div
                 role="menu"
                 aria-label="Profile and Account Menu"
-                className={`fixed sm:absolute inset-x-3 sm:inset-x-auto sm:right-0 top-16 sm:top-13 z-50 sm:w-80 ${activeTheme.dropdownBgClass} rounded-2xl border ${activeTheme.dropdownBorderClass} shadow-xl overflow-hidden`}
+                className={`fixed sm:absolute inset-x-3 sm:inset-x-auto sm:right-0 top-[calc(max(env(safe-area-inset-top,0px),28px)+4.5rem)] sm:top-[calc(100%+0.35rem)] z-50 sm:w-80 ${activeTheme.dropdownBgClass} rounded-2xl border ${activeTheme.dropdownBorderClass} shadow-xl overflow-hidden`}
               >
                 {/* User Summary */}
                 <div

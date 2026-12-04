@@ -30,6 +30,7 @@ import {
   X,
 } from 'lucide-react';
 import { useBackHandler } from '../lib/backNavigation';
+import { setNativeBackgroundSession } from '../lib/capacitorBridge';
 import { formatBytesCompact } from '../lib/mediaOptimization';
 import {
   FamilyProfile,
@@ -702,30 +703,36 @@ export const HadithReaderModal: React.FC<HadithReaderModalProps> = ({
       if (cachedUrl) {
         activeObjectUrlRef.current = cachedUrl;
       } else {
-        try {
-          const { data: sessionData } = await supabase.auth.getSession();
-          const accessToken = sessionData.session?.access_token;
-          const ttsResp = await fetch(buildHadithTtsUrl(textToSpeak, lang), {
-            headers: accessToken
-              ? { Authorization: `Bearer ${accessToken}` }
-              : undefined,
-          });
-          if (playSessionIdRef.current !== sessionId) {
-            return 'aborted';
-          }
-          if (ttsResp.ok) {
-            const ttsBlob = await ttsResp.blob();
+        const ttsUrl = buildHadithTtsUrl(textToSpeak, lang);
+        if (ttsUrl) {
+          try {
+            const { data: sessionData } = await supabase.auth.getSession();
+            const accessToken = sessionData.session?.access_token;
+            const ttsResp = await fetch(ttsUrl, {
+              headers: accessToken
+                ? { Authorization: `Bearer ${accessToken}` }
+                : undefined,
+            });
             if (playSessionIdRef.current !== sessionId) {
               return 'aborted';
             }
-            if (ttsBlob.size > 0) {
-              const objUrl = URL.createObjectURL(ttsBlob);
-              activeObjectUrlRef.current = objUrl;
-              primarySrc = objUrl;
+            const contentType = (
+              ttsResp.headers.get('content-type') || ''
+            ).toLowerCase();
+            if (ttsResp.ok && !contentType.includes('text/html')) {
+              const ttsBlob = await ttsResp.blob();
+              if (playSessionIdRef.current !== sessionId) {
+                return 'aborted';
+              }
+              if (ttsBlob.size > 0) {
+                const objUrl = URL.createObjectURL(ttsBlob);
+                activeObjectUrlRef.current = objUrl;
+                primarySrc = objUrl;
+              }
             }
+          } catch {
+            primarySrc = null;
           }
-        } catch {
-          primarySrc = null;
         }
       }
 
@@ -1606,6 +1613,41 @@ export const HadithReaderModal: React.FC<HadithReaderModalProps> = ({
     };
   }, [isOpen, playbackStatus]);
 
+  // Native Android Foreground Service + Partial WakeLock + AudioFocus for screen-off Hadith audio
+  useEffect(() => {
+    const isPlaying =
+      isOpen &&
+      (playbackStatus === 'playing_arabic' ||
+        playbackStatus === 'pausing_between' ||
+        playbackStatus === 'playing_hindi');
+
+    if (!isPlaying) {
+      void setNativeBackgroundSession({ active: false, mode: 'media' });
+      return;
+    }
+
+    const bookMeta = chapterData?.book || getHadithBookMeta(selectedBookId);
+    const activeHadith = chapterData?.hadiths?.[activeHadithIndex];
+    const hNum = activeHadith?.hadithNumber ?? activeHadithIndex + 1;
+    const subtitle =
+      playbackStatus === 'playing_arabic'
+        ? `Hadith #${hNum} · Arabic`
+        : playbackStatus === 'playing_hindi'
+          ? `Hadith #${hNum} · Hindi Audio`
+          : `Hadith #${hNum} · Next: Hindi`;
+
+    void setNativeBackgroundSession({
+      active: true,
+      mode: 'media',
+      title: `Al-Hadith · ${bookMeta.shortLabel}`,
+      subtitle,
+    });
+
+    return () => {
+      void setNativeBackgroundSession({ active: false, mode: 'media' });
+    };
+  }, [activeHadithIndex, chapterData, isOpen, playbackStatus, selectedBookId]);
+
   // Autocomplete search computations
   const jumpTarget: HadithJumpTarget | null = useMemo(
     () => parseHadithJumpQuery(searchQuery, selectedBookId),
@@ -1731,7 +1773,7 @@ export const HadithReaderModal: React.FC<HadithReaderModalProps> = ({
       className="fixed inset-0 z-[70] bg-[#FAFBF9] text-[#0F2419] flex flex-col overflow-hidden"
     >
       {/* Top Compact Bar */}
-      <header className="h-14 px-2.5 sm:px-5 bg-white/95 backdrop-blur-md border-b border-[#E2EBE4] flex items-center justify-between gap-1.5 sm:gap-2 shrink-0">
+      <header className="min-h-14 pt-safe-header pb-2 px-2.5 sm:px-5 bg-white/95 backdrop-blur-md border-b border-[#E2EBE4] flex items-center justify-between gap-1.5 sm:gap-2 shrink-0">
         <div className="flex items-center gap-1 min-w-0 flex-1">
           <button
             type="button"
@@ -2815,7 +2857,7 @@ export const HadithReaderModal: React.FC<HadithReaderModalProps> = ({
             onClick={(e) => e.stopPropagation()}
             className="w-full max-w-md bg-white h-full border-r border-[#E2EBE4] shadow-2xl flex flex-col overflow-hidden"
           >
-            <div className="px-4 py-3.5 border-b border-[#E2EBE4] bg-[#FAFBF9] flex items-center justify-between gap-3 shrink-0">
+            <div className="px-4 pb-3.5 pt-safe-header border-b border-[#E2EBE4] bg-[#FAFBF9] flex items-center justify-between gap-3 shrink-0">
               <div className="min-w-0">
                 <h2 className="font-serif text-base font-semibold text-[#0F2419] truncate">
                   {currentBook.englishName}

@@ -1602,7 +1602,7 @@ export const KidsTouchCanvasModal: React.FC<KidsTouchCanvasModalProps> = ({
       {/* Top Bar — Visible in Normal Play Mode; Hidden in Kids Lock Mode */}
       {!kidsLock && (
         <header
-          className={`relative z-20 backdrop-blur-md border-b px-3 py-2.5 flex flex-col gap-2 shrink-0 ${
+          className={`relative z-20 backdrop-blur-md border-b px-3 pb-2.5 pt-safe-header flex flex-col gap-2 shrink-0 ${
             isWhiteCanvas
               ? 'bg-slate-50/95 border-slate-200'
               : 'bg-[#090D14]/92 border-white/10'

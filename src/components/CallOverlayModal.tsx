@@ -22,7 +22,11 @@ import {
   VideoOff,
   Volume2,
 } from 'lucide-react';
-import { setNativeSecureScreen } from '../lib/capacitorBridge';
+import {
+  disableNativeSecureScreen,
+  enableNativeSecureScreen,
+  setNativeBackgroundSession,
+} from '../lib/capacitorBridge';
 import { FamilyProfile, supabase } from '../lib/supabase';
 import {
   acquireCallMediaStream,
@@ -830,7 +834,7 @@ export const CallOverlayModal: React.FC<CallOverlayModalProps> = ({
     screenStreamRef.current = null;
     isScreenSharingRef.current = false;
     stoppingScreenShareRef.current = false;
-    void setNativeSecureScreen(true);
+    void disableNativeSecureScreen();
     stopMediaStream(localStreamRef.current);
     localStreamRef.current = null;
     setHasLocalStream(false);
@@ -1819,9 +1823,8 @@ export const CallOverlayModal: React.FC<CallOverlayModalProps> = ({
     };
   }, [phase, switchAudioDevicesIfNeeded]);
 
-  // Request screen WakeLock during active calls & re-acquire when returning to foreground
+  // Request screen WakeLock during active & ringing calls & re-acquire when returning to foreground
   useEffect(() => {
-    if (phase === 'incoming_ringing') return;
     let cancelled = false;
 
     const acquireWakeLock = async () => {
@@ -1861,6 +1864,64 @@ export const CallOverlayModal: React.FC<CallOverlayModalProps> = ({
       }
     };
   }, [phase, sendRoomSignal]);
+
+  // Native Android KeepAliveForegroundService + AudioFocus + Lock-Screen MediaSession for calls
+  useEffect(() => {
+    const isRinging =
+      phase === 'incoming_ringing' || phase === 'outgoing_ringing';
+    const subtitle =
+      phase === 'incoming_ringing'
+        ? `Incoming ${callType === 'video' ? 'Video' : 'Voice'} Call`
+        : phase === 'outgoing_ringing'
+          ? `Ringing ${peer.full_name}...`
+          : phase === 'connecting' || isReconnecting
+            ? `Connecting ${callType === 'video' ? 'video' : 'voice'} call...`
+            : `${callType === 'video' ? 'Video' : 'Voice'} call active`;
+
+    void setNativeBackgroundSession({
+      active: true,
+      mode: 'call',
+      title: peer.full_name,
+      subtitle,
+      callType,
+      ringing: isRinging,
+    });
+
+    if (
+      typeof navigator !== 'undefined' &&
+      'mediaSession' in navigator &&
+      navigator.mediaSession
+    ) {
+      try {
+        navigator.mediaSession.playbackState = 'playing';
+        if (typeof MediaMetadata !== 'undefined') {
+          navigator.mediaSession.metadata = new MediaMetadata({
+            title: peer.full_name,
+            artist: subtitle,
+            album: 'Family Deen Chat · Call',
+          });
+        }
+      } catch {
+        // ignore MediaSession errors
+      }
+    }
+
+    return () => {
+      void setNativeBackgroundSession({ active: false, mode: 'call' });
+      if (
+        typeof navigator !== 'undefined' &&
+        'mediaSession' in navigator &&
+        navigator.mediaSession
+      ) {
+        try {
+          navigator.mediaSession.playbackState = 'none';
+          navigator.mediaSession.metadata = null;
+        } catch {
+          // ignore cleanup errors
+        }
+      }
+    };
+  }, [callType, isReconnecting, peer.full_name, phase]);
 
   // Only signal call_ended on actual tab/app close (beforeunload), NOT pagehide or visibilitychange
   useEffect(() => {
@@ -3155,7 +3216,11 @@ export const CallOverlayModal: React.FC<CallOverlayModalProps> = ({
 
       isScreenSharingRef.current = false;
       setIsScreenSharing(false);
-      void setNativeSecureScreen(true);
+      if (callType === 'video' && !closedRef.current && !isMinimizedRef.current) {
+        void enableNativeSecureScreen();
+      } else {
+        void disableNativeSecureScreen();
+      }
 
       const restoreCameraOff = preScreenShareCameraOffRef.current;
       const result = await acquireCameraTrackForFacingMode(
@@ -3231,12 +3296,16 @@ export const CallOverlayModal: React.FC<CallOverlayModalProps> = ({
     } catch {
       isScreenSharingRef.current = false;
       setIsScreenSharing(false);
-      void setNativeSecureScreen(true);
+      if (callType === 'video' && !closedRef.current && !isMinimizedRef.current) {
+        void enableNativeSecureScreen();
+      } else {
+        void disableNativeSecureScreen();
+      }
     } finally {
       stoppingScreenShareRef.current = false;
       setTogglingScreenShare(false);
     }
-  }, [attachLocalStreamToVideo, canAutoHideControls, scheduleControlsAutoHide, sendRoomSignal]);
+  }, [attachLocalStreamToVideo, callType, canAutoHideControls, scheduleControlsAutoHide, sendRoomSignal]);
 
   const handleToggleScreenShare = async () => {
     if (callType !== 'video' || togglingScreenShare) return;
@@ -3269,7 +3338,7 @@ export const CallOverlayModal: React.FC<CallOverlayModalProps> = ({
 
     setTogglingScreenShare(true);
     displayMediaPickerOpenRef.current = true;
-    await setNativeSecureScreen(false);
+    await disableNativeSecureScreen();
     try {
       const displayStream = await navigator.mediaDevices.getDisplayMedia({
         video: { frameRate: { ideal: 30, max: 30 } },
@@ -3280,14 +3349,16 @@ export const CallOverlayModal: React.FC<CallOverlayModalProps> = ({
       const screenTrack = displayStream.getVideoTracks()[0];
       if (!screenTrack) {
         stopMediaStream(displayStream);
-        void setNativeSecureScreen(true);
+        if (!closedRef.current && !isMinimizedRef.current) {
+          void enableNativeSecureScreen();
+        }
         onNotifyToast('No screen video track was selected.');
         return;
       }
 
       if (closedRef.current || !pcRef.current) {
         stopMediaStream(displayStream);
-        void setNativeSecureScreen(true);
+        void disableNativeSecureScreen();
         return;
       }
 
@@ -3337,8 +3408,10 @@ export const CallOverlayModal: React.FC<CallOverlayModalProps> = ({
       screenTrack.onended = () => {
         if (!closedRef.current && isScreenSharingRef.current) {
           void stopScreenShareAndRestoreCamera();
+        } else if (callType === 'video' && !closedRef.current && !isMinimizedRef.current) {
+          void enableNativeSecureScreen();
         } else {
-          void setNativeSecureScreen(true);
+          void disableNativeSecureScreen();
         }
       };
 
@@ -3353,7 +3426,11 @@ export const CallOverlayModal: React.FC<CallOverlayModalProps> = ({
         screenSharing: true,
       });
     } catch (err) {
-      void setNativeSecureScreen(true);
+      if (callType === 'video' && !closedRef.current && !isMinimizedRef.current) {
+        void enableNativeSecureScreen();
+      } else {
+        void disableNativeSecureScreen();
+      }
       const errName =
         err && typeof err === 'object' && 'name' in err
           ? String((err as { name?: string }).name || '')
@@ -3365,12 +3442,41 @@ export const CallOverlayModal: React.FC<CallOverlayModalProps> = ({
       onNotifyToast('Could not start screen sharing on this browser.');
     } finally {
       displayMediaPickerOpenRef.current = false;
-      if (!isScreenSharingRef.current) {
-        void setNativeSecureScreen(true);
+      if (
+        !isScreenSharingRef.current &&
+        callType === 'video' &&
+        !closedRef.current &&
+        !isMinimizedRef.current
+      ) {
+        void enableNativeSecureScreen();
+      } else if (closedRef.current || isMinimizedRef.current) {
+        void disableNativeSecureScreen();
       }
       setTogglingScreenShare(false);
     }
   };
+
+  // Enforce Android FLAG_SECURE ONLY while an active 1-on-1 Video Call overlay is open and expanded.
+  // Clears immediately when minimized, ended, voice-only, or screen-sharing.
+  const shouldEnforceVideoCallScreenSecurity =
+    callType === 'video' &&
+    !isMinimized &&
+    !isScreenSharing &&
+    !togglingScreenShare;
+
+  useEffect(() => {
+    if (shouldEnforceVideoCallScreenSecurity) {
+      void enableNativeSecureScreen();
+    } else {
+      void disableNativeSecureScreen();
+    }
+  }, [shouldEnforceVideoCallScreenSecurity]);
+
+  useEffect(() => {
+    return () => {
+      void disableNativeSecureScreen();
+    };
+  }, []);
 
   const handlePipPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
     e.stopPropagation();
@@ -3727,7 +3833,7 @@ export const CallOverlayModal: React.FC<CallOverlayModalProps> = ({
   }
 
   const pipRestingClasses =
-    'absolute top-[84px] right-4 z-30 w-[110px] h-[150px] sm:w-[132px] sm:h-[180px] rounded-2xl overflow-hidden border-2 border-white/35 bg-[#0F2419] shadow-2xl touch-none select-none cursor-grab active:cursor-grabbing';
+    'absolute top-[calc(max(env(safe-area-inset-top,0px),28px)+64px)] right-4 z-30 w-[110px] h-[150px] sm:w-[132px] sm:h-[180px] rounded-2xl overflow-hidden border-2 border-white/35 bg-[#0F2419] shadow-2xl touch-none select-none cursor-grab active:cursor-grabbing';
 
   return (
     <div
@@ -3754,7 +3860,7 @@ export const CallOverlayModal: React.FC<CallOverlayModalProps> = ({
       }
       className={
         isMinimized
-          ? 'fixed top-[84px] right-4 z-50 w-[132px] h-[184px] rounded-2xl overflow-hidden border-2 border-white/30 bg-[#0F2419] text-white shadow-2xl flex flex-col touch-none select-none cursor-grab active:cursor-grabbing'
+          ? 'fixed top-[calc(max(env(safe-area-inset-top,0px),28px)+60px)] right-4 z-50 w-[132px] h-[184px] rounded-2xl overflow-hidden border-2 border-white/30 bg-[#0F2419] text-white shadow-2xl flex flex-col touch-none select-none cursor-grab active:cursor-grabbing'
           : 'fixed inset-0 z-50 bg-[#0B141A] text-white flex flex-col overflow-hidden select-none'
       }
     >
@@ -4069,7 +4175,7 @@ export const CallOverlayModal: React.FC<CallOverlayModalProps> = ({
           <div
             onClick={(e) => e.stopPropagation()}
             style={{ transform: 'translateZ(0)' }}
-            className={`absolute top-0 left-0 right-0 z-40 px-4 pt-[max(1rem,env(safe-area-inset-top))] pb-8 bg-gradient-to-b from-black/80 via-black/40 to-transparent flex items-start justify-between gap-3 transition-all duration-300 ease-out pointer-events-none ${
+            className={`absolute top-0 left-0 right-0 z-40 px-4 pt-[max(env(safe-area-inset-top,0px),28px)] pb-8 bg-gradient-to-b from-black/80 via-black/40 to-transparent flex items-start justify-between gap-3 transition-all duration-300 ease-out pointer-events-none ${
               shouldShowControls
                 ? 'opacity-100 translate-y-0'
                 : 'opacity-0 -translate-y-4'

@@ -1177,7 +1177,7 @@ export const SosAlertsFeed: React.FC<SosAlertsFeedProps> = ({
         >
           <div
             onClick={(e) => e.stopPropagation()}
-            className="flex items-center justify-between gap-3 px-4 py-3 bg-black/75 border-b border-white/10 text-white shrink-0"
+            className="flex items-center justify-between gap-3 px-4 pb-3 pt-safe-header bg-black/75 border-b border-white/10 text-white shrink-0"
           >
             <div className="min-w-0">
               <p className="text-sm font-semibold truncate">
@@ -1975,7 +1975,7 @@ export const SosEmergencyModal: React.FC<SosEmergencyModalProps> = ({
       role="dialog"
       aria-modal="true"
       aria-label="SOS Emergency Screen"
-      className="fixed inset-0 z-[75] bg-black/70 backdrop-blur-xs flex items-end sm:items-center justify-center p-0 sm:p-4"
+      className="fixed inset-0 z-[75] bg-black/70 backdrop-blur-xs flex items-end sm:items-center justify-center p-0 pt-safe-header sm:p-4"
     >
       <div className="w-full sm:max-w-2xl bg-white rounded-t-3xl sm:rounded-3xl border border-red-200 shadow-2xl max-h-[94dvh] flex flex-col overflow-hidden">
         {/* Urgent Red Emergency Header */}
