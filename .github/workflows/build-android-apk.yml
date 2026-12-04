@@ -9,10 +9,11 @@ on:
 
 permissions:
   contents: write
+  actions: read
 
 jobs:
   build-android-apk:
-    name: Build Debug APK
+    name: Build Signed Release APK
     runs-on: ubuntu-latest
 
     steps:
@@ -21,12 +22,19 @@ jobs:
 
       - name: Compute Build Version Metadata
         id: build_meta
+        env:
+          KEYSTORE_BASE64_SET: ${{ secrets.KEYSTORE_BASE64 != '' }}
         run: |
           BUILD_TIME_UTC="$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
           SHORT_SHA="$(printf '%s' "${GITHUB_SHA}" | cut -c1-7)"
+          VERSION_CODE="${GITHUB_RUN_NUMBER}"
+          VERSION_NAME="1.0.${GITHUB_RUN_NUMBER}"
           echo "build_time=${BUILD_TIME_UTC}" >> "$GITHUB_OUTPUT"
           echo "short_sha=${SHORT_SHA}" >> "$GITHUB_OUTPUT"
-          echo "Build #${GITHUB_RUN_NUMBER} (${SHORT_SHA}) at ${BUILD_TIME_UTC}"
+          echo "version_code=${VERSION_CODE}" >> "$GITHUB_OUTPUT"
+          echo "version_name=${VERSION_NAME}" >> "$GITHUB_OUTPUT"
+          echo "has_keystore_secret=${KEYSTORE_BASE64_SET}" >> "$GITHUB_OUTPUT"
+          echo "Build #${VERSION_CODE} (v${VERSION_NAME}, ${SHORT_SHA}) at ${BUILD_TIME_UTC}"
 
       - name: Prepare Firebase google-services.json (if provided via root or Secret)
         env:
@@ -89,13 +97,252 @@ jobs:
       - name: Configure Native Permissions, Playlist Service, NativeTTS & Push Setup
         run: node scripts/configure-android-native.mjs
 
-      - name: Build Debug APK with Gradle
+      - name: Restore Cached Release Keystore (when KEYSTORE_BASE64 secret is not set)
+        id: restore_keystore_cache
+        if: ${{ steps.build_meta.outputs.has_keystore_secret != 'true' }}
+        uses: actions/cache/restore@v4
+        with:
+          path: .signing/familydeen.keystore
+          key: familydeen-release-keystore-v1
+
+      - name: Prepare Fixed Release Keystore (familydeen.keystore)
+        id: keystore
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD || 'familydeen2026' }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS || 'familydeen' }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD || 'familydeen2026' }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          set -euo pipefail
+          mkdir -p .signing android/app
+          TARGET_KEYSTORE="android/app/familydeen.keystore"
+          CACHE_KEYSTORE=".signing/familydeen.keystore"
+          SOURCE="generated"
+
+          REPO_IS_PRIVATE="$(gh repo view "${GITHUB_REPOSITORY}" --json isPrivate -q '.isPrivate' 2>/dev/null || echo "false")"
+          echo "repo_is_private=${REPO_IS_PRIVATE}" >> "$GITHUB_OUTPUT"
+
+          if [ -n "${KEYSTORE_BASE64}" ]; then
+            printf '%s' "${KEYSTORE_BASE64}" | tr -d '[:space:]' | base64 --decode > "${TARGET_KEYSTORE}"
+            SOURCE="secret"
+            echo "Loaded fixed signing keystore from repository secret KEYSTORE_BASE64."
+          elif [ -f "familydeen.keystore" ]; then
+            cp -f "familydeen.keystore" "${TARGET_KEYSTORE}"
+            SOURCE="repo"
+            echo "Loaded fixed signing keystore from repository root familydeen.keystore."
+          elif [ -f "${TARGET_KEYSTORE}" ]; then
+            SOURCE="repo"
+            echo "Using existing android/app/familydeen.keystore."
+          elif [ -f "${CACHE_KEYSTORE}" ] && [ -s "${CACHE_KEYSTORE}" ]; then
+            cp -f "${CACHE_KEYSTORE}" "${TARGET_KEYSTORE}"
+            SOURCE="cache"
+            echo "Restored identical fixed signing keystore from GitHub Actions cache."
+          else
+            # Fallback for private repositories: restore rolling 90-day keystore artifact if cache expired
+            if [ "${REPO_IS_PRIVATE}" = "true" ]; then
+              PREV_RUN_ID="$(gh run list \
+                --repo "${GITHUB_REPOSITORY}" \
+                --workflow "build-android-apk.yml" \
+                --status success \
+                --limit 20 \
+                --json databaseId -q '.[].databaseId' 2>/dev/null | while read -r rid; do
+                  [ -z "$rid" ] && continue
+                  if gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${rid}/artifacts" \
+                    -q '.artifacts[] | select(.name=="familydeen-keystore-backup" and .expired==false) | .id' 2>/dev/null | grep -q '[0-9]'; then
+                    echo "$rid"
+                    break
+                  fi
+                done || true)"
+              if [ -n "${PREV_RUN_ID}" ]; then
+                TMP_ART_DIR="$(mktemp -d)"
+                if gh run download "${PREV_RUN_ID}" \
+                  --repo "${GITHUB_REPOSITORY}" \
+                  --name "familydeen-keystore-backup" \
+                  --dir "${TMP_ART_DIR}" 2>/dev/null && [ -s "${TMP_ART_DIR}/familydeen.keystore" ]; then
+                  cp -f "${TMP_ART_DIR}/familydeen.keystore" "${TARGET_KEYSTORE}"
+                  cp -f "${TMP_ART_DIR}/familydeen.keystore" "${CACHE_KEYSTORE}"
+                  SOURCE="artifact"
+                  echo "Restored identical fixed signing keystore from previous private run #${PREV_RUN_ID}."
+                fi
+                rm -rf "${TMP_ART_DIR}"
+              fi
+            fi
+
+            if [ ! -s "${TARGET_KEYSTORE}" ]; then
+              echo "Generating initial familydeen.keystore (alias: ${KEY_ALIAS}, RSA 2048, validity: 10000 days)..."
+              keytool -genkeypair -v \
+                -storetype PKCS12 \
+                -keystore "${TARGET_KEYSTORE}" \
+                -alias "${KEY_ALIAS}" \
+                -keyalg RSA \
+                -keysize 2048 \
+                -validity 10000 \
+                -storepass "${KEYSTORE_PASSWORD}" \
+                -keypass "${KEY_PASSWORD}" \
+                -dname "CN=Family Deen Chat, O=FamilyDeen, C=IN"
+              cp -f "${TARGET_KEYSTORE}" "${CACHE_KEYSTORE}"
+              SOURCE="generated"
+            fi
+          fi
+
+          # Always keep .signing/familydeen.keystore synced when not sourced from secret
+          if [ "${SOURCE}" != "secret" ] && [ -s "${TARGET_KEYSTORE}" ]; then
+            cp -f "${TARGET_KEYSTORE}" "${CACHE_KEYSTORE}"
+          fi
+
+          # Verify keystore integrity and print public certificate SHA-256 fingerprint (never prints private key)
+          CERT_SHA256="$(keytool -list -keystore "${TARGET_KEYSTORE}" -alias "${KEY_ALIAS}" -storepass "${KEYSTORE_PASSWORD}" 2>/dev/null | grep -iE 'SHA-?256' | head -n 1 || true)"
+          echo "source=${SOURCE}" >> "$GITHUB_OUTPUT"
+          echo "from_secret=$([ "${SOURCE}" = "secret" ] && echo "true" || echo "false")" >> "$GITHUB_OUTPUT"
+          echo "Keystore source: ${SOURCE}"
+          echo "Certificate fingerprint: ${CERT_SHA256}"
+
+          {
+            echo "### Android APK Signing & Version"
+            echo "- **Version:** \`1.0.${GITHUB_RUN_NUMBER}\` (\`versionCode: ${GITHUB_RUN_NUMBER}\`)"
+            echo "- **Signing Keystore Source:** \`${SOURCE}\`"
+            echo "- **Public Fingerprint:** \`${CERT_SHA256:-verified}\`"
+            if [ "${SOURCE}" != "secret" ]; then
+              echo "- **Tip:** To guarantee this exact same signature permanently even after 90+ days without builds (or if the repo ever becomes public), download the private \`familydeen-keystore-backup\` artifact, run \`base64 -w 0 familydeen.keystore\`, and save it as GitHub Secret \`KEYSTORE_BASE64\`."
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Save Release Keystore Cache (for identical future signatures)
+        if: ${{ steps.keystore.outputs.from_secret != 'true' && steps.restore_keystore_cache.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@v4
+        with:
+          path: .signing/familydeen.keystore
+          key: familydeen-release-keystore-v1
+
+      - name: Upload Rolling Keystore Backup (Private Repos Only, 90-day TTL)
+        if: ${{ steps.keystore.outputs.from_secret != 'true' && steps.keystore.outputs.repo_is_private == 'true' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: familydeen-keystore-backup
+          path: .signing/familydeen.keystore
+          retention-days: 90
+          if-no-files-found: ignore
+
+      - name: Configure versionCode, versionName & Release Signing in android/app/build.gradle
+        env:
+          ANDROID_VERSION_CODE: ${{ steps.build_meta.outputs.version_code }}
+          ANDROID_VERSION_NAME: ${{ steps.build_meta.outputs.version_name }}
+        run: |
+          node -e '
+            const fs = require("node:fs");
+            const gradlePath = "android/app/build.gradle";
+            if (!fs.existsSync(gradlePath)) {
+              throw new Error("android/app/build.gradle not found");
+            }
+            const versionCode = Number.parseInt(process.env.ANDROID_VERSION_CODE || "1", 10);
+            if (!Number.isFinite(versionCode) || versionCode < 1) {
+              throw new Error("Invalid ANDROID_VERSION_CODE: " + process.env.ANDROID_VERSION_CODE);
+            }
+            const versionName = String(process.env.ANDROID_VERSION_NAME || ("1.0." + versionCode)).trim();
+
+            let content = fs.readFileSync(gradlePath, "utf8");
+
+            // 1. Update versionCode & versionName to monotonically increasing GitHub run_number
+            if (/versionCode\s+\S+/.test(content)) {
+              content = content.replace(/versionCode\s+\S+/, `versionCode ${versionCode}`);
+            } else {
+              content = content.replace(/defaultConfig\s*\{/, `defaultConfig {\n        versionCode ${versionCode}`);
+            }
+            if (/versionName\s+["\x27][^"\x27]*["\x27]/.test(content)) {
+              content = content.replace(/versionName\s+["\x27][^"\x27]*["\x27]/, `versionName "${versionName}"`);
+            } else {
+              content = content.replace(/defaultConfig\s*\{/, `defaultConfig {\n        versionName "${versionName}"`);
+            }
+
+            // 2. Inject fixed release signingConfigs block (reads credentials strictly from CI env vars)
+            const signingBlock = [
+              "    signingConfigs {",
+              "        release {",
+              "            storeFile file(\"familydeen.keystore\")",
+              "            storePassword System.getenv(\"KEYSTORE_PASSWORD\")",
+              "            keyAlias System.getenv(\"KEY_ALIAS\")",
+              "            keyPassword System.getenv(\"KEY_PASSWORD\")",
+              "        }",
+              "    }",
+            ].join("\n");
+
+            if (!/signingConfigs\s*\{/.test(content)) {
+              if (!/\bbuildTypes\s*\{/.test(content)) {
+                throw new Error("Could not find buildTypes block in android/app/build.gradle");
+              }
+              content = content.replace(/(\s*buildTypes\s*\{)/, `\n${signingBlock}\n$1`);
+            }
+
+            // 3. Configure release & debug buildTypes to share signingConfigs.release and keep R8 minify disabled for Capacitor reflection safety
+            const buildTypesBlock = [
+              "    buildTypes {",
+              "        debug {",
+              "            signingConfig signingConfigs.release",
+              "        }",
+              "        release {",
+              "            signingConfig signingConfigs.release",
+              "            minifyEnabled false",
+              "            proguardFiles getDefaultProguardFile(\x27proguard-android-optimize.txt\x27), \x27proguard-rules.pro\x27",
+              "        }",
+              "    }",
+            ].join("\n");
+
+            const btMatch = content.match(/\n?[ \t]*buildTypes\s*\{/);
+            if (!btMatch || btMatch.index === undefined) {
+              throw new Error("Could not locate buildTypes block start");
+            }
+            const startIdx = btMatch.index + (btMatch[0].startsWith("\n") ? 1 : 0);
+            const openBraceIdx = content.indexOf("{", startIdx);
+            let depth = 0;
+            let endIdx = -1;
+            for (let i = openBraceIdx; i < content.length; i++) {
+              if (content[i] === "{") depth++;
+              else if (content[i] === "}") {
+                depth--;
+                if (depth === 0) {
+                  endIdx = i;
+                  break;
+                }
+              }
+            }
+            if (endIdx === -1) {
+              throw new Error("Unbalanced braces inside buildTypes block");
+            }
+            content = content.slice(0, startIdx) + buildTypesBlock + content.slice(endIdx + 1);
+
+            fs.writeFileSync(gradlePath, content, "utf8");
+            console.log(`Updated ${gradlePath}: versionCode=${versionCode}, versionName="${versionName}", signingConfig=release`);
+          '
+
+      - name: Build Signed Release APK with Gradle
+        env:
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD || 'familydeen2026' }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS || 'familydeen' }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD || 'familydeen2026' }}
+        run: |
+          set -euo pipefail
           cd android
           chmod +x gradlew
-          ./gradlew assembleDebug
+          ./gradlew assembleRelease
           cd ..
-          cp android/app/build/outputs/apk/debug/app-debug.apk FamilyDeenChat.apk
+          APK_PATH="android/app/build/outputs/apk/release/app-release.apk"
+          if [ ! -f "${APK_PATH}" ]; then
+            echo "Expected signed APK not found at ${APK_PATH}" >&2
+            ls -la android/app/build/outputs/apk/release/ || true
+            exit 1
+          fi
+          cp -f "${APK_PATH}" FamilyDeenChat.apk
+          # Clean up temporary keystore files from workspace after signing
+          rm -f android/app/familydeen.keystore
+          rm -rf .signing
+          # Verify APK signature
+          APKSIGNER="$(find "${ANDROID_HOME:-/usr/local/lib/android/sdk}/build-tools" -name apksigner 2>/dev/null | sort -V | tail -n 1 || true)"
+          if [ -n "${APKSIGNER}" ]; then
+            "${APKSIGNER}" verify --print-certs FamilyDeenChat.apk
+          else
+            keytool -printcert -jarfile FamilyDeenChat.apk | grep -iE "Owner:|Issuer:|Valid from:|SHA-?256:|SHA-?1:" || true
+          fi
 
       - name: Upload FamilyDeenChat.apk Artifact
         uses: actions/upload-artifact@v4
