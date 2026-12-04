@@ -78,6 +78,11 @@ import {
 } from '../lib/chatBackup';
 import { ChatWallpaperId, getChatTheme } from '../lib/chatThemes';
 import { useBackHandler } from '../lib/backNavigation';
+import {
+  isNativeTtsAvailable,
+  speakNativeTts,
+  stopNativeTts,
+} from '../lib/capacitorBridge';
 import { Avatar } from './Avatar';
 import { VerificationVideoPlayer } from './VerificationVideoPlayer';
 
@@ -406,6 +411,9 @@ export const SafetyShieldModal: React.FC<SafetyShieldModalProps> = ({
     if (!isOpen || !currentUser?.id) {
       stopCallRingtonePreview();
       setTestingCallReadiness(false);
+      if (isNativeTtsAvailable()) {
+        void stopNativeTts();
+      }
       if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
         window.speechSynthesis.cancel();
       }
@@ -434,6 +442,9 @@ export const SafetyShieldModal: React.FC<SafetyShieldModalProps> = ({
     document.addEventListener('visibilitychange', handleVisibilityOrFocus);
     return () => {
       cancelled = true;
+      if (isNativeTtsAvailable()) {
+        void stopNativeTts();
+      }
       if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
         window.speechSynthesis.cancel();
       }
@@ -783,6 +794,29 @@ export const SafetyShieldModal: React.FC<SafetyShieldModalProps> = ({
   };
 
   const handleSpeakHindiReadiness = () => {
+    const guideText =
+      'Phone band hone par bhi call aane ke liye do aasan settings chalu karein. Pehla, Background Battery mein Allow ya Unrestricted chunein. Doosra, Pop on Screen aur Lock Screen chalu rakhein.';
+
+    if (isNativeTtsAvailable()) {
+      if (speakingHindiGuide) {
+        void stopNativeTts();
+        setSpeakingHindiGuide(false);
+        return;
+      }
+      setSpeakingHindiGuide(true);
+      void speakNativeTts({
+        text: guideText,
+        lang: 'hi-IN',
+        rate: 0.94,
+        keepAlive: true,
+        title: 'Call Readiness Guide',
+        subtitle: 'Hindi Voice Guide',
+      }).finally(() => {
+        setSpeakingHindiGuide(false);
+      });
+      return;
+    }
+
     if (
       typeof window === 'undefined' ||
       !('speechSynthesis' in window) ||
@@ -801,9 +835,7 @@ export const SafetyShieldModal: React.FC<SafetyShieldModalProps> = ({
     }
 
     window.speechSynthesis.cancel();
-    const utter = new SpeechSynthesisUtterance(
-      'Phone band hone par bhi call aane ke liye do aasan settings chalu karein. Pehla, Background Battery mein Allow ya Unrestricted chunein. Doosra, Pop on Screen aur Lock Screen chalu rakhein.'
-    );
+    const utter = new SpeechSynthesisUtterance(guideText);
     utter.lang = 'hi-IN';
     utter.rate = 0.94;
     utter.onend = () => setSpeakingHindiGuide(false);

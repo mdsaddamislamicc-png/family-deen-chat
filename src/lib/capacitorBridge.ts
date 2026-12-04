@@ -13,6 +13,31 @@ export interface NativeBackgroundSessionOptions {
   ringing?: boolean;
 }
 
+export interface NativePlaylistTrack {
+  type: 'audio' | 'pause' | 'tts';
+  url?: string;
+  fallbackUrl?: string;
+  text?: string;
+  lang?: string;
+  title: string;
+  subtitle: string;
+  ayahIndex: number;
+  ayahNumber: number;
+  step: 'arabic' | 'pausing_between' | 'hindi';
+  durationMs?: number;
+}
+
+export interface NativePlaylistStateEvent {
+  state: 'idle' | 'playing' | 'paused' | 'completed' | 'error';
+  queueIndex: number;
+  ayahIndex: number;
+  ayahNumber: number;
+  step: 'arabic' | 'pausing_between' | 'hindi';
+  surahNumber: number;
+  surahName?: string;
+  message?: string;
+}
+
 interface ScreenSecurityPluginInterface {
   enable(): Promise<void>;
   disable(): Promise<void>;
@@ -28,8 +53,56 @@ interface ScreenSecurityPluginInterface {
   }): Promise<{ saved?: boolean; uri?: string; location?: string }>;
 }
 
+interface NativeAudioPlayerPluginInterface {
+  playPlaylist(options: {
+    tracks?: NativePlaylistTrack[];
+    urls?: string[];
+    titles?: string[];
+    startIndex?: number;
+    surahNumber?: number;
+    surahName?: string;
+    loopMode?: 'off' | 'ayah' | 'surah';
+    playbackRate?: number;
+    solo?: boolean;
+  }): Promise<{ started?: boolean; count?: number }>;
+  pause(): Promise<void>;
+  resume(): Promise<void>;
+  stop(): Promise<void>;
+  next(): Promise<void>;
+  previous(): Promise<void>;
+  seekToAyah(options: { ayahIndex: number }): Promise<void>;
+  setPlaybackRate(options: { rate: number }): Promise<void>;
+  setLoopMode(options: { loopMode: 'off' | 'ayah' | 'surah' }): Promise<void>;
+  getPlaybackState(): Promise<NativePlaylistStateEvent>;
+  addListener(
+    eventName: 'playbackStateChanged',
+    listenerFunc: (state: NativePlaylistStateEvent) => void
+  ): Promise<{ remove: () => Promise<void> }>;
+}
+
+interface NativeTTSPluginInterface {
+  speak(options: {
+    text: string;
+    lang?: string;
+    rate?: number;
+    pitch?: number;
+    keepAlive?: boolean;
+    title?: string;
+    subtitle?: string;
+  }): Promise<{ completed?: boolean; aborted?: boolean }>;
+  stop(): Promise<void>;
+  isAvailable(): Promise<{
+    available?: boolean;
+    hindiAvailable?: boolean;
+    englishAvailable?: boolean;
+  }>;
+}
+
 const ScreenSecurity =
   registerPlugin<ScreenSecurityPluginInterface>('ScreenSecurity');
+const NativeAudioPlayer =
+  registerPlugin<NativeAudioPlayerPluginInterface>('NativeAudioPlayer');
+const NativeTTS = registerPlugin<NativeTTSPluginInterface>('NativeTTS');
 
 export function isNativeCapacitorPlatform(): boolean {
   try {
@@ -96,7 +169,7 @@ export function isNativeAndroidPushEnabled(): boolean {
 }
 
 export async function isNativeAndroidFirebaseReady(): Promise<boolean> {
-  if (!isNativeAndroidApk() || !isNativeAndroidPushEnabled()) {
+  if (!isNativeAndroidApk()) {
     return false;
   }
   if (!isCapacitorPluginAvailable('ScreenSecurity')) {
@@ -202,6 +275,189 @@ export async function setNativeBackgroundSession(
     await ScreenSecurity.setBackgroundSessionState(options);
   } catch {
     // Gracefully ignore when plugin method is unavailable on older native wrappers
+  }
+}
+
+/**
+ * Native Android Background Playlist Engine (MediaPlayer + MediaSession + TextToSpeech)
+ */
+export function isNativeAudioPlayerAvailable(): boolean {
+  return (
+    isNativeAndroidApk() && isCapacitorPluginAvailable('NativeAudioPlayer')
+  );
+}
+
+export async function playNativeAudioPlaylist(options: {
+  tracks?: NativePlaylistTrack[];
+  urls?: string[];
+  titles?: string[];
+  startIndex?: number;
+  surahNumber?: number;
+  surahName?: string;
+  loopMode?: 'off' | 'ayah' | 'surah';
+  playbackRate?: number;
+  solo?: boolean;
+}): Promise<boolean> {
+  if (!isNativeAudioPlayerAvailable()) return false;
+  try {
+    const res = await NativeAudioPlayer.playPlaylist(options);
+    return Boolean(res?.started);
+  } catch {
+    return false;
+  }
+}
+
+export async function pauseNativeAudioPlaylist(): Promise<void> {
+  if (!isNativeAudioPlayerAvailable()) return;
+  try {
+    await NativeAudioPlayer.pause();
+  } catch {
+    // ignore
+  }
+}
+
+export async function resumeNativeAudioPlaylist(): Promise<void> {
+  if (!isNativeAudioPlayerAvailable()) return;
+  try {
+    await NativeAudioPlayer.resume();
+  } catch {
+    // ignore
+  }
+}
+
+export async function stopNativeAudioPlaylist(): Promise<void> {
+  if (!isNativeAudioPlayerAvailable()) return;
+  try {
+    await NativeAudioPlayer.stop();
+  } catch {
+    // ignore
+  }
+}
+
+export async function nextNativeAudioTrack(): Promise<void> {
+  if (!isNativeAudioPlayerAvailable()) return;
+  try {
+    await NativeAudioPlayer.next();
+  } catch {
+    // ignore
+  }
+}
+
+export async function prevNativeAudioTrack(): Promise<void> {
+  if (!isNativeAudioPlayerAvailable()) return;
+  try {
+    await NativeAudioPlayer.previous();
+  } catch {
+    // ignore
+  }
+}
+
+export async function setNativeAudioSpeed(rate: number): Promise<void> {
+  if (!isNativeAudioPlayerAvailable()) return;
+  try {
+    await NativeAudioPlayer.setPlaybackRate({ rate });
+  } catch {
+    // ignore
+  }
+}
+
+export async function setNativeAudioLoopMode(
+  loopMode: 'off' | 'ayah' | 'surah'
+): Promise<void> {
+  if (!isNativeAudioPlayerAvailable()) return;
+  try {
+    await NativeAudioPlayer.setLoopMode({ loopMode });
+  } catch {
+    // ignore
+  }
+}
+
+export async function getNativeAudioPlaybackState(): Promise<NativePlaylistStateEvent | null> {
+  if (!isNativeAudioPlayerAvailable()) return null;
+  try {
+    return await NativeAudioPlayer.getPlaybackState();
+  } catch {
+    return null;
+  }
+}
+
+export async function subscribeNativeAudioPlaylistState(
+  listener: (state: NativePlaylistStateEvent) => void
+): Promise<() => void> {
+  if (!isNativeAudioPlayerAvailable()) return () => undefined;
+  try {
+    const handle = await NativeAudioPlayer.addListener(
+      'playbackStateChanged',
+      listener
+    );
+    return () => {
+      try {
+        void handle.remove().catch(() => undefined);
+      } catch {
+        // ignore
+      }
+    };
+  } catch {
+    return () => undefined;
+  }
+}
+
+/**
+ * Native Android Text-To-Speech Plugin (Hindi hi-IN + English fallback + Foreground KeepAlive)
+ */
+export function isNativeTtsAvailable(): boolean {
+  return isNativeCapacitorPlatform() && isCapacitorPluginAvailable('NativeTTS');
+}
+
+export async function speakNativeTts(options: {
+  text: string;
+  lang?: string;
+  rate?: number;
+  pitch?: number;
+  keepAlive?: boolean;
+  title?: string;
+  subtitle?: string;
+}): Promise<{ completed: boolean; aborted: boolean }> {
+  if (!isNativeTtsAvailable()) {
+    return { completed: false, aborted: false };
+  }
+  try {
+    const res = await NativeTTS.speak(options);
+    return {
+      completed: Boolean(res?.completed),
+      aborted: Boolean(res?.aborted),
+    };
+  } catch {
+    return { completed: false, aborted: false };
+  }
+}
+
+export async function stopNativeTts(): Promise<void> {
+  if (!isNativeTtsAvailable()) return;
+  try {
+    await NativeTTS.stop();
+  } catch {
+    // ignore
+  }
+}
+
+export async function checkNativeTtsAvailability(): Promise<{
+  available: boolean;
+  hindiAvailable: boolean;
+  englishAvailable: boolean;
+}> {
+  if (!isNativeTtsAvailable()) {
+    return { available: false, hindiAvailable: false, englishAvailable: false };
+  }
+  try {
+    const res = await NativeTTS.isAvailable();
+    return {
+      available: Boolean(res?.available),
+      hindiAvailable: Boolean(res?.hindiAvailable),
+      englishAvailable: Boolean(res?.englishAvailable),
+    };
+  } catch {
+    return { available: false, hindiAvailable: false, englishAvailable: false };
   }
 }
 
@@ -356,6 +612,23 @@ async function ensureNativeAndroidNotificationChannels(): Promise<void> {
   }
 }
 
+export async function getNativeAndroidPushPermissionStatus(): Promise<
+  'granted' | 'denied' | 'default' | 'unsupported'
+> {
+  const ready = await isNativeAndroidFirebaseReady();
+  if (!ready || !isCapacitorPluginAvailable('PushNotifications')) {
+    return 'unsupported';
+  }
+  try {
+    const status = await CapacitorPushNotifications.checkPermissions();
+    if (status.receive === 'granted') return 'granted';
+    if (status.receive === 'denied') return 'denied';
+    return 'default';
+  } catch {
+    return 'unsupported';
+  }
+}
+
 export async function registerNativeAndroidPushToken(): Promise<{
   permission: 'granted' | 'denied' | 'default';
   token: string | null;
@@ -363,19 +636,6 @@ export async function registerNativeAndroidPushToken(): Promise<{
   skipped?: boolean;
 }> {
   if (!isNativeAndroidApk()) {
-    return {
-      permission: 'default',
-      token: null,
-      error: null,
-      skipped: true,
-    };
-  }
-
-  // Strictly block any call to @capacitor/push-notifications unless explicitly enabled
-  // or google-services.json was compiled into the Android project.
-  // Calling PushNotifications.register() without google-services.json causes a fatal
-  // native Java IllegalStateException ("Default FirebaseApp is not initialized").
-  if (!isNativeAndroidPushEnabled()) {
     return {
       permission: 'default',
       token: null,
@@ -394,6 +654,8 @@ export async function registerNativeAndroidPushToken(): Promise<{
   }
 
   try {
+    // Strictly block any call to @capacitor/push-notifications unless FirebaseApp is
+    // actually initialized from google-services.json at runtime.
     const firebaseReady = await isNativeAndroidFirebaseReady();
     if (!firebaseReady) {
       return {

@@ -9,6 +9,7 @@ import {
 import {
   buildBackendApiUrl,
   isNativeAndroidApk,
+  isNativeAndroidFirebaseReady,
   isNativeAndroidPushEnabled,
   isWebPwaStandalone,
   registerNativeAndroidPushToken,
@@ -132,6 +133,13 @@ export type PushPermissionState =
 export function getPushPermissionState(): PushPermissionState {
   try {
     if (isNativeAndroidApk()) {
+      try {
+        if (window.localStorage.getItem('fdc_push_enabled') === 'true') {
+          return 'granted';
+        }
+      } catch {
+        // ignore
+      }
       return isNativeAndroidPushEnabled() ? 'default' : 'unsupported';
     }
     if (
@@ -324,14 +332,6 @@ export async function enablePushNotificationsForUser(
   userId: string
 ): Promise<EnablePushResult> {
   if (isNativeAndroidApk()) {
-    if (!isNativeAndroidPushEnabled()) {
-      return {
-        enabled: false,
-        permission: 'unsupported',
-        message:
-          'Native Android push notifications are disabled in this APK build (google-services.json not configured).',
-      };
-    }
     try {
       const nativeRes = await registerNativeAndroidPushToken();
       if (nativeRes.skipped) {
@@ -520,24 +520,34 @@ export async function syncExistingPushTokenIfGranted(
   userId: string
 ): Promise<void> {
   if (isNativeAndroidApk()) {
-    if (!isNativeAndroidPushEnabled()) {
-      return;
-    }
     try {
+      const firebaseReady = await isNativeAndroidFirebaseReady();
+      if (!firebaseReady) {
+        return;
+      }
       const nativeRes = await registerNativeAndroidPushToken();
       if (nativeRes.skipped) return;
       if (nativeRes.token) {
         await supersedeWebPushTokensForUser(userId);
         persistLocalFcmToken(nativeRes.token);
-        await supabase.from('user_push_tokens').upsert(
-          {
-            user_id: userId,
-            token: nativeRes.token,
-            device_platform: 'android-apk',
-            updated_at: new Date().toISOString(),
-          },
-          { onConflict: 'token' }
-        );
+        const { error: upsertErr } = await supabase
+          .from('user_push_tokens')
+          .upsert(
+            {
+              user_id: userId,
+              token: nativeRes.token,
+              device_platform: 'android-apk',
+              updated_at: new Date().toISOString(),
+            },
+            { onConflict: 'token' }
+          );
+        if (!upsertErr) {
+          try {
+            window.localStorage.setItem('fdc_push_enabled', 'true');
+          } catch {
+            // ignore
+          }
+        }
       }
     } catch {
       // Non-fatal native push skip
@@ -1183,7 +1193,8 @@ export async function testTokenAndSendSamplePush(params: {
   let upsertError: string | null = null;
 
   if (isNativeAndroidApk()) {
-    if (!isNativeAndroidPushEnabled()) {
+    const firebaseReady = await isNativeAndroidFirebaseReady();
+    if (!firebaseReady) {
       return {
         testedAt,
         ok: false,

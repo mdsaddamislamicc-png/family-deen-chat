@@ -28,7 +28,25 @@ import {
   X,
 } from 'lucide-react';
 import { useBackHandler } from '../lib/backNavigation';
-import { setNativeBackgroundSession } from '../lib/capacitorBridge';
+import {
+  getNativeAudioPlaybackState,
+  isNativeAudioPlayerAvailable,
+  isNativeTtsAvailable,
+  NativePlaylistStateEvent,
+  NativePlaylistTrack,
+  nextNativeAudioTrack,
+  pauseNativeAudioPlaylist,
+  playNativeAudioPlaylist,
+  prevNativeAudioTrack,
+  resumeNativeAudioPlaylist,
+  setNativeAudioLoopMode,
+  setNativeAudioSpeed,
+  setNativeBackgroundSession,
+  speakNativeTts,
+  stopNativeAudioPlaylist,
+  stopNativeTts,
+  subscribeNativeAudioPlaylistState,
+} from '../lib/capacitorBridge';
 import { formatBytesCompact } from '../lib/mediaOptimization';
 import {
   getSurahMetaByNumber,
@@ -290,6 +308,10 @@ export const QuranReaderModal: React.FC<QuranReaderModalProps> = ({
   const activeTrackCancelRef = useRef<(() => void) | null>(null);
   const wakeLockRef = useRef<WakeLockSentinelLike | null>(null);
   const playSessionIdRef = useRef<number>(0);
+  const nativePlaylistActiveRef = useRef<boolean>(false);
+  const nativePlaylistSoloRef = useRef<boolean>(false);
+  const activeAyahIndexRef = useRef<number>(activeAyahIndex);
+  activeAyahIndexRef.current = activeAyahIndex;
   const downloadAbortRef = useRef<AbortController | null>(null);
   const pendingJumpAyahRef = useRef<number | null>(
     initialPrefs.ayahNumber > 1 ? initialPrefs.ayahNumber : null
@@ -326,6 +348,9 @@ export const QuranReaderModal: React.FC<QuranReaderModalProps> = ({
   const stopTtsFallbackInfra = useCallback(() => {
     ttsUtteranceRef.current = null;
     stopKeepAliveAudio();
+    if (isNativeTtsAvailable()) {
+      void stopNativeTts();
+    }
     if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
       try {
         window.speechSynthesis.cancel();
@@ -373,6 +398,11 @@ export const QuranReaderModal: React.FC<QuranReaderModalProps> = ({
 
   const stopAllAudio = useCallback(() => {
     cancelActivePlaybackKeepFocus();
+    if (nativePlaylistActiveRef.current || isNativeAudioPlayerAvailable()) {
+      nativePlaylistActiveRef.current = false;
+      nativePlaylistSoloRef.current = false;
+      void stopNativeAudioPlaylist();
+    }
     if (audioRef.current) {
       audioRef.current.pause();
       audioRef.current.removeAttribute('src');
@@ -479,12 +509,21 @@ export const QuranReaderModal: React.FC<QuranReaderModalProps> = ({
     };
   }, [stopAllAudio]);
 
-  // Update playback rate live on active audio element (skip overriding silent keep-alive gap)
+  // Update playback rate & loop mode live on active audio element or native playlist service
   useEffect(() => {
     if (audioRef.current && playbackStatus !== 'pausing_between') {
       audioRef.current.playbackRate = playbackRate;
     }
+    if (nativePlaylistActiveRef.current) {
+      void setNativeAudioSpeed(playbackRate);
+    }
   }, [playbackRate, playbackStatus]);
+
+  useEffect(() => {
+    if (nativePlaylistActiveRef.current) {
+      void setNativeAudioLoopMode(loopMode);
+    }
+  }, [loopMode]);
 
   // Sync notification permission state whenever modal opens
   useEffect(() => {
@@ -847,69 +886,84 @@ export const QuranReaderModal: React.FC<QuranReaderModalProps> = ({
         result = await tryHtmlAudio(ayah.arabicAudioFallbackUrl);
       }
 
-      // Hindi graceful Web SpeechSynthesis fallback if MP3 proxy unreachable or returned non-200
+      // Hindi graceful Native Android TTS / Web SpeechSynthesis fallback if MP3 proxy unreachable
       if (
         result === 'error' &&
         lang === 'hi' &&
         ayah.hindiText.trim() &&
-        typeof window !== 'undefined' &&
-        'speechSynthesis' in window &&
         playSessionIdRef.current === sessionId
       ) {
-        result = await new Promise<'ended' | 'aborted' | 'error'>((resolve) => {
-          let settled = false;
-          const finishTts = (outcome: 'ended' | 'aborted' | 'error') => {
-            if (settled) return;
-            settled = true;
-            activeTrackCancelRef.current = null;
-            stopTtsFallbackInfra();
-            resolve(outcome);
-          };
-
-          activeTrackCancelRef.current = () => finishTts('aborted');
-
-          try {
-            // Start dedicated silent low-volume looping <audio> keep-alive while Web Speech speaks
-            const silentLoopUrl = getSilentLoopWavUrl();
-            if (silentLoopUrl) {
-              if (!keepAliveAudioRef.current) {
-                keepAliveAudioRef.current = new Audio(silentLoopUrl);
-                keepAliveAudioRef.current.preload = 'auto';
-                keepAliveAudioRef.current.setAttribute('playsinline', 'true');
-              } else if (keepAliveAudioRef.current.src !== silentLoopUrl) {
-                keepAliveAudioRef.current.src = silentLoopUrl;
-              }
-              keepAliveAudioRef.current.loop = true;
-              keepAliveAudioRef.current.muted = false;
-              keepAliveAudioRef.current.volume = 0.01;
-              void keepAliveAudioRef.current.play().catch(() => {});
-            }
-
-            window.speechSynthesis.cancel();
-            const utter = new SpeechSynthesisUtterance(ayah.hindiText);
-            utter.lang = 'hi-IN';
-            utter.rate = playbackRateRef.current;
-            ttsUtteranceRef.current = utter;
-
-            utter.onend = () =>
-              finishTts(
-                playSessionIdRef.current === sessionId ? 'ended' : 'aborted'
-              );
-            utter.onerror = (ev) => {
-              if (ev.error === 'interrupted' || ev.error === 'canceled') {
-                finishTts('aborted');
-                return;
-              }
-              finishTts(
-                playSessionIdRef.current === sessionId ? 'error' : 'aborted'
-              );
+        if (isNativeTtsAvailable()) {
+          const nativeRes = await speakNativeTts({
+            text: ayah.hindiText,
+            lang: 'hi-IN',
+            rate: playbackRateRef.current,
+            keepAlive: true,
+            title: `Al-Quran · Ayah ${ayah.numberInSurah}`,
+            subtitle: 'Hindi Translation Audio',
+          });
+          result =
+            nativeRes.aborted || playSessionIdRef.current !== sessionId
+              ? 'aborted'
+              : nativeRes.completed
+                ? 'ended'
+                : 'error';
+        } else if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+          result = await new Promise<'ended' | 'aborted' | 'error'>((resolve) => {
+            let settled = false;
+            const finishTts = (outcome: 'ended' | 'aborted' | 'error') => {
+              if (settled) return;
+              settled = true;
+              activeTrackCancelRef.current = null;
+              stopTtsFallbackInfra();
+              resolve(outcome);
             };
 
-            window.speechSynthesis.speak(utter);
-          } catch {
-            finishTts('error');
-          }
-        });
+            activeTrackCancelRef.current = () => finishTts('aborted');
+
+            try {
+              // Start dedicated silent low-volume looping <audio> keep-alive while Web Speech speaks
+              const silentLoopUrl = getSilentLoopWavUrl();
+              if (silentLoopUrl) {
+                if (!keepAliveAudioRef.current) {
+                  keepAliveAudioRef.current = new Audio(silentLoopUrl);
+                  keepAliveAudioRef.current.preload = 'auto';
+                  keepAliveAudioRef.current.setAttribute('playsinline', 'true');
+                } else if (keepAliveAudioRef.current.src !== silentLoopUrl) {
+                  keepAliveAudioRef.current.src = silentLoopUrl;
+                }
+                keepAliveAudioRef.current.loop = true;
+                keepAliveAudioRef.current.muted = false;
+                keepAliveAudioRef.current.volume = 0.01;
+                void keepAliveAudioRef.current.play().catch(() => {});
+              }
+
+              window.speechSynthesis.cancel();
+              const utter = new SpeechSynthesisUtterance(ayah.hindiText);
+              utter.lang = 'hi-IN';
+              utter.rate = playbackRateRef.current;
+              ttsUtteranceRef.current = utter;
+
+              utter.onend = () =>
+                finishTts(
+                  playSessionIdRef.current === sessionId ? 'ended' : 'aborted'
+                );
+              utter.onerror = (ev) => {
+                if (ev.error === 'interrupted' || ev.error === 'canceled') {
+                  finishTts('aborted');
+                  return;
+                }
+                finishTts(
+                  playSessionIdRef.current === sessionId ? 'error' : 'aborted'
+                );
+              };
+
+              window.speechSynthesis.speak(utter);
+            } catch {
+              finishTts('error');
+            }
+          });
+        }
       }
 
       return result;
@@ -987,7 +1041,54 @@ export const QuranReaderModal: React.FC<QuranReaderModalProps> = ({
     []
   );
 
-  // Continuous MP3-style sequence runner
+  const buildNativeSurahPlaylist = useCallback(
+    (data: QuranSurahData, mode: QuranPlaybackMode): NativePlaylistTrack[] => {
+      const tracks: NativePlaylistTrack[] = [];
+      const meta = data.meta;
+      data.ayahs.forEach((ayah, idx) => {
+        const title = `${meta.number}. ${meta.englishName} · Ayah ${ayah.numberInSurah}/${meta.numberOfAyahs}`;
+        if (mode === 'arabic' || mode === 'both') {
+          tracks.push({
+            type: 'audio',
+            url: ayah.arabicAudioUrl,
+            fallbackUrl: ayah.arabicAudioFallbackUrl,
+            title,
+            subtitle: 'Arabic Recitation · Mishary Alafasy',
+            ayahIndex: idx,
+            ayahNumber: ayah.numberInSurah,
+            step: 'arabic',
+          });
+        }
+        if (mode === 'both' && ayah.hindiText.trim()) {
+          tracks.push({
+            type: 'pause',
+            durationMs: BOTH_MODE_PAUSE_MS,
+            title,
+            subtitle: 'Pause 2.5s · Next: Hindi Translation',
+            ayahIndex: idx,
+            ayahNumber: ayah.numberInSurah,
+            step: 'pausing_between',
+          });
+        }
+        if ((mode === 'hindi' || mode === 'both') && ayah.hindiText.trim()) {
+          tracks.push({
+            type: 'tts',
+            text: ayah.hindiText.trim(),
+            lang: 'hi-IN',
+            title,
+            subtitle: 'Hindi Translation Audio',
+            ayahIndex: idx,
+            ayahNumber: ayah.numberInSurah,
+            step: 'hindi',
+          });
+        }
+      });
+      return tracks;
+    },
+    []
+  );
+
+  // Continuous MP3-style sequence runner (Native Playlist Queue on Android APK + WebAudio fallback)
   const runContinuousAyah = useCallback(
     async (
       index: number,
@@ -1002,15 +1103,57 @@ export const QuranReaderModal: React.FC<QuranReaderModalProps> = ({
 
       // Keep active <audio> session & OS audio focus alive across ayah transitions
       cancelActivePlaybackKeepFocus();
-      const sessionId = ++playSessionIdRef.current;
       const mode = overrideMode ?? playbackModeRef.current;
       const ayah = data.ayahs[index];
       const surahNum = data.meta.number;
 
+      setActiveSoloTrack(null);
       setActiveAyahIndex(index);
       if (autoScrollRef.current) {
         scrollToAyahNumber(ayah.numberInSurah);
       }
+
+      // On native Android APK, hand the entire Surah playlist to KeepAliveForegroundService
+      // so MediaPlayer.OnCompletionListener & native TTS advance continuously even when locked!
+      if (isNativeAudioPlayerAvailable()) {
+        const tracks = buildNativeSurahPlaylist(data, mode);
+        if (tracks.length > 0) {
+          let startIdx = tracks.findIndex((t) =>
+            startStep === 'hindi'
+              ? t.ayahIndex === index && t.step === 'hindi'
+              : t.ayahIndex === index
+          );
+          if (startIdx < 0) startIdx = 0;
+
+          const startTrack = tracks[startIdx];
+          nativePlaylistActiveRef.current = true;
+          nativePlaylistSoloRef.current = false;
+          setPausedStep(startTrack.step === 'hindi' ? 'hindi' : 'arabic');
+          setPlaybackStatus(
+            startTrack.step === 'hindi'
+              ? 'playing_hindi'
+              : startTrack.step === 'pausing_between'
+                ? 'pausing_between'
+                : 'playing_arabic'
+          );
+
+          const started = await playNativeAudioPlaylist({
+            tracks,
+            startIndex: startIdx,
+            surahNumber: data.meta.number,
+            surahName: data.meta.englishName,
+            loopMode: loopModeRef.current,
+            playbackRate: playbackRateRef.current,
+            solo: false,
+          });
+          if (started) {
+            return;
+          }
+          nativePlaylistActiveRef.current = false;
+        }
+      }
+
+      const sessionId = ++playSessionIdRef.current;
 
       const shouldPlayArabic =
         mode === 'arabic' || (mode === 'both' && startStep !== 'hindi');
@@ -1095,6 +1238,7 @@ export const QuranReaderModal: React.FC<QuranReaderModalProps> = ({
       }
     },
     [
+      buildNativeSurahPlaylist,
       cancelActivePlaybackKeepFocus,
       onNotifyToast,
       playSilentGapKeepAlive,
@@ -1133,7 +1277,6 @@ export const QuranReaderModal: React.FC<QuranReaderModalProps> = ({
       }
 
       cancelActivePlaybackKeepFocus();
-      const sessionId = ++playSessionIdRef.current;
       const ayah = data.ayahs[index];
       setActiveAyahIndex(index);
       setActiveSoloTrack(track);
@@ -1143,6 +1286,55 @@ export const QuranReaderModal: React.FC<QuranReaderModalProps> = ({
         scrollToAyahNumber(ayah.numberInSurah);
       }
 
+      if (isNativeAudioPlayerAvailable()) {
+        if (track === 'hi' && !ayah.hindiText.trim()) {
+          onNotifyToast?.('Hindi translation unavailable for this verse.');
+          stopAllAudio();
+          return;
+        }
+        const meta = data.meta;
+        const singleTrack: NativePlaylistTrack =
+          track === 'ar'
+            ? {
+                type: 'audio',
+                url: ayah.arabicAudioUrl,
+                fallbackUrl: ayah.arabicAudioFallbackUrl,
+                title: `${meta.number}. ${meta.englishName} · Ayah ${ayah.numberInSurah}/${meta.numberOfAyahs}`,
+                subtitle: 'Arabic Recitation · Mishary Alafasy',
+                ayahIndex: index,
+                ayahNumber: ayah.numberInSurah,
+                step: 'arabic',
+              }
+            : {
+                type: 'tts',
+                text: ayah.hindiText.trim(),
+                lang: 'hi-IN',
+                title: `${meta.number}. ${meta.englishName} · Ayah ${ayah.numberInSurah}/${meta.numberOfAyahs}`,
+                subtitle: 'Hindi Translation Audio',
+                ayahIndex: index,
+                ayahNumber: ayah.numberInSurah,
+                step: 'hindi',
+              };
+
+        nativePlaylistActiveRef.current = true;
+        nativePlaylistSoloRef.current = true;
+        const started = await playNativeAudioPlaylist({
+          tracks: [singleTrack],
+          startIndex: 0,
+          surahNumber: meta.number,
+          surahName: meta.englishName,
+          loopMode: 'off',
+          playbackRate: playbackRateRef.current,
+          solo: true,
+        });
+        if (started) {
+          return;
+        }
+        nativePlaylistActiveRef.current = false;
+        nativePlaylistSoloRef.current = false;
+      }
+
+      const sessionId = ++playSessionIdRef.current;
       const res = await playSingleAudioTrack(ayah, track, sessionId);
       if (playSessionIdRef.current !== sessionId) return;
       if (res === 'error') {
@@ -1176,6 +1368,12 @@ export const QuranReaderModal: React.FC<QuranReaderModalProps> = ({
     ) {
       const resumeStep =
         playbackStatus === 'playing_arabic' ? 'arabic' : 'hindi';
+      if (isNativeAudioPlayerAvailable() && nativePlaylistActiveRef.current) {
+        void pauseNativeAudioPlaylist();
+        setPausedStep(resumeStep);
+        setPlaybackStatus('paused');
+        return;
+      }
       stopAllAudio();
       setPausedStep(resumeStep);
       setPlaybackStatus('paused');
@@ -1183,6 +1381,13 @@ export const QuranReaderModal: React.FC<QuranReaderModalProps> = ({
     }
 
     if (playbackStatus === 'paused') {
+      if (isNativeAudioPlayerAvailable() && nativePlaylistActiveRef.current) {
+        void resumeNativeAudioPlaylist();
+        setPlaybackStatus(
+          pausedStep === 'hindi' ? 'playing_hindi' : 'playing_arabic'
+        );
+        return;
+      }
       void runContinuousAyah(activeAyahIndex, pausedStep);
       return;
     }
@@ -1219,6 +1424,14 @@ export const QuranReaderModal: React.FC<QuranReaderModalProps> = ({
       playbackStatus === 'pausing_between' ||
       playbackStatus === 'playing_hindi';
     if (wasPlaying) {
+      if (
+        isNativeAudioPlayerAvailable() &&
+        nativePlaylistActiveRef.current &&
+        !nativePlaylistSoloRef.current
+      ) {
+        void prevNativeAudioTrack();
+        return;
+      }
       void runContinuousAyah(prevIdx, 'auto');
     } else {
       stopAllAudio();
@@ -1243,6 +1456,14 @@ export const QuranReaderModal: React.FC<QuranReaderModalProps> = ({
       playbackStatus === 'pausing_between' ||
       playbackStatus === 'playing_hindi';
     if (wasPlaying) {
+      if (
+        isNativeAudioPlayerAvailable() &&
+        nativePlaylistActiveRef.current &&
+        !nativePlaylistSoloRef.current
+      ) {
+        void nextNativeAudioTrack();
+        return;
+      }
       void runContinuousAyah(nextIdx, 'auto');
     } else {
       stopAllAudio();
@@ -1513,8 +1734,11 @@ export const QuranReaderModal: React.FC<QuranReaderModalProps> = ({
     stop: stopAllAudio,
   };
 
-  // Media Session API: lock-screen artwork, metadata, playback state & hardware controls
+  // Media Session API: lock-screen artwork, metadata, playback state & hardware controls (Web/PWA only; APK uses Native MediaSession)
   useEffect(() => {
+    if (isNativeAudioPlayerAvailable()) {
+      return;
+    }
     if (
       typeof navigator === 'undefined' ||
       !('mediaSession' in navigator) ||
@@ -1686,8 +1910,105 @@ export const QuranReaderModal: React.FC<QuranReaderModalProps> = ({
     };
   }, [isOpen, playbackStatus]);
 
-  // Native Android Foreground Service + Partial WakeLock + AudioFocus for screen-off Quran audio
+  // Sync Native Android Playlist Service state back to React UI (live & upon unlocking phone)
   useEffect(() => {
+    if (!isOpen || !isNativeAudioPlayerAvailable()) return;
+
+    const applyNativeState = (ev: NativePlaylistStateEvent | null) => {
+      if (!ev || !nativePlaylistActiveRef.current) return;
+      if (
+        typeof ev.surahNumber === 'number' &&
+        ev.surahNumber !== selectedSurahNum
+      ) {
+        return;
+      }
+
+      if (ev.state === 'playing') {
+        const nextIdx = Math.max(0, ev.ayahIndex ?? 0);
+        if (nextIdx !== activeAyahIndexRef.current) {
+          setActiveAyahIndex(nextIdx);
+          if (autoScrollRef.current && ev.ayahNumber) {
+            scrollToAyahNumber(ev.ayahNumber);
+          }
+        }
+        setPausedStep(ev.step === 'hindi' ? 'hindi' : 'arabic');
+        setPlaybackStatus(
+          ev.step === 'hindi'
+            ? 'playing_hindi'
+            : ev.step === 'pausing_between'
+              ? 'pausing_between'
+              : 'playing_arabic'
+        );
+      } else if (ev.state === 'paused') {
+        setActiveAyahIndex(Math.max(0, ev.ayahIndex ?? 0));
+        setPausedStep(ev.step === 'hindi' ? 'hindi' : 'arabic');
+        setPlaybackStatus('paused');
+      } else if (ev.state === 'completed') {
+        const wasSolo = nativePlaylistSoloRef.current;
+        nativePlaylistActiveRef.current = false;
+        nativePlaylistSoloRef.current = false;
+        setActiveSoloTrack(null);
+        setPlaybackStatus('idle');
+        if (!wasSolo) {
+          const completedName =
+            surahDataRef.current?.meta.englishName ||
+            ev.surahName ||
+            'Surah';
+          onNotifyToast?.(`Completed Surah ${completedName}.`);
+        }
+      } else if (ev.state === 'idle') {
+        nativePlaylistActiveRef.current = false;
+        nativePlaylistSoloRef.current = false;
+        setActiveSoloTrack(null);
+        setPlaybackStatus('idle');
+      } else if (ev.state === 'error') {
+        nativePlaylistActiveRef.current = false;
+        nativePlaylistSoloRef.current = false;
+        setActiveSoloTrack(null);
+        setPlaybackStatus('idle');
+        onNotifyToast?.(ev.message || 'Audio could not play right now.');
+      }
+    };
+
+    let cleanupSub: () => void = () => undefined;
+    let cancelled = false;
+
+    void subscribeNativeAudioPlaylistState((ev) => {
+      if (!cancelled) applyNativeState(ev);
+    }).then((cleanup) => {
+      if (cancelled) {
+        cleanup();
+      } else {
+        cleanupSub = cleanup;
+      }
+    });
+
+    const handleResumeSync = () => {
+      if (
+        document.visibilityState === 'visible' &&
+        nativePlaylistActiveRef.current
+      ) {
+        void getNativeAudioPlaybackState().then((st) => {
+          if (!cancelled) applyNativeState(st);
+        });
+      }
+    };
+    document.addEventListener('visibilitychange', handleResumeSync);
+
+    return () => {
+      cancelled = true;
+      document.removeEventListener('visibilitychange', handleResumeSync);
+      cleanupSub();
+    };
+  }, [isOpen, onNotifyToast, scrollToAyahNumber, selectedSurahNum]);
+
+  // Native Android Foreground Service + Partial WakeLock + AudioFocus for non-playlist fallback
+  useEffect(() => {
+    if (isNativeAudioPlayerAvailable()) {
+      // NativeAudioPlayer manages KeepAliveForegroundService & rich media notification directly
+      return;
+    }
+
     const isPlaying =
       isOpen &&
       (playbackStatus === 'playing_arabic' ||

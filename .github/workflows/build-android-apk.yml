@@ -16,6 +16,20 @@ jobs:
       - name: Checkout Repository
         uses: actions/checkout@v4
 
+      - name: Prepare Firebase google-services.json (if provided via root or Secret)
+        env:
+          GOOGLE_SERVICES_JSON: ${{ secrets.GOOGLE_SERVICES_JSON }}
+        run: |
+          if [ -n "$GOOGLE_SERVICES_JSON" ]; then
+            printf '%s' "$GOOGLE_SERVICES_JSON" > google-services.json
+            echo "Wrote google-services.json from repository secret GOOGLE_SERVICES_JSON."
+          fi
+          if [ -f "google-services.json" ]; then
+            echo "google-services.json detected in repository root."
+          else
+            echo "google-services.json not found in repository root — APK will build safely without native Firebase initialization."
+          fi
+
       - name: Set up Node.js 24 (Capacitor 8)
         uses: actions/setup-node@v4
         with:
@@ -46,14 +60,18 @@ jobs:
           VITE_ENABLE_NATIVE_PUSH: ${{ secrets.VITE_ENABLE_NATIVE_PUSH }}
         run: npm run build
 
-      - name: Add Android Platform & Sync Capacitor
+      - name: Add Android Platform, Copy google-services.json & Sync Capacitor
         run: |
           if [ ! -d "android" ]; then
             npx cap add android
           fi
+          if [ -f "google-services.json" ]; then
+            cp -f google-services.json android/app/google-services.json
+            echo "Copied root google-services.json to android/app/google-services.json before cap sync."
+          fi
           npx cap sync android
 
-      - name: Configure Native Permissions, FLAG_SECURE & ScreenSecurity Plugin
+      - name: Configure Native Permissions, Playlist Service, NativeTTS & Push Setup
         run: node scripts/configure-android-native.mjs
 
       - name: Build Debug APK with Gradle
@@ -70,5 +88,3 @@ jobs:
           name: FamilyDeenChat.apk
           path: FamilyDeenChat.apk
           retention-days: 30
-          
-

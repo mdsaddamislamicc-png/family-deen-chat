@@ -58,34 +58,268 @@ import android.content.pm.ServiceInfo;
 import android.media.AudioAttributes;
 import android.media.AudioFocusRequest;
 import android.media.AudioManager;
+import android.media.MediaMetadata;
+import android.media.MediaPlayer;
+import android.media.PlaybackParams;
+import android.media.session.MediaSession;
+import android.media.session.PlaybackState;
 import android.net.wifi.WifiManager;
 import android.os.Build;
+import android.os.Bundle;
+import android.os.Handler;
 import android.os.IBinder;
+import android.os.Looper;
 import android.os.PowerManager;
+import android.speech.tts.TextToSpeech;
+import android.speech.tts.UtteranceProgressListener;
 import androidx.annotation.Nullable;
 import androidx.core.app.NotificationCompat;
 import androidx.core.content.ContextCompat;
+import java.io.BufferedReader;
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.FileOutputStream;
+import java.io.InputStreamReader;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Locale;
+import org.json.JSONArray;
+import org.json.JSONObject;
 
 public class KeepAliveForegroundService extends Service {
     public static final String ACTION_START_OR_UPDATE = "${APP_PACKAGE}.ACTION_KEEP_ALIVE_START";
     public static final String ACTION_STOP = "${APP_PACKAGE}.ACTION_KEEP_ALIVE_STOP";
+    public static final String ACTION_START_TTS_KEEPALIVE = "${APP_PACKAGE}.ACTION_START_TTS_KEEPALIVE";
+    public static final String ACTION_STOP_TTS_KEEPALIVE = "${APP_PACKAGE}.ACTION_STOP_TTS_KEEPALIVE";
+
+    public static final String ACTION_PLAY_PLAYLIST = "${APP_PACKAGE}.ACTION_PLAY_PLAYLIST";
+    public static final String ACTION_PAUSE_PLAYLIST = "${APP_PACKAGE}.ACTION_PAUSE_PLAYLIST";
+    public static final String ACTION_RESUME_PLAYLIST = "${APP_PACKAGE}.ACTION_RESUME_PLAYLIST";
+    public static final String ACTION_STOP_PLAYLIST = "${APP_PACKAGE}.ACTION_STOP_PLAYLIST";
+    public static final String ACTION_NEXT_TRACK = "${APP_PACKAGE}.ACTION_NEXT_TRACK";
+    public static final String ACTION_PREV_TRACK = "${APP_PACKAGE}.ACTION_PREV_TRACK";
+    public static final String ACTION_SEEK_AYAH = "${APP_PACKAGE}.ACTION_SEEK_AYAH";
+    public static final String ACTION_SET_SPEED = "${APP_PACKAGE}.ACTION_SET_SPEED";
+    public static final String ACTION_SET_LOOP = "${APP_PACKAGE}.ACTION_SET_LOOP";
+    public static final String ACTION_TOGGLE_PLAY_PAUSE = "${APP_PACKAGE}.ACTION_TOGGLE_PLAY_PAUSE";
 
     public static final String EXTRA_MODE = "mode";
     public static final String EXTRA_TITLE = "title";
     public static final String EXTRA_SUBTITLE = "subtitle";
     public static final String EXTRA_CALL_TYPE = "callType";
     public static final String EXTRA_RINGING = "ringing";
+    public static final String EXTRA_AYAH_INDEX = "ayahIndex";
+    public static final String EXTRA_RATE = "rate";
+    public static final String EXTRA_LOOP_MODE = "loopMode";
 
     private static final String CHANNEL_ID = "family_deen_background_session";
     private static final int NOTIFICATION_ID = 41088;
+    private static final String PLAYLIST_CACHE_FILE = "quran_playlist_queue.json";
 
+    public interface PlaylistStateListener {
+        void onStateChanged(JSONObject state);
+    }
+
+    public static class PlaylistTrack {
+        public String type = "audio"; // "audio" | "pause" | "tts"
+        public String url = "";
+        public String fallbackUrl = "";
+        public String text = "";
+        public String lang = "hi-IN";
+        public String title = "Al-Quran";
+        public String subtitle = "";
+        public int ayahIndex = 0;
+        public int ayahNumber = 1;
+        public String step = "arabic"; // "arabic" | "pausing_between" | "hindi"
+        public long durationMs = 2500L;
+    }
+
+    private static final Object QUEUE_LOCK = new Object();
+    private static List<PlaylistTrack> sharedTracks = new ArrayList<>();
+    private static int sharedStartIndex = 0;
+    private static int sharedSurahNumber = 1;
+    private static String sharedSurahName = "Al-Quran";
+    private static String sharedLoopMode = "off";
+    private static float sharedPlaybackRate = 1.0f;
+    private static boolean sharedSoloMode = false;
+    private static JSONObject lastEmittedState = new JSONObject();
+    private static volatile PlaylistStateListener stateListener = null;
+
+    static {
+        try {
+            lastEmittedState.put("state", "idle");
+            lastEmittedState.put("queueIndex", 0);
+            lastEmittedState.put("ayahIndex", 0);
+            lastEmittedState.put("ayahNumber", 1);
+            lastEmittedState.put("step", "arabic");
+            lastEmittedState.put("surahNumber", 1);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    public static void setPlaylistStateListener(@Nullable PlaylistStateListener listener) {
+        stateListener = listener;
+    }
+
+    public static JSONObject getLastPlaylistState() {
+        synchronized (QUEUE_LOCK) {
+            try {
+                return new JSONObject(lastEmittedState.toString());
+            } catch (Throwable ignored) {
+                return new JSONObject();
+            }
+        }
+    }
+
+    public static void setPendingPlaylist(
+        @Nullable Context ctx,
+        List<PlaylistTrack> tracks,
+        int startIndex,
+        int surahNumber,
+        String surahName,
+        String loopMode,
+        float playbackRate,
+        boolean soloMode
+    ) {
+        synchronized (QUEUE_LOCK) {
+            sharedTracks = new ArrayList<>(tracks);
+            sharedStartIndex = Math.max(0, Math.min(startIndex, Math.max(0, tracks.size() - 1)));
+            sharedSurahNumber = surahNumber;
+            sharedSurahName = surahName != null && !surahName.isEmpty() ? surahName : "Al-Quran";
+            sharedLoopMode = loopMode != null ? loopMode : "off";
+            sharedPlaybackRate = playbackRate > 0f ? playbackRate : 1.0f;
+            sharedSoloMode = soloMode;
+        }
+        if (ctx != null) {
+            persistQueueToDisk(ctx, tracks, sharedStartIndex, sharedSurahNumber, sharedSurahName, sharedLoopMode, sharedPlaybackRate, sharedSoloMode);
+        }
+    }
+
+    private static void persistQueueToDisk(
+        Context ctx,
+        List<PlaylistTrack> tracks,
+        int startIndex,
+        int surahNumber,
+        String surahName,
+        String loopMode,
+        float playbackRate,
+        boolean soloMode
+    ) {
+        try {
+            JSONObject root = new JSONObject();
+            root.put("startIndex", startIndex);
+            root.put("surahNumber", surahNumber);
+            root.put("surahName", surahName);
+            root.put("loopMode", loopMode);
+            root.put("playbackRate", playbackRate);
+            root.put("soloMode", soloMode);
+            JSONArray arr = new JSONArray();
+            for (PlaylistTrack t : tracks) {
+                JSONObject obj = new JSONObject();
+                obj.put("type", t.type);
+                obj.put("url", t.url);
+                obj.put("fallbackUrl", t.fallbackUrl);
+                obj.put("text", t.text);
+                obj.put("lang", t.lang);
+                obj.put("title", t.title);
+                obj.put("subtitle", t.subtitle);
+                obj.put("ayahIndex", t.ayahIndex);
+                obj.put("ayahNumber", t.ayahNumber);
+                obj.put("step", t.step);
+                obj.put("durationMs", t.durationMs);
+                arr.put(obj);
+            }
+            root.put("tracks", arr);
+            File file = new File(ctx.getCacheDir(), PLAYLIST_CACHE_FILE);
+            try (FileOutputStream fos = new FileOutputStream(file)) {
+                fos.write(root.toString().getBytes(StandardCharsets.UTF_8));
+                fos.flush();
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private static void loadQueueFromDiskIfEmpty(Context ctx) {
+        synchronized (QUEUE_LOCK) {
+            if (!sharedTracks.isEmpty() || ctx == null) return;
+            try {
+                File file = new File(ctx.getCacheDir(), PLAYLIST_CACHE_FILE);
+                if (!file.exists()) return;
+                StringBuilder sb = new StringBuilder();
+                try (BufferedReader br = new BufferedReader(new InputStreamReader(new FileInputStream(file), StandardCharsets.UTF_8))) {
+                    String line;
+                    while ((line = br.readLine()) != null) {
+                        sb.append(line);
+                    }
+                }
+                JSONObject root = new JSONObject(sb.toString());
+                JSONArray arr = root.optJSONArray("tracks");
+                if (arr == null || arr.length() == 0) return;
+                List<PlaylistTrack> loaded = new ArrayList<>(arr.length());
+                for (int i = 0; i < arr.length(); i++) {
+                    JSONObject obj = arr.optJSONObject(i);
+                    if (obj == null) continue;
+                    PlaylistTrack t = new PlaylistTrack();
+                    t.type = obj.optString("type", "audio");
+                    t.url = obj.optString("url", "");
+                    t.fallbackUrl = obj.optString("fallbackUrl", "");
+                    t.text = obj.optString("text", "");
+                    t.lang = obj.optString("lang", "hi-IN");
+                    t.title = obj.optString("title", "Al-Quran");
+                    t.subtitle = obj.optString("subtitle", "");
+                    t.ayahIndex = obj.optInt("ayahIndex", 0);
+                    t.ayahNumber = obj.optInt("ayahNumber", 1);
+                    t.step = obj.optString("step", "arabic");
+                    t.durationMs = obj.optLong("durationMs", 2500L);
+                    loaded.add(t);
+                }
+                sharedTracks = loaded;
+                sharedStartIndex = root.optInt("startIndex", 0);
+                sharedSurahNumber = root.optInt("surahNumber", 1);
+                sharedSurahName = root.optString("surahName", "Al-Quran");
+                sharedLoopMode = root.optString("loopMode", "off");
+                sharedPlaybackRate = (float) root.optDouble("playbackRate", 1.0);
+                sharedSoloMode = root.optBoolean("soloMode", false);
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
+    private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private PowerManager.WakeLock partialWakeLock;
     private WifiManager.WifiLock wifiLock;
     private AudioManager audioManager;
     private AudioFocusRequest audioFocusRequest;
     private boolean hasAudioFocus = false;
+
+    private MediaPlayer mediaPlayer;
+    private boolean mediaPlayerPrepared = false;
+    private MediaSession mediaSession;
+    private TextToSpeech ttsEngine;
+    private boolean ttsInitializing = false;
+    private boolean ttsReady = false;
+    private long pendingTtsTrackToken = -1L;
+    private String activeTtsFinalUtteranceId = "";
+    private Runnable pauseAdvanceRunnable = null;
+
+    private List<PlaylistTrack> activeTracks = new ArrayList<>();
+    private int currentIndex = 0;
+    private int surahNumber = 1;
+    private String surahName = "Al-Quran";
+    private String loopMode = "off";
+    private float playbackRate = 1.0f;
+    private boolean soloMode = false;
+
+    private boolean playlistActive = false;
+    private boolean playlistPaused = false;
+    private boolean manualSessionActive = false;
+    private boolean ttsKeepAliveActive = false;
+    private long activeTrackToken = 0L;
+    private boolean usedFallbackForTrack = false;
+
     private final AudioManager.OnAudioFocusChangeListener focusChangeListener = focusChange -> {
-        // Maintain graceful playback/call continuity without abrupt drops
+        // Keep background continuity resilient during temporary focus ducks
     };
 
     @Override
@@ -93,17 +327,160 @@ public class KeepAliveForegroundService extends Service {
         super.onCreate();
         createNotificationChannel();
         audioManager = (AudioManager) getSystemService(Context.AUDIO_SERVICE);
+        setupMediaSession();
     }
 
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
-        if (intent != null && ACTION_STOP.equals(intent.getAction())) {
-            releaseLocksAndAudioFocus();
-            stopForegroundCompat();
-            stopSelf();
+        String action = intent != null && intent.getAction() != null
+            ? intent.getAction()
+            : ACTION_START_OR_UPDATE;
+
+        if (ACTION_STOP.equals(action)) {
+            manualSessionActive = false;
+            if (!playlistActive && !ttsKeepAliveActive) {
+                releaseLocksAndAudioFocus();
+                stopForegroundCompat();
+                stopSelf();
+                return START_NOT_STICKY;
+            }
+            return START_STICKY;
+        }
+
+        if (ACTION_START_TTS_KEEPALIVE.equals(action)) {
+            ttsKeepAliveActive = true;
+            String title = intent != null && intent.getStringExtra(EXTRA_TITLE) != null
+                ? intent.getStringExtra(EXTRA_TITLE)
+                : "Family Deen Audio";
+            String subtitle = intent != null && intent.getStringExtra(EXTRA_SUBTITLE) != null
+                ? intent.getStringExtra(EXTRA_SUBTITLE)
+                : "Speaking Hindi translation...";
+            acquireLocks();
+            configureAudioFocus("media", false);
+            if (!playlistActive && !manualSessionActive) {
+                Notification notif = buildOngoingNotification("media", title, subtitle, false, false);
+                startForegroundCompat(notif, "media", "voice");
+            }
+            return START_STICKY;
+        }
+
+        if (ACTION_STOP_TTS_KEEPALIVE.equals(action)) {
+            ttsKeepAliveActive = false;
+            if (!playlistActive && !manualSessionActive) {
+                releaseLocksAndAudioFocus();
+                stopForegroundCompat();
+                stopSelf();
+                return START_NOT_STICKY;
+            }
+            return START_STICKY;
+        }
+
+        if (ACTION_PLAY_PLAYLIST.equals(action)) {
+            loadQueueFromDiskIfEmpty(getApplicationContext());
+            synchronized (QUEUE_LOCK) {
+                activeTracks = new ArrayList<>(sharedTracks);
+                currentIndex = Math.max(0, Math.min(sharedStartIndex, Math.max(0, activeTracks.size() - 1)));
+                surahNumber = sharedSurahNumber;
+                surahName = sharedSurahName;
+                loopMode = sharedLoopMode;
+                playbackRate = sharedPlaybackRate;
+                soloMode = sharedSoloMode;
+            }
+            if (activeTracks.isEmpty()) {
+                stopPlaylistAndMaybeService("idle", "No playlist tracks queued");
+                return START_NOT_STICKY;
+            }
+            playlistActive = true;
+            playlistPaused = false;
+            acquireLocks();
+            configureAudioFocus("media", false);
+            for (PlaylistTrack t : activeTracks) {
+                if ("tts".equals(t.type) || "hindi".equals(t.step)) {
+                    ensureTtsInitialized();
+                    break;
+                }
+            }
+            playTrackAtIndex(currentIndex);
+            return START_STICKY;
+        }
+
+        if (ACTION_PAUSE_PLAYLIST.equals(action)) {
+            if (playlistActive && !playlistPaused) {
+                pausePlaylistInternal();
+            }
+            return START_STICKY;
+        }
+
+        if (ACTION_RESUME_PLAYLIST.equals(action)) {
+            if (playlistActive && playlistPaused) {
+                resumePlaylistInternal();
+            }
+            return START_STICKY;
+        }
+
+        if (ACTION_TOGGLE_PLAY_PAUSE.equals(action)) {
+            if (playlistActive) {
+                if (playlistPaused) {
+                    resumePlaylistInternal();
+                } else {
+                    pausePlaylistInternal();
+                }
+            }
+            return START_STICKY;
+        }
+
+        if (ACTION_STOP_PLAYLIST.equals(action)) {
+            stopPlaylistAndMaybeService("idle", null);
             return START_NOT_STICKY;
         }
 
+        if (ACTION_NEXT_TRACK.equals(action)) {
+            if (playlistActive && !activeTracks.isEmpty()) {
+                jumpByAyahDelta(1);
+            }
+            return START_STICKY;
+        }
+
+        if (ACTION_PREV_TRACK.equals(action)) {
+            if (playlistActive && !activeTracks.isEmpty()) {
+                jumpByAyahDelta(-1);
+            }
+            return START_STICKY;
+        }
+
+        if (ACTION_SEEK_AYAH.equals(action)) {
+            if (playlistActive && !activeTracks.isEmpty() && intent != null) {
+                int targetAyahIndex = intent.getIntExtra(EXTRA_AYAH_INDEX, 0);
+                seekToAyahIndex(targetAyahIndex);
+            }
+            return START_STICKY;
+        }
+
+        if (ACTION_SET_SPEED.equals(action) && intent != null) {
+            float nextRate = intent.getFloatExtra(EXTRA_RATE, 1.0f);
+            if (nextRate > 0.4f && nextRate <= 2.5f) {
+                playbackRate = nextRate;
+                synchronized (QUEUE_LOCK) {
+                    sharedPlaybackRate = nextRate;
+                }
+                applyLiveMediaPlayerSpeed();
+            }
+            return START_STICKY;
+        }
+
+        if (ACTION_SET_LOOP.equals(action) && intent != null) {
+            String nextLoop = intent.getStringExtra(EXTRA_LOOP_MODE);
+            if (nextLoop != null) {
+                loopMode = nextLoop;
+                synchronized (QUEUE_LOCK) {
+                    sharedLoopMode = nextLoop;
+                }
+            }
+            return START_STICKY;
+        }
+
+        // Standard ACTION_START_OR_UPDATE (Calls or general keep-alive)
+        manualSessionActive = true;
         String mode = intent != null && intent.getStringExtra(EXTRA_MODE) != null
             ? intent.getStringExtra(EXTRA_MODE)
             : "media";
@@ -120,15 +497,16 @@ public class KeepAliveForegroundService extends Service {
 
         acquireLocks();
         configureAudioFocus(mode, ringing);
-
-        Notification notification = buildOngoingNotification(mode, title, subtitle);
+        Notification notification = buildOngoingNotification(mode, title, subtitle, false, false);
         startForegroundCompat(notification, mode, callType);
-
         return START_STICKY;
     }
 
     @Override
     public void onDestroy() {
+        stopActiveTrackEngines();
+        releaseMediaSession();
+        shutdownTtsEngine();
         releaseLocksAndAudioFocus();
         stopForegroundCompat();
         super.onDestroy();
@@ -138,6 +516,605 @@ public class KeepAliveForegroundService extends Service {
     @Override
     public IBinder onBind(Intent intent) {
         return null;
+    }
+
+    private void setupMediaSession() {
+        try {
+            mediaSession = new MediaSession(this, "FamilyDeenQuranSession");
+            mediaSession.setCallback(new MediaSession.Callback() {
+                @Override
+                public void onPlay() {
+                    if (playlistActive && playlistPaused) {
+                        resumePlaylistInternal();
+                    }
+                }
+
+                @Override
+                public void onPause() {
+                    if (playlistActive && !playlistPaused) {
+                        pausePlaylistInternal();
+                    }
+                }
+
+                @Override
+                public void onSkipToNext() {
+                    if (playlistActive) {
+                        jumpByAyahDelta(1);
+                    }
+                }
+
+                @Override
+                public void onSkipToPrevious() {
+                    if (playlistActive) {
+                        jumpByAyahDelta(-1);
+                    }
+                }
+
+                @Override
+                public void onStop() {
+                    if (playlistActive) {
+                        stopPlaylistAndMaybeService("idle", null);
+                    }
+                }
+            }, mainHandler);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private void releaseMediaSession() {
+        try {
+            if (mediaSession != null) {
+                mediaSession.setActive(false);
+                mediaSession.release();
+                mediaSession = null;
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private void updateMediaSessionState(PlaylistTrack track, boolean playing) {
+        if (mediaSession == null) return;
+        try {
+            mediaSession.setActive(true);
+            MediaMetadata.Builder metaBuilder = new MediaMetadata.Builder()
+                .putString(MediaMetadata.METADATA_KEY_TITLE, track.title)
+                .putString(MediaMetadata.METADATA_KEY_ARTIST, track.subtitle)
+                .putString(MediaMetadata.METADATA_KEY_ALBUM, "Family Deen Chat · " + surahName);
+            mediaSession.setMetadata(metaBuilder.build());
+
+            long actions = PlaybackState.ACTION_PLAY
+                | PlaybackState.ACTION_PAUSE
+                | PlaybackState.ACTION_PLAY_PAUSE
+                | PlaybackState.ACTION_SKIP_TO_NEXT
+                | PlaybackState.ACTION_SKIP_TO_PREVIOUS
+                | PlaybackState.ACTION_STOP;
+
+            PlaybackState state = new PlaybackState.Builder()
+                .setActions(actions)
+                .setState(
+                    playing ? PlaybackState.STATE_PLAYING : PlaybackState.STATE_PAUSED,
+                    PlaybackState.PLAYBACK_POSITION_UNKNOWN,
+                    playing ? playbackRate : 0f
+                )
+                .build();
+            mediaSession.setPlaybackState(state);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private void ensureTtsInitialized() {
+        if (ttsReady || ttsInitializing) return;
+        ttsInitializing = true;
+        try {
+            ttsEngine = new TextToSpeech(getApplicationContext(), status -> {
+                ttsInitializing = false;
+                if (status == TextToSpeech.SUCCESS && ttsEngine != null) {
+                    ttsReady = true;
+                    configureTtsListener();
+                    if (pendingTtsTrackToken == activeTrackToken && playlistActive && !playlistPaused) {
+                        PlaylistTrack track = getCurrentTrackSafe();
+                        if (track != null && ("tts".equals(track.type) || "hindi".equals(track.step))) {
+                            mainHandler.post(() -> speakWithTtsEngine(track.text, track.lang, playbackRate, activeTrackToken));
+                        }
+                    }
+                } else {
+                    ttsReady = false;
+                }
+            });
+        } catch (Throwable ignored) {
+            ttsInitializing = false;
+            ttsReady = false;
+        }
+    }
+
+    private void configureTtsListener() {
+        if (ttsEngine == null) return;
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+                ttsEngine.setAudioAttributes(
+                    new AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_MEDIA)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                        .build()
+                );
+            }
+            ttsEngine.setOnUtteranceProgressListener(new UtteranceProgressListener() {
+                @Override
+                public void onStart(String utteranceId) {
+                }
+
+                @Override
+                public void onDone(String utteranceId) {
+                    if (utteranceId != null && utteranceId.equals(activeTtsFinalUtteranceId)) {
+                        final long tokenAtDone = activeTrackToken;
+                        mainHandler.post(() -> onCurrentTrackCompleted(tokenAtDone));
+                    }
+                }
+
+                @Override
+                @SuppressWarnings("deprecation")
+                public void onError(String utteranceId) {
+                    final long tokenAtErr = activeTrackToken;
+                    mainHandler.post(() -> onCurrentTrackCompleted(tokenAtErr));
+                }
+
+                @Override
+                public void onError(String utteranceId, int errorCode) {
+                    final long tokenAtErr = activeTrackToken;
+                    mainHandler.post(() -> onCurrentTrackCompleted(tokenAtErr));
+                }
+            });
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private void shutdownTtsEngine() {
+        try {
+            if (ttsEngine != null) {
+                ttsEngine.stop();
+                ttsEngine.shutdown();
+                ttsEngine = null;
+            }
+        } catch (Throwable ignored) {
+        }
+        ttsReady = false;
+        ttsInitializing = false;
+    }
+
+    @Nullable
+    private PlaylistTrack getCurrentTrackSafe() {
+        if (currentIndex < 0 || currentIndex >= activeTracks.size()) return null;
+        return activeTracks.get(currentIndex);
+    }
+
+    private void stopActiveTrackEngines() {
+        activeTrackToken++;
+        pendingTtsTrackToken = -1L;
+        activeTtsFinalUtteranceId = "";
+        if (pauseAdvanceRunnable != null) {
+            mainHandler.removeCallbacks(pauseAdvanceRunnable);
+            pauseAdvanceRunnable = null;
+        }
+        if (mediaPlayer != null) {
+            try {
+                if (mediaPlayer.isPlaying()) {
+                    mediaPlayer.stop();
+                }
+            } catch (Throwable ignored) {
+            }
+            try {
+                mediaPlayer.reset();
+            } catch (Throwable ignored) {
+            }
+            mediaPlayerPrepared = false;
+        }
+        if (ttsEngine != null) {
+            try {
+                ttsEngine.stop();
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
+    private void playTrackAtIndex(int idx) {
+        if (idx < 0 || idx >= activeTracks.size()) {
+            stopPlaylistAndMaybeService("completed", null);
+            return;
+        }
+
+        stopActiveTrackEngines();
+        currentIndex = idx;
+        playlistActive = true;
+        playlistPaused = false;
+        usedFallbackForTrack = false;
+        final long trackToken = activeTrackToken;
+
+        final PlaylistTrack track = activeTracks.get(idx);
+        updateMediaSessionState(track, true);
+        Notification notif = buildOngoingNotification("media", track.title, track.subtitle, true, false);
+        startForegroundCompat(notif, "media", "voice");
+        emitPlaylistState("playing", track, null);
+
+        if ("pause".equals(track.type)) {
+            long delayMs = track.durationMs > 0L ? track.durationMs : 2500L;
+            pauseAdvanceRunnable = () -> onCurrentTrackCompleted(trackToken);
+            mainHandler.postDelayed(pauseAdvanceRunnable, delayMs);
+            return;
+        }
+
+        if ("tts".equals(track.type)) {
+            speakWithTtsEngine(track.text, track.lang, playbackRate, trackToken);
+            return;
+        }
+
+        // Standard "audio" URL playback with native MediaPlayer
+        startMediaPlayerForUrl(track.url, track, trackToken);
+    }
+
+    private void startMediaPlayerForUrl(String urlToPlay, PlaylistTrack track, long trackToken) {
+        if (urlToPlay == null || urlToPlay.trim().isEmpty()) {
+            if ("hindi".equals(track.step) && track.text != null && !track.text.trim().isEmpty()) {
+                speakWithTtsEngine(track.text, track.lang, playbackRate, trackToken);
+            } else {
+                onCurrentTrackCompleted(trackToken);
+            }
+            return;
+        }
+        try {
+            if (mediaPlayer == null) {
+                mediaPlayer = new MediaPlayer();
+            } else {
+                mediaPlayer.reset();
+            }
+            mediaPlayerPrepared = false;
+            mediaPlayer.setWakeMode(getApplicationContext(), PowerManager.PARTIAL_WAKE_LOCK);
+            mediaPlayer.setAudioAttributes(
+                new AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_MEDIA)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                    .build()
+            );
+
+            mediaPlayer.setOnPreparedListener(mp -> {
+                if (trackToken != activeTrackToken || !playlistActive || playlistPaused) {
+                    return;
+                }
+                mediaPlayerPrepared = true;
+                applySpeedOnPlayer(mp);
+                try {
+                    mp.start();
+                } catch (Throwable ignored) {
+                }
+            });
+
+            mediaPlayer.setOnCompletionListener(mp -> {
+                if (trackToken != activeTrackToken || !playlistActive) {
+                    return;
+                }
+                mainHandler.post(() -> onCurrentTrackCompleted(trackToken));
+            });
+
+            mediaPlayer.setOnErrorListener((mp, what, extra) -> {
+                if (trackToken != activeTrackToken || !playlistActive) {
+                    return true;
+                }
+                if (!usedFallbackForTrack && track.fallbackUrl != null && !track.fallbackUrl.trim().isEmpty()) {
+                    usedFallbackForTrack = true;
+                    mainHandler.post(() -> startMediaPlayerForUrl(track.fallbackUrl, track, trackToken));
+                    return true;
+                }
+                if ("hindi".equals(track.step) && track.text != null && !track.text.trim().isEmpty()) {
+                    mainHandler.post(() -> speakWithTtsEngine(track.text, track.lang, playbackRate, trackToken));
+                    return true;
+                }
+                mainHandler.post(() -> stopPlaylistAndMaybeService("error", "Audio stream unavailable."));
+                return true;
+            });
+
+            mediaPlayer.setDataSource(urlToPlay);
+            mediaPlayer.prepareAsync();
+        } catch (Throwable err) {
+            if (!usedFallbackForTrack && track.fallbackUrl != null && !track.fallbackUrl.trim().isEmpty()) {
+                usedFallbackForTrack = true;
+                startMediaPlayerForUrl(track.fallbackUrl, track, trackToken);
+            } else if ("hindi".equals(track.step) && track.text != null && !track.text.trim().isEmpty()) {
+                speakWithTtsEngine(track.text, track.lang, playbackRate, trackToken);
+            } else {
+                stopPlaylistAndMaybeService("error", "Unable to start audio stream.");
+            }
+        }
+    }
+
+    private void applyLiveMediaPlayerSpeed() {
+        if (mediaPlayer != null && mediaPlayerPrepared) {
+            applySpeedOnPlayer(mediaPlayer);
+        }
+    }
+
+    private void applySpeedOnPlayer(MediaPlayer mp) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            try {
+                PlaybackParams params = mp.getPlaybackParams();
+                params.setSpeed(playbackRate);
+                mp.setPlaybackParams(params);
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
+    private void speakWithTtsEngine(String rawText, String langTag, float rate, long trackToken) {
+        if (rawText == null || rawText.trim().isEmpty()) {
+            onCurrentTrackCompleted(trackToken);
+            return;
+        }
+        ensureTtsInitialized();
+        if (!ttsReady || ttsEngine == null) {
+            pendingTtsTrackToken = trackToken;
+            return;
+        }
+
+        try {
+            Locale locale = resolveBestLocale(ttsEngine, langTag);
+            if (locale != null) {
+                ttsEngine.setLanguage(locale);
+            }
+            ttsEngine.setSpeechRate(Math.max(0.5f, Math.min(2.0f, rate)));
+
+            List<String> chunks = splitTtsText(rawText.trim(), 3000);
+            if (chunks.isEmpty()) {
+                onCurrentTrackCompleted(trackToken);
+                return;
+            }
+            activeTtsFinalUtteranceId = "fdc_q_" + trackToken + "_" + (chunks.size() - 1);
+            Bundle params = new Bundle();
+            params.putInt(TextToSpeech.Engine.KEY_PARAM_STREAM, AudioManager.STREAM_MUSIC);
+
+            for (int i = 0; i < chunks.size(); i++) {
+                String uid = "fdc_q_" + trackToken + "_" + i;
+                int queueMode = i == 0 ? TextToSpeech.QUEUE_FLUSH : TextToSpeech.QUEUE_ADD;
+                ttsEngine.speak(chunks.get(i), queueMode, params, uid);
+            }
+        } catch (Throwable ignored) {
+            onCurrentTrackCompleted(trackToken);
+        }
+    }
+
+    @Nullable
+    public static Locale resolveBestLocale(TextToSpeech tts, @Nullable String langTag) {
+        if (tts == null) return null;
+        String lower = langTag != null ? langTag.trim().toLowerCase(Locale.ROOT) : "hi-in";
+        List<Locale> candidates = new ArrayList<>();
+        if (lower.startsWith("ar")) {
+            candidates.add(new Locale("ar", "SA"));
+            candidates.add(new Locale("ar"));
+            candidates.add(Locale.ENGLISH);
+        } else if (lower.startsWith("en")) {
+            candidates.add(Locale.US);
+            candidates.add(Locale.ENGLISH);
+        } else {
+            candidates.add(new Locale("hi", "IN"));
+            candidates.add(new Locale("hi"));
+            candidates.add(Locale.ENGLISH);
+        }
+        for (Locale loc : candidates) {
+            try {
+                int avail = tts.isLanguageAvailable(loc);
+                if (avail >= TextToSpeech.LANG_AVAILABLE) {
+                    return loc;
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        return Locale.ENGLISH;
+    }
+
+    public static List<String> splitTtsText(String text, int maxLen) {
+        List<String> chunks = new ArrayList<>();
+        if (text == null) return chunks;
+        String remaining = text.trim();
+        while (!remaining.isEmpty()) {
+            if (remaining.length() <= maxLen) {
+                chunks.add(remaining);
+                break;
+            }
+            int cut = -1;
+            for (int i = maxLen; i >= Math.max(0, maxLen - 500); i--) {
+                char c = remaining.charAt(i);
+                if (c == '।' || c == '.' || c == '?' || c == '!' || c == '\n' || c == ' ') {
+                    cut = i + 1;
+                    break;
+                }
+            }
+            if (cut <= 0) cut = maxLen;
+            chunks.add(remaining.substring(0, cut).trim());
+            remaining = remaining.substring(cut).trim();
+        }
+        return chunks;
+    }
+
+    private void onCurrentTrackCompleted(long completedToken) {
+        if (completedToken != activeTrackToken || !playlistActive || playlistPaused) {
+            return;
+        }
+        PlaylistTrack finished = getCurrentTrackSafe();
+        if (finished == null) {
+            stopPlaylistAndMaybeService("completed", null);
+            return;
+        }
+
+        if (soloMode) {
+            stopPlaylistAndMaybeService("completed", null);
+            return;
+        }
+
+        int finishedAyahIdx = finished.ayahIndex;
+        int nextIdx = currentIndex + 1;
+
+        if ("ayah".equals(loopMode)) {
+            if (nextIdx < activeTracks.size() && activeTracks.get(nextIdx).ayahIndex == finishedAyahIdx) {
+                playTrackAtIndex(nextIdx);
+                return;
+            }
+            // Loop back to first track of same ayah
+            for (int i = 0; i < activeTracks.size(); i++) {
+                if (activeTracks.get(i).ayahIndex == finishedAyahIdx) {
+                    playTrackAtIndex(i);
+                    return;
+                }
+            }
+        }
+
+        if (nextIdx < activeTracks.size()) {
+            playTrackAtIndex(nextIdx);
+            return;
+        }
+
+        if ("surah".equals(loopMode) && !activeTracks.isEmpty()) {
+            playTrackAtIndex(0);
+            return;
+        }
+
+        stopPlaylistAndMaybeService("completed", null);
+    }
+
+    private void pausePlaylistInternal() {
+        PlaylistTrack track = getCurrentTrackSafe();
+        playlistPaused = true;
+        if (pauseAdvanceRunnable != null) {
+            mainHandler.removeCallbacks(pauseAdvanceRunnable);
+            pauseAdvanceRunnable = null;
+        }
+        if ("audio".equals(track != null ? track.type : "") && mediaPlayer != null && mediaPlayerPrepared) {
+            try {
+                if (mediaPlayer.isPlaying()) {
+                    mediaPlayer.pause();
+                }
+            } catch (Throwable ignored) {
+            }
+        } else {
+            // Cancel TTS / gap cleanly so Resume replays the current step cleanly
+            if (ttsEngine != null) {
+                try {
+                    ttsEngine.stop();
+                } catch (Throwable ignored) {
+                }
+            }
+            activeTrackToken++;
+        }
+
+        if (track != null) {
+            updateMediaSessionState(track, false);
+            Notification notif = buildOngoingNotification("media", track.title, "Paused · " + track.subtitle, true, true);
+            startForegroundCompat(notif, "media", "voice");
+            emitPlaylistState("paused", track, null);
+        }
+    }
+
+    private void resumePlaylistInternal() {
+        PlaylistTrack track = getCurrentTrackSafe();
+        if (track == null) return;
+        playlistPaused = false;
+        acquireLocks();
+        configureAudioFocus("media", false);
+
+        if ("audio".equals(track.type) && mediaPlayer != null && mediaPlayerPrepared) {
+            try {
+                applySpeedOnPlayer(mediaPlayer);
+                mediaPlayer.start();
+                updateMediaSessionState(track, true);
+                Notification notif = buildOngoingNotification("media", track.title, track.subtitle, true, false);
+                startForegroundCompat(notif, "media", "voice");
+                emitPlaylistState("playing", track, null);
+                return;
+            } catch (Throwable ignored) {
+            }
+        }
+        playTrackAtIndex(currentIndex);
+    }
+
+    private void jumpByAyahDelta(int delta) {
+        if (activeTracks.isEmpty()) return;
+        PlaylistTrack curr = getCurrentTrackSafe();
+        int currentAyahIdx = curr != null ? curr.ayahIndex : 0;
+        int targetAyahIdx = currentAyahIdx + delta;
+        if (targetAyahIdx < 0) targetAyahIdx = 0;
+
+        int foundIndex = -1;
+        for (int i = 0; i < activeTracks.size(); i++) {
+            if (activeTracks.get(i).ayahIndex == targetAyahIdx) {
+                foundIndex = i;
+                break;
+            }
+        }
+        if (foundIndex == -1 && delta > 0) {
+            // Stay on or wrap to start if surah loop
+            if ("surah".equals(loopMode)) {
+                foundIndex = 0;
+            } else {
+                return;
+            }
+        }
+        if (foundIndex == -1) {
+            foundIndex = 0;
+        }
+        playTrackAtIndex(foundIndex);
+    }
+
+    private void seekToAyahIndex(int targetAyahIndex) {
+        for (int i = 0; i < activeTracks.size(); i++) {
+            if (activeTracks.get(i).ayahIndex == targetAyahIndex) {
+                playTrackAtIndex(i);
+                return;
+            }
+        }
+    }
+
+    private void stopPlaylistAndMaybeService(String terminalState, @Nullable String message) {
+        PlaylistTrack lastTrack = getCurrentTrackSafe();
+        stopActiveTrackEngines();
+        playlistActive = false;
+        playlistPaused = false;
+        if (mediaSession != null) {
+            try {
+                mediaSession.setActive(false);
+                PlaybackState stopped = new PlaybackState.Builder()
+                    .setState(PlaybackState.STATE_STOPPED, 0L, 0f)
+                    .build();
+                mediaSession.setPlaybackState(stopped);
+            } catch (Throwable ignored) {
+            }
+        }
+        emitPlaylistState(terminalState, lastTrack, message);
+
+        if (!manualSessionActive && !ttsKeepAliveActive) {
+            releaseLocksAndAudioFocus();
+            stopForegroundCompat();
+            stopSelf();
+        }
+    }
+
+    private void emitPlaylistState(String state, @Nullable PlaylistTrack track, @Nullable String message) {
+        try {
+            JSONObject obj = new JSONObject();
+            obj.put("state", state);
+            obj.put("queueIndex", currentIndex);
+            obj.put("ayahIndex", track != null ? track.ayahIndex : 0);
+            obj.put("ayahNumber", track != null ? track.ayahNumber : 1);
+            obj.put("step", track != null ? track.step : "arabic");
+            obj.put("surahNumber", surahNumber);
+            obj.put("surahName", surahName);
+            if (message != null && !message.isEmpty()) {
+                obj.put("message", message);
+            }
+            synchronized (QUEUE_LOCK) {
+                lastEmittedState = obj;
+            }
+            PlaylistStateListener listener = stateListener;
+            if (listener != null) {
+                listener.onStateChanged(new JSONObject(obj.toString()));
+            }
+        } catch (Throwable ignored) {
+        }
     }
 
     private void createNotificationChannel() {
@@ -157,7 +1134,23 @@ public class KeepAliveForegroundService extends Service {
         }
     }
 
-    private Notification buildOngoingNotification(String mode, String title, String subtitle) {
+    private PendingIntent buildServiceActionPendingIntent(String action, int requestCode) {
+        Intent actionIntent = new Intent(this, KeepAliveForegroundService.class);
+        actionIntent.setAction(action);
+        int piFlags = PendingIntent.FLAG_UPDATE_CURRENT;
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            piFlags |= PendingIntent.FLAG_IMMUTABLE;
+        }
+        return PendingIntent.getService(this, requestCode, actionIntent, piFlags);
+    }
+
+    private Notification buildOngoingNotification(
+        String mode,
+        String title,
+        String subtitle,
+        boolean showMediaActions,
+        boolean isPaused
+    ) {
         Intent launchIntent = new Intent(this, MainActivity.class);
         launchIntent.addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP);
         int piFlags = PendingIntent.FLAG_UPDATE_CURRENT;
@@ -171,16 +1164,41 @@ public class KeepAliveForegroundService extends Service {
             iconRes = android.R.drawable.ic_lock_silent_mode_off;
         }
 
-        return new NotificationCompat.Builder(this, CHANNEL_ID)
+        NotificationCompat.Builder builder = new NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(iconRes)
             .setContentTitle(title)
             .setContentText(subtitle)
             .setContentIntent(pendingIntent)
             .setOngoing(true)
             .setSilent(true)
+            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
             .setCategory("call".equals(mode) ? NotificationCompat.CATEGORY_CALL : NotificationCompat.CATEGORY_TRANSPORT)
-            .setPriority(NotificationCompat.PRIORITY_LOW)
-            .build();
+            .setPriority(NotificationCompat.PRIORITY_LOW);
+
+        if (showMediaActions) {
+            builder.addAction(
+                android.R.drawable.ic_media_previous,
+                "Prev",
+                buildServiceActionPendingIntent(ACTION_PREV_TRACK, 101)
+            );
+            builder.addAction(
+                isPaused ? android.R.drawable.ic_media_play : android.R.drawable.ic_media_pause,
+                isPaused ? "Play" : "Pause",
+                buildServiceActionPendingIntent(ACTION_TOGGLE_PLAY_PAUSE, 102)
+            );
+            builder.addAction(
+                android.R.drawable.ic_media_next,
+                "Next",
+                buildServiceActionPendingIntent(ACTION_NEXT_TRACK, 103)
+            );
+            builder.addAction(
+                android.R.drawable.ic_menu_close_clear_cancel,
+                "Stop",
+                buildServiceActionPendingIntent(ACTION_STOP_PLAYLIST, 104)
+            );
+        }
+
+        return builder.build();
     }
 
     private void startForegroundCompat(Notification notification, String mode, String callType) {
@@ -352,6 +1370,574 @@ public class KeepAliveForegroundService extends Service {
 }
 `;
 
+const NATIVE_AUDIO_PLAYER_PLUGIN_JAVA = `package ${APP_PACKAGE};
+
+import android.app.Activity;
+import android.content.Context;
+import android.content.Intent;
+import androidx.core.content.ContextCompat;
+import com.getcapacitor.JSArray;
+import com.getcapacitor.JSObject;
+import com.getcapacitor.Plugin;
+import com.getcapacitor.PluginCall;
+import com.getcapacitor.PluginMethod;
+import com.getcapacitor.annotation.CapacitorPlugin;
+import java.util.ArrayList;
+import java.util.List;
+import org.json.JSONObject;
+
+@CapacitorPlugin(name = "NativeAudioPlayer")
+public class NativeAudioPlayerPlugin extends Plugin {
+    @Override
+    public void load() {
+        super.load();
+        KeepAliveForegroundService.setPlaylistStateListener(state -> {
+            try {
+                JSObject payload = JSObject.fromJSONObject(state);
+                Activity activity = getActivity();
+                if (activity != null) {
+                    activity.runOnUiThread(() -> {
+                        try {
+                            notifyListeners("playbackStateChanged", payload, true);
+                        } catch (Throwable ignored) {
+                        }
+                    });
+                } else {
+                    notifyListeners("playbackStateChanged", payload, true);
+                }
+            } catch (Throwable ignored) {
+            }
+        });
+    }
+
+    @Override
+    protected void handleOnDestroy() {
+        KeepAliveForegroundService.setPlaylistStateListener(null);
+        super.handleOnDestroy();
+    }
+
+    @PluginMethod
+    public void playPlaylist(PluginCall call) {
+        Context ctx = getContext();
+        if (ctx == null) {
+            call.reject("Android context unavailable.");
+            return;
+        }
+
+        List<KeepAliveForegroundService.PlaylistTrack> queue = new ArrayList<>();
+        JSArray tracksArr = call.getArray("tracks");
+        JSArray urlsArr = call.getArray("urls");
+        JSArray titlesArr = call.getArray("titles");
+
+        try {
+            if (tracksArr != null && tracksArr.length() > 0) {
+                for (int i = 0; i < tracksArr.length(); i++) {
+                    JSONObject obj = tracksArr.optJSONObject(i);
+                    if (obj == null) continue;
+                    KeepAliveForegroundService.PlaylistTrack t = new KeepAliveForegroundService.PlaylistTrack();
+                    t.type = obj.optString("type", "audio");
+                    t.url = obj.optString("url", "");
+                    t.fallbackUrl = obj.optString("fallbackUrl", "");
+                    t.text = obj.optString("text", "");
+                    t.lang = obj.optString("lang", "hi-IN");
+                    t.title = obj.optString("title", "Al-Quran");
+                    t.subtitle = obj.optString("subtitle", "");
+                    t.ayahIndex = obj.optInt("ayahIndex", i);
+                    t.ayahNumber = obj.optInt("ayahNumber", i + 1);
+                    t.step = obj.optString("step", "arabic");
+                    t.durationMs = obj.optLong("durationMs", 2500L);
+                    queue.add(t);
+                }
+            } else if (urlsArr != null && urlsArr.length() > 0) {
+                for (int i = 0; i < urlsArr.length(); i++) {
+                    String u = urlsArr.optString(i, "");
+                    if (u.isEmpty()) continue;
+                    KeepAliveForegroundService.PlaylistTrack t = new KeepAliveForegroundService.PlaylistTrack();
+                    t.type = "audio";
+                    t.url = u;
+                    t.title = titlesArr != null ? titlesArr.optString(i, "Ayah " + (i + 1)) : "Ayah " + (i + 1);
+                    t.subtitle = "Reciting Arabic";
+                    t.ayahIndex = i;
+                    t.ayahNumber = i + 1;
+                    t.step = "arabic";
+                    queue.add(t);
+                }
+            }
+        } catch (Throwable err) {
+            call.reject("Invalid playlist tracks: " + err.getMessage());
+            return;
+        }
+
+        if (queue.isEmpty()) {
+            call.reject("Playlist is empty.");
+            return;
+        }
+
+        int startIndex = call.getInt("startIndex", 0);
+        int surahNumber = call.getInt("surahNumber", 1);
+        String surahName = call.getString("surahName", "Al-Quran");
+        String loopMode = call.getString("loopMode", "off");
+        Float rateObj = call.getFloat("playbackRate", 1.0f);
+        float playbackRate = rateObj != null ? rateObj : 1.0f;
+        boolean soloMode = Boolean.TRUE.equals(call.getBoolean("solo", false));
+
+        KeepAliveForegroundService.setPendingPlaylist(
+            ctx,
+            queue,
+            startIndex,
+            surahNumber,
+            surahName,
+            loopMode,
+            playbackRate,
+            soloMode
+        );
+
+        try {
+            Intent intent = new Intent(ctx, KeepAliveForegroundService.class);
+            intent.setAction(KeepAliveForegroundService.ACTION_PLAY_PLAYLIST);
+            ContextCompat.startForegroundService(ctx, intent);
+            JSObject res = new JSObject();
+            res.put("started", true);
+            res.put("count", queue.size());
+            call.resolve(res);
+        } catch (Throwable err) {
+            call.reject("Unable to start background playlist service: " + err.getMessage());
+        }
+    }
+
+    private void dispatchPlaylistAction(String action, IntentModifier modifier, PluginCall call) {
+        Context ctx = getContext();
+        if (ctx == null) {
+            call.resolve();
+            return;
+        }
+        try {
+            Intent intent = new Intent(ctx, KeepAliveForegroundService.class);
+            intent.setAction(action);
+            if (modifier != null) {
+                modifier.modify(intent);
+            }
+            ctx.startService(intent);
+        } catch (Throwable ignored) {
+        }
+        call.resolve();
+    }
+
+    private interface IntentModifier {
+        void modify(Intent intent);
+    }
+
+    @PluginMethod
+    public void pause(PluginCall call) {
+        dispatchPlaylistAction(KeepAliveForegroundService.ACTION_PAUSE_PLAYLIST, null, call);
+    }
+
+    @PluginMethod
+    public void resume(PluginCall call) {
+        dispatchPlaylistAction(KeepAliveForegroundService.ACTION_RESUME_PLAYLIST, null, call);
+    }
+
+    @PluginMethod
+    public void stop(PluginCall call) {
+        dispatchPlaylistAction(KeepAliveForegroundService.ACTION_STOP_PLAYLIST, null, call);
+    }
+
+    @PluginMethod
+    public void next(PluginCall call) {
+        dispatchPlaylistAction(KeepAliveForegroundService.ACTION_NEXT_TRACK, null, call);
+    }
+
+    @PluginMethod
+    public void previous(PluginCall call) {
+        dispatchPlaylistAction(KeepAliveForegroundService.ACTION_PREV_TRACK, null, call);
+    }
+
+    @PluginMethod
+    public void seekToAyah(PluginCall call) {
+        int ayahIndex = call.getInt("ayahIndex", 0);
+        dispatchPlaylistAction(
+            KeepAliveForegroundService.ACTION_SEEK_AYAH,
+            intent -> intent.putExtra(KeepAliveForegroundService.EXTRA_AYAH_INDEX, ayahIndex),
+            call
+        );
+    }
+
+    @PluginMethod
+    public void setPlaybackRate(PluginCall call) {
+        Float rateVal = call.getFloat("rate", 1.0f);
+        float rate = rateVal != null ? rateVal : 1.0f;
+        dispatchPlaylistAction(
+            KeepAliveForegroundService.ACTION_SET_SPEED,
+            intent -> intent.putExtra(KeepAliveForegroundService.EXTRA_RATE, rate),
+            call
+        );
+    }
+
+    @PluginMethod
+    public void setLoopMode(PluginCall call) {
+        String loopMode = call.getString("loopMode", "off");
+        dispatchPlaylistAction(
+            KeepAliveForegroundService.ACTION_SET_LOOP,
+            intent -> intent.putExtra(KeepAliveForegroundService.EXTRA_LOOP_MODE, loopMode),
+            call
+        );
+    }
+
+    @PluginMethod
+    public void getPlaybackState(PluginCall call) {
+        try {
+            JSObject state = JSObject.fromJSONObject(KeepAliveForegroundService.getLastPlaylistState());
+            call.resolve(state);
+        } catch (Throwable err) {
+            JSObject fallback = new JSObject();
+            fallback.put("state", "idle");
+            call.resolve(fallback);
+        }
+    }
+}
+`;
+
+const NATIVE_TTS_PLUGIN_JAVA = `package ${APP_PACKAGE};
+
+import android.content.Context;
+import android.content.Intent;
+import android.media.AudioAttributes;
+import android.media.AudioManager;
+import android.os.Build;
+import android.os.Bundle;
+import android.speech.tts.TextToSpeech;
+import android.speech.tts.UtteranceProgressListener;
+import androidx.core.content.ContextCompat;
+import com.getcapacitor.JSObject;
+import com.getcapacitor.Plugin;
+import com.getcapacitor.PluginCall;
+import com.getcapacitor.PluginMethod;
+import com.getcapacitor.annotation.CapacitorPlugin;
+import java.util.List;
+import java.util.Locale;
+
+@CapacitorPlugin(name = "NativeTTS")
+public class NativeTTSPlugin extends Plugin {
+    private TextToSpeech tts;
+    private boolean ttsReady = false;
+    private boolean ttsInitializing = false;
+    private PluginCall pendingSpeakCall = null;
+    private String pendingText = null;
+    private String pendingLang = "hi-IN";
+    private float pendingRate = 1.0f;
+    private float pendingPitch = 1.0f;
+    private boolean pendingKeepAlive = true;
+    private String pendingTitle = "Family Deen Audio";
+    private String pendingSubtitle = "Speaking Hindi...";
+    private boolean keepAliveStartedByTts = false;
+    private long speakToken = 0L;
+    private String finalUtteranceId = "";
+
+    private synchronized void initTtsIfNeeded(final Runnable onReadyCallback) {
+        if (ttsReady && tts != null) {
+            if (onReadyCallback != null) onReadyCallback.run();
+            return;
+        }
+        Context ctx = getContext();
+        if (ctx == null) {
+            if (onReadyCallback != null) onReadyCallback.run();
+            return;
+        }
+        if (ttsInitializing) return;
+        ttsInitializing = true;
+        try {
+            tts = new TextToSpeech(ctx.getApplicationContext(), status -> {
+                synchronized (NativeTTSPlugin.this) {
+                    ttsInitializing = false;
+                    if (status == TextToSpeech.SUCCESS && tts != null) {
+                        ttsReady = true;
+                        configureTtsEngine();
+                    } else {
+                        ttsReady = false;
+                    }
+                }
+                if (onReadyCallback != null) {
+                    onReadyCallback.run();
+                } else {
+                    flushPendingSpeakCall();
+                }
+            });
+        } catch (Throwable ignored) {
+            ttsInitializing = false;
+            ttsReady = false;
+            if (onReadyCallback != null) onReadyCallback.run();
+        }
+    }
+
+    private void configureTtsEngine() {
+        if (tts == null) return;
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+                tts.setAudioAttributes(
+                    new AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_MEDIA)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                        .build()
+                );
+            }
+            tts.setOnUtteranceProgressListener(new UtteranceProgressListener() {
+                @Override
+                public void onStart(String utteranceId) {
+                }
+
+                @Override
+                public void onDone(String utteranceId) {
+                    if (utteranceId != null && utteranceId.equals(finalUtteranceId)) {
+                        resolvePendingSpeakCall(true, false, null);
+                    }
+                }
+
+                @Override
+                @SuppressWarnings("deprecation")
+                public void onError(String utteranceId) {
+                    if (utteranceId != null && utteranceId.startsWith("fdc_tts_" + speakToken + "_")) {
+                        resolvePendingSpeakCall(false, false, "Android TTS playback failed.");
+                    }
+                }
+
+                @Override
+                public void onError(String utteranceId, int errorCode) {
+                    if (utteranceId != null && utteranceId.startsWith("fdc_tts_" + speakToken + "_")) {
+                        resolvePendingSpeakCall(false, false, "Android TTS error code " + errorCode);
+                    }
+                }
+            });
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private synchronized void flushPendingSpeakCall() {
+        if (pendingSpeakCall == null || pendingText == null) return;
+        if (!ttsReady || tts == null) {
+            resolvePendingSpeakCall(false, false, "Android TextToSpeech engine failed to initialize.");
+            return;
+        }
+        startSpeakingLocked(
+            pendingSpeakCall,
+            pendingText,
+            pendingLang,
+            pendingRate,
+            pendingPitch,
+            pendingKeepAlive,
+            pendingTitle,
+            pendingSubtitle
+        );
+    }
+
+    private synchronized void startSpeakingLocked(
+        PluginCall call,
+        String text,
+        String lang,
+        float rate,
+        float pitch,
+        boolean keepAlive,
+        String title,
+        String subtitle
+    ) {
+        if (pendingSpeakCall != null && pendingSpeakCall != call) {
+            JSObject abortedPrev = new JSObject();
+            abortedPrev.put("completed", false);
+            abortedPrev.put("aborted", true);
+            pendingSpeakCall.resolve(abortedPrev);
+        }
+
+        pendingSpeakCall = call;
+        pendingText = text;
+        pendingLang = lang;
+        pendingRate = rate;
+        pendingPitch = pitch;
+        pendingKeepAlive = keepAlive;
+        pendingTitle = title;
+        pendingSubtitle = subtitle;
+
+        if (keepAlive) {
+            startTtsKeepAliveService(title, subtitle);
+        }
+
+        try {
+            Locale chosenLocale = KeepAliveForegroundService.resolveBestLocale(tts, lang);
+            if (chosenLocale != null) {
+                tts.setLanguage(chosenLocale);
+            }
+            tts.setSpeechRate(Math.max(0.5f, Math.min(2.0f, rate)));
+            tts.setPitch(Math.max(0.5f, Math.min(2.0f, pitch)));
+
+            speakToken++;
+            List<String> chunks = KeepAliveForegroundService.splitTtsText(text.trim(), 3000);
+            if (chunks.isEmpty()) {
+                resolvePendingSpeakCall(true, false, null);
+                return;
+            }
+            finalUtteranceId = "fdc_tts_" + speakToken + "_" + (chunks.size() - 1);
+            Bundle params = new Bundle();
+            params.putInt(TextToSpeech.Engine.KEY_PARAM_STREAM, AudioManager.STREAM_MUSIC);
+
+            for (int i = 0; i < chunks.size(); i++) {
+                String uid = "fdc_tts_" + speakToken + "_" + i;
+                int queueMode = i == 0 ? TextToSpeech.QUEUE_FLUSH : TextToSpeech.QUEUE_ADD;
+                int res = tts.speak(chunks.get(i), queueMode, params, uid);
+                if (res == TextToSpeech.ERROR) {
+                    resolvePendingSpeakCall(false, false, "Unable to queue TTS utterance.");
+                    return;
+                }
+            }
+        } catch (Throwable err) {
+            resolvePendingSpeakCall(false, false, err.getMessage());
+        }
+    }
+
+    private synchronized void resolvePendingSpeakCall(boolean completed, boolean aborted, String errorMsg) {
+        if (keepAliveStartedByTts) {
+            stopTtsKeepAliveService();
+        }
+        PluginCall callToFinish = pendingSpeakCall;
+        pendingSpeakCall = null;
+        pendingText = null;
+        finalUtteranceId = "";
+
+        if (callToFinish != null) {
+            if (errorMsg != null && !completed && !aborted) {
+                callToFinish.reject(errorMsg);
+            } else {
+                JSObject res = new JSObject();
+                res.put("completed", completed);
+                res.put("aborted", aborted);
+                callToFinish.resolve(res);
+            }
+        }
+    }
+
+    private void startTtsKeepAliveService(String title, String subtitle) {
+        Context ctx = getContext();
+        if (ctx == null) return;
+        try {
+            Intent intent = new Intent(ctx, KeepAliveForegroundService.class);
+            intent.setAction(KeepAliveForegroundService.ACTION_START_TTS_KEEPALIVE);
+            intent.putExtra(KeepAliveForegroundService.EXTRA_TITLE, title);
+            intent.putExtra(KeepAliveForegroundService.EXTRA_SUBTITLE, subtitle);
+            ContextCompat.startForegroundService(ctx, intent);
+            keepAliveStartedByTts = true;
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private void stopTtsKeepAliveService() {
+        keepAliveStartedByTts = false;
+        Context ctx = getContext();
+        if (ctx == null) return;
+        try {
+            Intent intent = new Intent(ctx, KeepAliveForegroundService.class);
+            intent.setAction(KeepAliveForegroundService.ACTION_STOP_TTS_KEEPALIVE);
+            ctx.startService(intent);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    @PluginMethod
+    public synchronized void speak(PluginCall call) {
+        String text = call.getString("text", "");
+        if (text == null || text.trim().isEmpty()) {
+            JSObject emptyRes = new JSObject();
+            emptyRes.put("completed", true);
+            emptyRes.put("aborted", false);
+            call.resolve(emptyRes);
+            return;
+        }
+        String lang = call.getString("lang", "hi-IN");
+        Float rateVal = call.getFloat("rate", 1.0f);
+        Float pitchVal = call.getFloat("pitch", 1.0f);
+        float rate = rateVal != null ? rateVal : 1.0f;
+        float pitch = pitchVal != null ? pitchVal : 1.0f;
+        boolean keepAlive = !Boolean.FALSE.equals(call.getBoolean("keepAlive", true));
+        String title = call.getString("title", "Family Deen Audio");
+        String subtitle = call.getString("subtitle", "Hindi Voice Playback");
+
+        if (!ttsReady || tts == null) {
+            if (pendingSpeakCall != null && pendingSpeakCall != call) {
+                JSObject abortedPrev = new JSObject();
+                abortedPrev.put("completed", false);
+                abortedPrev.put("aborted", true);
+                pendingSpeakCall.resolve(abortedPrev);
+            }
+            pendingSpeakCall = call;
+            pendingText = text;
+            pendingLang = lang;
+            pendingRate = rate;
+            pendingPitch = pitch;
+            pendingKeepAlive = keepAlive;
+            pendingTitle = title;
+            pendingSubtitle = subtitle;
+            initTtsIfNeeded(this::flushPendingSpeakCall);
+            return;
+        }
+
+        startSpeakingLocked(call, text, lang, rate, pitch, keepAlive, title, subtitle);
+    }
+
+    @PluginMethod
+    public synchronized void stop(PluginCall call) {
+        speakToken++;
+        if (tts != null) {
+            try {
+                tts.stop();
+            } catch (Throwable ignored) {
+            }
+        }
+        resolvePendingSpeakCall(false, true, null);
+        call.resolve();
+    }
+
+    @PluginMethod
+    public void isAvailable(PluginCall call) {
+        if (ttsReady && tts != null) {
+            resolveAvailability(call);
+            return;
+        }
+        initTtsIfNeeded(() -> resolveAvailability(call));
+    }
+
+    private void resolveAvailability(PluginCall call) {
+        boolean hindiOk = false;
+        boolean englishOk = false;
+        if (ttsReady && tts != null) {
+            try {
+                hindiOk = tts.isLanguageAvailable(new Locale("hi", "IN")) >= TextToSpeech.LANG_AVAILABLE
+                    || tts.isLanguageAvailable(new Locale("hi")) >= TextToSpeech.LANG_AVAILABLE;
+                englishOk = tts.isLanguageAvailable(Locale.ENGLISH) >= TextToSpeech.LANG_AVAILABLE;
+            } catch (Throwable ignored) {
+            }
+        }
+        JSObject res = new JSObject();
+        res.put("available", ttsReady);
+        res.put("hindiAvailable", hindiOk);
+        res.put("englishAvailable", englishOk);
+        call.resolve(res);
+    }
+
+    @Override
+    protected void handleOnDestroy() {
+        try {
+            if (keepAliveStartedByTts) {
+                stopTtsKeepAliveService();
+            }
+            if (tts != null) {
+                tts.stop();
+                tts.shutdown();
+                tts = null;
+            }
+        } catch (Throwable ignored) {
+        }
+        ttsReady = false;
+        super.handleOnDestroy();
+    }
+}
+`;
+
 const SCREEN_SECURITY_PLUGIN_JAVA = `package ${APP_PACKAGE};
 
 import android.app.Activity;
@@ -481,7 +2067,7 @@ public class ScreenSecurityPlugin extends Plugin {
                     ContextCompat.startForegroundService(ctx, serviceIntent);
                 } else {
                     serviceIntent.setAction(KeepAliveForegroundService.ACTION_STOP);
-                    ctx.stopService(serviceIntent);
+                    ctx.startService(serviceIntent);
                 }
             } catch (Throwable ignored) {
                 // Non-fatal if OS restricts background service start from certain states
@@ -713,6 +2299,8 @@ public class MainActivity extends BridgeActivity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         registerPlugin(ScreenSecurityPlugin.class);
+        registerPlugin(NativeAudioPlayerPlugin.class);
+        registerPlugin(NativeTTSPlugin.class);
         super.onCreate(savedInstanceState);
         try {
             WindowCompat.setDecorFitsSystemWindows(getWindow(), true);
@@ -907,6 +2495,8 @@ class MainActivity : BridgeActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         registerPlugin(ScreenSecurityPlugin::class.java)
+        registerPlugin(NativeAudioPlayerPlugin::class.java)
+        registerPlugin(NativeTTSPlugin::class.java)
         super.onCreate(savedInstanceState)
         try {
             WindowCompat.setDecorFitsSystemWindows(window, true)
@@ -1076,7 +2666,7 @@ function patchAndroidManifest(manifestPath, hasGoogleServices) {
   if (xml.includes('</application>')) {
     xml = xml.replace(
       '</application>',
-      `\n        <!-- Keep Quran/Hadith audio and voice/video calls alive while screen is locked -->\n        ${KEEP_ALIVE_SERVICE_TAG}\n    </application>`
+      `\n        <!-- Keep Quran/Hadith audio, playlist queue, TTS & calls alive while screen is locked -->\n        ${KEEP_ALIVE_SERVICE_TAG}\n    </application>`
     );
   } else {
     throw new Error(
@@ -1159,6 +2749,14 @@ function patchAndroidNativeClasses(androidAppDir) {
   fs.writeFileSync(keepAlivePath, KEEP_ALIVE_FOREGROUND_SERVICE_JAVA, 'utf8');
   console.log(`[configure-android-native] Wrote ${keepAlivePath}`);
 
+  const audioPluginPath = path.join(targetPkgDir, 'NativeAudioPlayerPlugin.java');
+  fs.writeFileSync(audioPluginPath, NATIVE_AUDIO_PLAYER_PLUGIN_JAVA, 'utf8');
+  console.log(`[configure-android-native] Wrote ${audioPluginPath}`);
+
+  const ttsPluginPath = path.join(targetPkgDir, 'NativeTTSPlugin.java');
+  fs.writeFileSync(ttsPluginPath, NATIVE_TTS_PLUGIN_JAVA, 'utf8');
+  console.log(`[configure-android-native] Wrote ${ttsPluginPath}`);
+
   const pluginPath = path.join(targetPkgDir, 'ScreenSecurityPlugin.java');
   fs.writeFileSync(pluginPath, SCREEN_SECURITY_PLUGIN_JAVA, 'utf8');
   console.log(`[configure-android-native] Wrote ${pluginPath}`);
@@ -1175,8 +2773,20 @@ function patchAndroidNativeClasses(androidAppDir) {
   }
 
   console.log(
-    `[configure-android-native] Patched ${mainActivityPath} with ScreenSecurityPlugin, FamilyDeenWebChromeClient (WebRTC + FileChooser), DownloadListener, and background WebView keep-alive.`
+    `[configure-android-native] Patched ${mainActivityPath} with ScreenSecurityPlugin, NativeAudioPlayerPlugin, NativeTTSPlugin, FamilyDeenWebChromeClient, DownloadListener, and background WebView keep-alive.`
   );
+}
+
+function isValidGoogleServicesJson(filePath) {
+  try {
+    if (!fs.existsSync(filePath)) return false;
+    const raw = fs.readFileSync(filePath, 'utf8').trim();
+    if (!raw) return false;
+    const parsed = JSON.parse(raw);
+    return Boolean(parsed && typeof parsed === 'object' && parsed.project_info);
+  } catch {
+    return false;
+  }
 }
 
 function main() {
@@ -1190,14 +2800,14 @@ function main() {
 
   const rootGoogleServices = path.join(repoRoot, 'google-services.json');
   const androidGoogleServices = path.join(androidAppDir, 'google-services.json');
-  if (!fs.existsSync(androidGoogleServices) && fs.existsSync(rootGoogleServices)) {
+  if (isValidGoogleServicesJson(rootGoogleServices)) {
     fs.copyFileSync(rootGoogleServices, androidGoogleServices);
     console.log(
-      '[configure-android-native] Copied root google-services.json to android/app/google-services.json.'
+      '[configure-android-native] Copied valid root google-services.json to android/app/google-services.json.'
     );
   }
 
-  const hasGoogleServices = fs.existsSync(androidGoogleServices);
+  const hasGoogleServices = isValidGoogleServicesJson(androidGoogleServices);
 
   patchAndroidManifest(
     path.join(androidAppDir, 'src', 'main', 'AndroidManifest.xml'),

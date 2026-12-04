@@ -30,7 +30,12 @@ import {
   X,
 } from 'lucide-react';
 import { useBackHandler } from '../lib/backNavigation';
-import { setNativeBackgroundSession } from '../lib/capacitorBridge';
+import {
+  isNativeTtsAvailable,
+  setNativeBackgroundSession,
+  speakNativeTts,
+  stopNativeTts,
+} from '../lib/capacitorBridge';
 import { formatBytesCompact } from '../lib/mediaOptimization';
 import {
   FamilyProfile,
@@ -333,6 +338,9 @@ export const HadithReaderModal: React.FC<HadithReaderModalProps> = ({
     if (activeObjectUrlRef.current) {
       URL.revokeObjectURL(activeObjectUrlRef.current);
       activeObjectUrlRef.current = null;
+    }
+    if (isNativeTtsAvailable()) {
+      void stopNativeTts();
     }
     if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
       try {
@@ -769,32 +777,44 @@ export const HadithReaderModal: React.FC<HadithReaderModalProps> = ({
         ? await tryHtmlAudio(primarySrc)
         : 'error';
 
-      // Graceful Web SpeechSynthesis fallback if MP3 proxy is unreachable
-      if (
-        result === 'error' &&
-        typeof window !== 'undefined' &&
-        'speechSynthesis' in window &&
-        playSessionIdRef.current === sessionId
-      ) {
-        result = await new Promise<'ended' | 'aborted' | 'error'>((resolve) => {
-          try {
-            window.speechSynthesis.cancel();
-            const utter = new SpeechSynthesisUtterance(textToSpeak.slice(0, 1500));
-            utter.lang = lang === 'ar' ? 'ar-SA' : 'hi-IN';
-            utter.rate = playbackRateRef.current;
-            utter.onend = () =>
-              resolve(
-                playSessionIdRef.current === sessionId ? 'ended' : 'aborted'
-              );
-            utter.onerror = () =>
-              resolve(
-                playSessionIdRef.current === sessionId ? 'error' : 'aborted'
-              );
-            window.speechSynthesis.speak(utter);
-          } catch {
-            resolve('error');
-          }
-        });
+      // Graceful Native Android TTS / Web SpeechSynthesis fallback if MP3 proxy is unreachable
+      if (result === 'error' && playSessionIdRef.current === sessionId) {
+        if (isNativeTtsAvailable()) {
+          const nativeRes = await speakNativeTts({
+            text: textToSpeak.slice(0, 3000),
+            lang: lang === 'ar' ? 'ar-SA' : 'hi-IN',
+            rate: playbackRateRef.current,
+            keepAlive: true,
+            title: `Al-Hadith #${hadith.hadithNumber}`,
+            subtitle: lang === 'ar' ? 'Arabic Audio' : 'Hindi Audio',
+          });
+          result =
+            nativeRes.aborted || playSessionIdRef.current !== sessionId
+              ? 'aborted'
+              : nativeRes.completed
+                ? 'ended'
+                : 'error';
+        } else if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+          result = await new Promise<'ended' | 'aborted' | 'error'>((resolve) => {
+            try {
+              window.speechSynthesis.cancel();
+              const utter = new SpeechSynthesisUtterance(textToSpeak.slice(0, 1500));
+              utter.lang = lang === 'ar' ? 'ar-SA' : 'hi-IN';
+              utter.rate = playbackRateRef.current;
+              utter.onend = () =>
+                resolve(
+                  playSessionIdRef.current === sessionId ? 'ended' : 'aborted'
+                );
+              utter.onerror = () =>
+                resolve(
+                  playSessionIdRef.current === sessionId ? 'error' : 'aborted'
+                );
+              window.speechSynthesis.speak(utter);
+            } catch {
+              resolve('error');
+            }
+          });
+        }
       }
 
       if (activeObjectUrlRef.current) {

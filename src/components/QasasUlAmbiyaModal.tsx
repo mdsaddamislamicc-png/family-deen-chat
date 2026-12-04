@@ -19,7 +19,12 @@ import {
   QASAS_UL_AMBIYA_STORIES,
 } from '../data/qasasUlAmbiya';
 import { useBackHandler } from '../lib/backNavigation';
-import { setNativeBackgroundSession } from '../lib/capacitorBridge';
+import {
+  isNativeTtsAvailable,
+  setNativeBackgroundSession,
+  speakNativeTts,
+  stopNativeTts,
+} from '../lib/capacitorBridge';
 
 interface QasasUlAmbiyaModalProps {
   isOpen: boolean;
@@ -252,7 +257,8 @@ export const QasasUlAmbiyaModal: React.FC<QasasUlAmbiyaModalProps> = ({
   const paragraphRefs = useRef<Record<string, HTMLDivElement | null>>({});
 
   const speechSupported =
-    typeof window !== 'undefined' && 'speechSynthesis' in window;
+    isNativeTtsAvailable() ||
+    (typeof window !== 'undefined' && 'speechSynthesis' in window);
 
   const startKeepAliveAudio = useCallback(() => {
     const url = getQasasSilentLoopWavUrl();
@@ -298,6 +304,9 @@ export const QasasUlAmbiyaModal: React.FC<QasasUlAmbiyaModalProps> = ({
     activeUtteranceRef.current = null;
     stalledAdvanceRef.current = null;
     stopKeepAliveAudio();
+    if (isNativeTtsAvailable()) {
+      void stopNativeTts();
+    }
     if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
       try {
         window.speechSynthesis.cancel();
@@ -323,6 +332,9 @@ export const QasasUlAmbiyaModal: React.FC<QasasUlAmbiyaModalProps> = ({
       activeUtteranceRef.current = null;
       stalledAdvanceRef.current = null;
       stopKeepAliveAudio();
+      if (isNativeTtsAvailable()) {
+        void stopNativeTts();
+      }
       if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
         try {
           window.speechSynthesis.cancel();
@@ -335,7 +347,15 @@ export const QasasUlAmbiyaModal: React.FC<QasasUlAmbiyaModalProps> = ({
 
   // Chrome / Android Web Speech API watchdog: prevents 15s pause stall & silent onend drops across 8-12 paragraphs
   useEffect(() => {
-    if (!isOpen || !speechSupported || narrationStatus !== 'playing') return;
+    if (
+      !isOpen ||
+      isNativeTtsAvailable() ||
+      typeof window === 'undefined' ||
+      !('speechSynthesis' in window) ||
+      narrationStatus !== 'playing'
+    ) {
+      return;
+    }
     const timer = window.setInterval(() => {
       try {
         const synth = window.speechSynthesis;
@@ -453,6 +473,54 @@ export const QasasUlAmbiyaModal: React.FC<QasasUlAmbiyaModalProps> = ({
       narrationSessionRef.current += 1;
       const mySession = narrationSessionRef.current;
 
+      if (isNativeTtsAvailable()) {
+        void stopNativeTts();
+        setNarrationStatus('playing');
+
+        const speakNativeFrom = async (startIdx: number) => {
+          for (let idx = startIdx; idx < segments.length; idx += 1) {
+            if (narrationSessionRef.current !== mySession) return;
+            const seg = segments[idx];
+            resumeTargetRef.current = { storyId: story.id, segmentIdx: idx };
+            setActiveNarrationTarget(seg.target);
+
+            const elKey =
+              seg.target === 'sabaq' ? 'sabaq' : `para-${seg.target}`;
+            const el = paragraphRefs.current[elKey];
+            if (el) {
+              el.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+            }
+
+            const res = await speakNativeTts({
+              text: seg.text,
+              lang: 'hi-IN',
+              rate,
+              keepAlive: true,
+              title: `Qasas-ul-Ambiya · ${story.prophetName}`,
+              subtitle: story.titleHinglish,
+            });
+            if (narrationSessionRef.current !== mySession || res.aborted) {
+              return;
+            }
+            if (!res.completed) {
+              setNarrationStatus('idle');
+              setActiveNarrationTarget(null);
+              onNotifyToast?.('Hindi voice engine unavailable on this device.');
+              return;
+            }
+          }
+
+          if (narrationSessionRef.current === mySession) {
+            setNarrationStatus('idle');
+            setActiveNarrationTarget(null);
+            resumeTargetRef.current = { storyId: story.id, segmentIdx: 0 };
+          }
+        };
+
+        void speakNativeFrom(boundedStart);
+        return;
+      }
+
       try {
         window.speechSynthesis.cancel();
       } catch {
@@ -567,10 +635,15 @@ export const QasasUlAmbiyaModal: React.FC<QasasUlAmbiyaModalProps> = ({
       activeUtteranceRef.current = null;
       stalledAdvanceRef.current = null;
       stopKeepAliveAudio();
-      try {
-        window.speechSynthesis.cancel();
-      } catch {
-        // Ignore
+      if (isNativeTtsAvailable()) {
+        void stopNativeTts();
+      }
+      if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+        try {
+          window.speechSynthesis.cancel();
+        } catch {
+          // Ignore
+        }
       }
       setNarrationStatus('paused');
       return;

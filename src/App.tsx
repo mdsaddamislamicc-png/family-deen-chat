@@ -282,6 +282,7 @@ import {
 import {
   disableNativeSecureScreen,
   exitCapacitorApp,
+  getNativeAndroidPushPermissionStatus,
   hideNativeSplashScreen,
   isNativeAndroidApk,
   isNativeCapacitorPlatform,
@@ -4904,7 +4905,14 @@ export default function App() {
     }
     if (!currentUser || !isVerifiedForPresence) return;
 
-    void syncExistingPushTokenIfGranted(currentUser.id).catch(() => undefined);
+    void syncExistingPushTokenIfGranted(currentUser.id)
+      .then(async () => {
+        if (isNativeAndroidApk()) {
+          const nextPerm = await getNativeAndroidPushPermissionStatus();
+          setPushStatus(nextPerm);
+        }
+      })
+      .catch(() => undefined);
 
     let unsubscribeForeground: () => void = () => undefined;
     try {
