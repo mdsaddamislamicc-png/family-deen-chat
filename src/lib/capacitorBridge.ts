@@ -10,9 +10,29 @@ export interface NativeBackgroundSessionOptions {
   title?: string;
   subtitle?: string;
   callType?: 'voice' | 'video';
+  callId?: string;
+  callerId?: string;
+  callerAvatar?: string;
   ringing?: boolean;
   incomingRinging?: boolean;
   speaker?: boolean;
+}
+
+export interface NativeIncomingCallPayload {
+  callId: string;
+  senderId: string | null;
+  callerName: string | null;
+  callerAvatar: string | null;
+  callType: 'voice' | 'video';
+  action: 'ring' | 'accept' | 'reject';
+}
+
+export interface NativeCallWakePermissions {
+  sdkInt: number;
+  manufacturer: string;
+  ignoringBatteryOptimizations: boolean;
+  canUseFullScreenIntent: boolean;
+  notificationsEnabled: boolean;
 }
 
 export interface NativePlaylistTrack {
@@ -60,6 +80,28 @@ interface ScreenSecurityPluginInterface {
     title?: string;
     body?: string;
   }): Promise<{ triggered?: boolean; channelId?: string; reason?: string }>;
+  syncCallWatcherSession(options: {
+    enabled: boolean;
+    supabaseUrl?: string;
+    supabaseAnonKey?: string;
+    userId?: string;
+    accessToken?: string;
+    refreshToken?: string;
+    expiresAtMs?: number;
+  }): Promise<{ enabled?: boolean }>;
+  markCallDismissed(options: { callId: string }): Promise<{ dismissed?: boolean }>;
+  consumePendingIncomingCall(): Promise<Partial<NativeIncomingCallPayload>>;
+  getCallWakePermissions(): Promise<Partial<NativeCallWakePermissions>>;
+  requestIgnoreBatteryOptimizations(): Promise<{
+    opened?: boolean;
+    alreadyGranted?: boolean;
+  }>;
+  openFullScreenIntentSettings(): Promise<{ opened?: boolean }>;
+  openAppNotificationSettings(): Promise<{ opened?: boolean }>;
+  addListener(
+    eventName: 'nativeIncomingCall',
+    listenerFunc: (payload: Partial<NativeIncomingCallPayload>) => void
+  ): Promise<{ remove: () => Promise<void> }>;
 }
 
 interface NativeAudioPlayerPluginInterface {
@@ -107,11 +149,79 @@ interface NativeTTSPluginInterface {
   }>;
 }
 
+interface NativeScreenShareFrameEvent {
+  data?: string;
+  width?: number;
+  height?: number;
+  seq?: number;
+}
+
+interface NativeScreenSharePluginInterface {
+  isSupported(): Promise<{ supported?: boolean; sdkInt?: number }>;
+  isActive(): Promise<{ active?: boolean; width?: number; height?: number }>;
+  start(options?: {
+    maxDimension?: number;
+    fps?: number;
+    quality?: number;
+  }): Promise<{ started?: boolean; width?: number; height?: number }>;
+  stop(): Promise<{ stopped?: boolean }>;
+  ackFrame(options: { seq: number }): Promise<void>;
+  addListener(
+    eventName: 'screenFrame',
+    listenerFunc: (event: NativeScreenShareFrameEvent) => void
+  ): Promise<{ remove: () => Promise<void> }>;
+  addListener(
+    eventName: 'screenShareStopped',
+    listenerFunc: (event: { reason?: string }) => void
+  ): Promise<{ remove: () => Promise<void> }>;
+}
+
+export type NativeAppUpdateStatus =
+  | 'downloading'
+  | 'verifying'
+  | 'installing'
+  | 'permission_required'
+  | 'cancelled'
+  | 'error';
+
+export interface NativeAppUpdateProgressEvent {
+  status: NativeAppUpdateStatus;
+  progress: number;
+  downloadedBytes: number;
+  totalBytes: number;
+  message?: string;
+}
+
+interface AppUpdaterPluginInterface {
+  isSupported(): Promise<{ supported?: boolean; sdkInt?: number }>;
+  canRequestPackageInstalls(): Promise<{ allowed?: boolean }>;
+  openInstallPermissionSettings(): Promise<{ opened?: boolean }>;
+  downloadAndInstall(options: {
+    url: string;
+    expectedBytes?: number;
+  }): Promise<{ started?: boolean; alreadyRunning?: boolean }>;
+  installDownloadedApk(): Promise<{
+    launched?: boolean;
+    needsPermission?: boolean;
+    missingFile?: boolean;
+    error?: string;
+  }>;
+  cancelDownload(): Promise<{ cancelled?: boolean }>;
+  cleanupCachedApk(): Promise<{ cleaned?: boolean }>;
+  addListener(
+    eventName: 'updateProgress',
+    listenerFunc: (event: Partial<NativeAppUpdateProgressEvent>) => void
+  ): Promise<{ remove: () => Promise<void> }>;
+}
+
 const ScreenSecurity =
   registerPlugin<ScreenSecurityPluginInterface>('ScreenSecurity');
 const NativeAudioPlayer =
   registerPlugin<NativeAudioPlayerPluginInterface>('NativeAudioPlayer');
 const NativeTTS = registerPlugin<NativeTTSPluginInterface>('NativeTTS');
+const NativeScreenShare =
+  registerPlugin<NativeScreenSharePluginInterface>('NativeScreenShare');
+const AppUpdater = registerPlugin<AppUpdaterPluginInterface>('AppUpdater');
 
 export function isNativeCapacitorPlatform(): boolean {
   try {
@@ -303,6 +413,178 @@ export async function setNativeCallAudioRoute(speaker: boolean): Promise<boolean
   try {
     const res = await ScreenSecurity.setCallAudioRoute({ speaker });
     return Boolean(res?.applied ?? true);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Syncs Supabase auth credentials & userId to native Android KeepAliveForegroundService
+ * so incoming calls are detected every 2s even when the app is swiped away / killed.
+ * Passing enabled: false clears credentials on logout and stops the standby watcher.
+ */
+export async function syncNativeCallWatcherSession(options: {
+  enabled: boolean;
+  supabaseUrl?: string;
+  supabaseAnonKey?: string;
+  userId?: string;
+  accessToken?: string;
+  refreshToken?: string;
+  expiresAtMs?: number;
+}): Promise<boolean> {
+  if (!isNativeAndroidApk() || !isCapacitorPluginAvailable('ScreenSecurity')) {
+    return false;
+  }
+  try {
+    const res = await ScreenSecurity.syncCallWatcherSession(options);
+    return Boolean(res?.enabled);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Marks a callId dismissed inside native Android CallSessionPrefs, stops native ringtone
+ * & vibration, cancels the WhatsApp-style CallStyle notification, and closes IncomingCallActivity.
+ */
+export async function markNativeCallDismissed(callId: string): Promise<void> {
+  if (!callId || !isNativeAndroidApk() || !isCapacitorPluginAvailable('ScreenSecurity')) {
+    return;
+  }
+  try {
+    await ScreenSecurity.markCallDismissed({ callId });
+  } catch {
+    // ignore on older native wrappers
+  }
+}
+
+function normalizeNativeCallPayload(
+  raw: Partial<NativeIncomingCallPayload> | null | undefined
+): NativeIncomingCallPayload | null {
+  const callId = typeof raw?.callId === 'string' ? raw.callId.trim() : '';
+  if (!callId) return null;
+  const senderId =
+    typeof raw?.senderId === 'string' && raw.senderId.trim()
+      ? raw.senderId.trim()
+      : null;
+  const callerName =
+    typeof raw?.callerName === 'string' && raw.callerName.trim()
+      ? raw.callerName.trim()
+      : null;
+  const callerAvatar =
+    typeof raw?.callerAvatar === 'string' && raw.callerAvatar.trim()
+      ? raw.callerAvatar.trim()
+      : null;
+  const callType: 'voice' | 'video' =
+    raw?.callType === 'voice' ? 'voice' : 'video';
+  const action: 'ring' | 'accept' | 'reject' =
+    raw?.action === 'accept'
+      ? 'accept'
+      : raw?.action === 'reject'
+        ? 'reject'
+        : 'ring';
+  return { callId, senderId, callerName, callerAvatar, callType, action };
+}
+
+/**
+ * Reads & clears any cold-start incoming call payload queued by MainActivity / IncomingCallActivity.
+ */
+export async function consumePendingNativeIncomingCall(): Promise<NativeIncomingCallPayload | null> {
+  if (!isNativeAndroidApk() || !isCapacitorPluginAvailable('ScreenSecurity')) {
+    return null;
+  }
+  try {
+    const raw = await ScreenSecurity.consumePendingIncomingCall();
+    return normalizeNativeCallPayload(raw);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Subscribes to warm-resume / foreground incoming call events pushed by native Java code.
+ */
+export async function subscribeNativeIncomingCall(
+  listener: (payload: NativeIncomingCallPayload) => void
+): Promise<() => void> {
+  if (!isNativeAndroidApk() || !isCapacitorPluginAvailable('ScreenSecurity')) {
+    return () => undefined;
+  }
+  try {
+    const handle = await ScreenSecurity.addListener('nativeIncomingCall', (raw) => {
+      const normalized = normalizeNativeCallPayload(raw);
+      if (normalized) {
+        listener(normalized);
+      }
+    });
+    return () => {
+      try {
+        void handle.remove().catch(() => undefined);
+      } catch {
+        // ignore
+      }
+    };
+  } catch {
+    return () => undefined;
+  }
+}
+
+export async function getNativeCallWakePermissions(): Promise<NativeCallWakePermissions | null> {
+  if (!isNativeAndroidApk() || !isCapacitorPluginAvailable('ScreenSecurity')) {
+    return null;
+  }
+  try {
+    const res = await ScreenSecurity.getCallWakePermissions();
+    return {
+      sdkInt: typeof res?.sdkInt === 'number' ? res.sdkInt : 30,
+      manufacturer: typeof res?.manufacturer === 'string' ? res.manufacturer : '',
+      ignoringBatteryOptimizations:
+        res?.ignoringBatteryOptimizations !== false,
+      canUseFullScreenIntent: res?.canUseFullScreenIntent !== false,
+      notificationsEnabled: res?.notificationsEnabled !== false,
+    };
+  } catch {
+    return null;
+  }
+}
+
+export async function requestNativeIgnoreBatteryOptimizations(): Promise<{
+  opened: boolean;
+  alreadyGranted: boolean;
+}> {
+  if (!isNativeAndroidApk() || !isCapacitorPluginAvailable('ScreenSecurity')) {
+    return { opened: false, alreadyGranted: true };
+  }
+  try {
+    const res = await ScreenSecurity.requestIgnoreBatteryOptimizations();
+    return {
+      opened: Boolean(res?.opened),
+      alreadyGranted: Boolean(res?.alreadyGranted),
+    };
+  } catch {
+    return { opened: false, alreadyGranted: false };
+  }
+}
+
+export async function openNativeFullScreenIntentSettings(): Promise<boolean> {
+  if (!isNativeAndroidApk() || !isCapacitorPluginAvailable('ScreenSecurity')) {
+    return false;
+  }
+  try {
+    const res = await ScreenSecurity.openFullScreenIntentSettings();
+    return Boolean(res?.opened);
+  } catch {
+    return false;
+  }
+}
+
+export async function openNativeAppNotificationSettings(): Promise<boolean> {
+  if (!isNativeAndroidApk() || !isCapacitorPluginAvailable('ScreenSecurity')) {
+    return false;
+  }
+  try {
+    const res = await ScreenSecurity.openAppNotificationSettings();
+    return Boolean(res?.opened);
   } catch {
     return false;
   }
@@ -976,4 +1258,444 @@ export async function subscribeNativeAndroidPushEvents(callbacks: {
       }
     }
   };
+}
+
+export interface NativeScreenShareSession {
+  stream: MediaStream;
+  track: MediaStreamTrack;
+  stop: () => Promise<void>;
+}
+
+interface CanvasCaptureTrackLike extends MediaStreamTrack {
+  requestFrame?: () => void;
+}
+
+function base64ToJpegBlob(base64: string): Blob {
+  const binary = window.atob(base64);
+  const len = binary.length;
+  const bytes = new Uint8Array(len);
+  for (let i = 0; i < len; i += 1) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return new Blob([bytes], { type: 'image/jpeg' });
+}
+
+function toEvenDimension(value: number, fallback: number): number {
+  const n = Number.isFinite(value) && value >= 64 ? Math.round(value) : fallback;
+  return Math.max(2, n & ~1);
+}
+
+/**
+ * True when running inside the native Android APK with NativeScreenShare (MediaProjection) compiled in.
+ */
+export function isNativeScreenShareAvailable(): boolean {
+  return (
+    isNativeAndroidApk() && isCapacitorPluginAvailable('NativeScreenShare')
+  );
+}
+
+/**
+ * Safely releases any active Android MediaProjection foreground service session.
+ */
+export async function stopNativeScreenShare(): Promise<void> {
+  if (!isNativeScreenShareAvailable()) return;
+  try {
+    await NativeScreenShare.stop();
+  } catch {
+    // ignore if already stopped or older native wrapper
+  }
+}
+
+/**
+ * Requests Android MediaProjection consent via NativeScreenSharePlugin and pumps live
+ * captured frames into an offscreen HTMLCanvasElement MediaStreamTrack ready for WebRTC
+ * RTCRtpSender.replaceTrack() or RTCPeerConnection.addTrack().
+ */
+export async function startNativeScreenShareStream(options?: {
+  maxDimension?: number;
+  fps?: number;
+  quality?: number;
+  onSystemStopped?: (reason: string) => void;
+}): Promise<NativeScreenShareSession> {
+  if (!isNativeScreenShareAvailable()) {
+    throw new Error('Native Android screen sharing is unavailable on this build.');
+  }
+  if (typeof document === 'undefined') {
+    throw new Error('Document unavailable for screen capture canvas.');
+  }
+
+  const maxDimension = options?.maxDimension ?? 960;
+  const fps = options?.fps ?? 12;
+  const quality = options?.quality ?? 70;
+
+  let disposed = false;
+  let decoding = false;
+  let queuedFrame: NativeScreenShareFrameEvent | null = null;
+  let frameHandle: { remove: () => Promise<void> } | null = null;
+  let stopHandle: { remove: () => Promise<void> } | null = null;
+  let heartbeatTimer: number | null = null;
+  let canvas: HTMLCanvasElement | null = null;
+  let ctx: CanvasRenderingContext2D | null = null;
+  let captureTrack: CanvasCaptureTrackLike | null = null;
+  let stopTriggeredByUser = false;
+
+  const cleanupLocalOnly = () => {
+    if (disposed) return;
+    disposed = true;
+    queuedFrame = null;
+    if (heartbeatTimer !== null) {
+      window.clearInterval(heartbeatTimer);
+      heartbeatTimer = null;
+    }
+    if (frameHandle) {
+      const h = frameHandle;
+      frameHandle = null;
+      try {
+        void h.remove().catch(() => undefined);
+      } catch {
+        // ignore
+      }
+    }
+    if (stopHandle) {
+      const h = stopHandle;
+      stopHandle = null;
+      try {
+        void h.remove().catch(() => undefined);
+      } catch {
+        // ignore
+      }
+    }
+    if (captureTrack) {
+      const t = captureTrack;
+      captureTrack = null;
+      try {
+        t.stop();
+      } catch {
+        // ignore
+      }
+    }
+    if (canvas) {
+      try {
+        canvas.width = 2;
+        canvas.height = 2;
+      } catch {
+        // ignore
+      }
+      canvas = null;
+      ctx = null;
+    }
+  };
+
+  const drawFrame = async (frame: NativeScreenShareFrameEvent) => {
+    if (disposed || !canvas || !ctx || !frame.data) return;
+    const seq = typeof frame.seq === 'number' ? frame.seq : 0;
+
+    try {
+      const blob = base64ToJpegBlob(frame.data);
+      if (typeof createImageBitmap === 'function') {
+        const bitmap = await createImageBitmap(blob);
+        try {
+          if (disposed || !canvas || !ctx) return;
+          const nextW = toEvenDimension(frame.width || bitmap.width, canvas.width);
+          const nextH = toEvenDimension(frame.height || bitmap.height, canvas.height);
+          if (canvas.width !== nextW || canvas.height !== nextH) {
+            canvas.width = nextW;
+            canvas.height = nextH;
+          }
+          ctx.drawImage(bitmap, 0, 0, nextW, nextH);
+          captureTrack?.requestFrame?.();
+        } finally {
+          try {
+            bitmap.close();
+          } catch {
+            // ignore
+          }
+        }
+      } else {
+        const url = URL.createObjectURL(blob);
+        try {
+          await new Promise<void>((resolve, reject) => {
+            const img = new Image();
+            img.onload = () => {
+              if (!disposed && canvas && ctx) {
+                const nextW = toEvenDimension(
+                  frame.width || img.naturalWidth,
+                  canvas.width
+                );
+                const nextH = toEvenDimension(
+                  frame.height || img.naturalHeight,
+                  canvas.height
+                );
+                if (canvas.width !== nextW || canvas.height !== nextH) {
+                  canvas.width = nextW;
+                  canvas.height = nextH;
+                }
+                ctx.drawImage(img, 0, 0, nextW, nextH);
+                captureTrack?.requestFrame?.();
+              }
+              resolve();
+            };
+            img.onerror = () => reject(new Error('Frame decode error'));
+            img.src = url;
+          });
+        } finally {
+          URL.revokeObjectURL(url);
+        }
+      }
+    } catch {
+      // Skip occasional corrupt/interrupted frame cleanly
+    } finally {
+      if (!disposed && seq > 0) {
+        void NativeScreenShare.ackFrame({ seq }).catch(() => undefined);
+      }
+    }
+  };
+
+  const pumpQueue = () => {
+    if (disposed || decoding || !queuedFrame) return;
+    const next = queuedFrame;
+    queuedFrame = null;
+    decoding = true;
+    void drawFrame(next).finally(() => {
+      decoding = false;
+      if (!disposed && queuedFrame) {
+        pumpQueue();
+      }
+    });
+  };
+
+  // Attach listeners before start() so the initial MediaProjection frame & early revoke are never missed
+  frameHandle = await NativeScreenShare.addListener('screenFrame', (ev) => {
+    if (disposed || !ev?.data) return;
+    queuedFrame = ev;
+    if (canvas && ctx) {
+      pumpQueue();
+    }
+  });
+
+  stopHandle = await NativeScreenShare.addListener('screenShareStopped', (ev) => {
+    if (disposed) return;
+    const reason = typeof ev?.reason === 'string' ? ev.reason : 'stopped';
+    cleanupLocalOnly();
+    if (!stopTriggeredByUser) {
+      options?.onSystemStopped?.(reason);
+    }
+  });
+
+  let startRes: { started?: boolean; width?: number; height?: number };
+  try {
+    startRes = await NativeScreenShare.start({ maxDimension, fps, quality });
+  } catch (err) {
+    cleanupLocalOnly();
+    const code =
+      err && typeof err === 'object' && 'code' in err
+        ? String((err as { code?: unknown }).code || '')
+        : '';
+    const msg =
+      err && typeof err === 'object' && 'message' in err
+        ? String((err as { message?: unknown }).message || '')
+        : String(err || '');
+    if (
+      code.toUpperCase() === 'CANCELLED' ||
+      /cancel|denied|not granted/i.test(msg)
+    ) {
+      const cancelErr = new Error(msg || 'Screen share cancelled');
+      cancelErr.name = 'NotAllowedError';
+      throw cancelErr;
+    }
+    throw err;
+  }
+
+  if (disposed || !startRes?.started) {
+    cleanupLocalOnly();
+    await stopNativeScreenShare();
+    throw new Error('Android screen share did not start.');
+  }
+
+  const initW = toEvenDimension(startRes.width || 540, 540);
+  const initH = toEvenDimension(startRes.height || 960, 960);
+
+  canvas = document.createElement('canvas');
+  canvas.width = initW;
+  canvas.height = initH;
+  ctx = canvas.getContext('2d', { alpha: false, desynchronized: true });
+  if (!ctx) {
+    cleanupLocalOnly();
+    await stopNativeScreenShare();
+    throw new Error('Could not initialize 2D canvas for screen sharing.');
+  }
+
+  // Paint initial dark frame so WebRTC encoder starts cleanly before first screen redraw
+  ctx.fillStyle = '#0B141A';
+  ctx.fillRect(0, 0, initW, initH);
+
+  const captureStreamFn = (
+    canvas as HTMLCanvasElement & {
+      captureStream?: (frameRate?: number) => MediaStream;
+    }
+  ).captureStream;
+  if (typeof captureStreamFn !== 'function') {
+    cleanupLocalOnly();
+    await stopNativeScreenShare();
+    throw new Error('Canvas captureStream is not supported in this WebView.');
+  }
+
+  const stream = captureStreamFn.call(canvas, fps);
+  const track = stream.getVideoTracks()[0] as CanvasCaptureTrackLike | undefined;
+  if (!track) {
+    cleanupLocalOnly();
+    await stopNativeScreenShare();
+    throw new Error('Could not create video track from screen capture canvas.');
+  }
+  captureTrack = track;
+
+  // Render any frame that arrived right before canvas initialized
+  if (queuedFrame) {
+    pumpQueue();
+  } else {
+    captureTrack.requestFrame?.();
+  }
+
+  // Gentle 1fps heartbeat keeps WebRTC encoder alive on static screens & backgrounded apps
+  heartbeatTimer = window.setInterval(() => {
+    if (disposed || !captureTrack) return;
+    try {
+      captureTrack.requestFrame?.();
+    } catch {
+      // ignore
+    }
+  }, 1000);
+
+  const stop = async () => {
+    stopTriggeredByUser = true;
+    cleanupLocalOnly();
+    await stopNativeScreenShare();
+  };
+
+  return { stream, track, stop };
+}
+
+/**
+ * True when running inside the native Android APK with AppUpdater compiled in.
+ */
+export function isNativeAppUpdaterAvailable(): boolean {
+  return isNativeAndroidApk() && isCapacitorPluginAvailable('AppUpdater');
+}
+
+export async function subscribeNativeAppUpdateProgress(
+  listener: (event: NativeAppUpdateProgressEvent) => void
+): Promise<() => void> {
+  if (!isNativeAppUpdaterAvailable()) {
+    return () => undefined;
+  }
+  try {
+    const handle = await AppUpdater.addListener('updateProgress', (raw) => {
+      const status: NativeAppUpdateStatus =
+        raw?.status === 'verifying' ||
+        raw?.status === 'installing' ||
+        raw?.status === 'permission_required' ||
+        raw?.status === 'cancelled' ||
+        raw?.status === 'error'
+          ? raw.status
+          : 'downloading';
+      const progress =
+        typeof raw?.progress === 'number' && Number.isFinite(raw.progress)
+          ? Math.max(0, Math.min(100, Math.round(raw.progress)))
+          : 0;
+      const downloadedBytes =
+        typeof raw?.downloadedBytes === 'number' &&
+        Number.isFinite(raw.downloadedBytes)
+          ? Math.max(0, raw.downloadedBytes)
+          : 0;
+      const totalBytes =
+        typeof raw?.totalBytes === 'number' && Number.isFinite(raw.totalBytes)
+          ? Math.max(0, raw.totalBytes)
+          : 0;
+      listener({
+        status,
+        progress,
+        downloadedBytes,
+        totalBytes,
+        message: typeof raw?.message === 'string' ? raw.message : undefined,
+      });
+    });
+    return () => {
+      try {
+        void handle.remove().catch(() => undefined);
+      } catch {
+        // ignore
+      }
+    };
+  } catch {
+    return () => undefined;
+  }
+}
+
+export async function startNativeApkDownloadAndInstall(options: {
+  url: string;
+  expectedBytes?: number;
+}): Promise<{ started: boolean; alreadyRunning?: boolean }> {
+  if (!isNativeAppUpdaterAvailable()) {
+    return { started: false };
+  }
+  const res = await AppUpdater.downloadAndInstall(options);
+  return {
+    started: Boolean(res?.started),
+    alreadyRunning: Boolean(res?.alreadyRunning),
+  };
+}
+
+export async function cancelNativeApkDownload(): Promise<void> {
+  if (!isNativeAppUpdaterAvailable()) return;
+  try {
+    await AppUpdater.cancelDownload();
+  } catch {
+    // ignore
+  }
+}
+
+export async function canRequestNativePackageInstalls(): Promise<boolean> {
+  if (!isNativeAppUpdaterAvailable()) return false;
+  try {
+    const res = await AppUpdater.canRequestPackageInstalls();
+    return Boolean(res?.allowed);
+  } catch {
+    return false;
+  }
+}
+
+export async function openNativeInstallPermissionSettings(): Promise<boolean> {
+  if (!isNativeAppUpdaterAvailable()) return false;
+  try {
+    const res = await AppUpdater.openInstallPermissionSettings();
+    return Boolean(res?.opened);
+  } catch {
+    return false;
+  }
+}
+
+export async function installDownloadedNativeApk(): Promise<{
+  launched: boolean;
+  needsPermission: boolean;
+  missingFile?: boolean;
+  error?: string;
+}> {
+  if (!isNativeAppUpdaterAvailable()) {
+    return { launched: false, needsPermission: false };
+  }
+  try {
+    const res = await AppUpdater.installDownloadedApk();
+    return {
+      launched: Boolean(res?.launched),
+      needsPermission: Boolean(res?.needsPermission),
+      missingFile: Boolean(res?.missingFile),
+      error: typeof res?.error === 'string' ? res.error : undefined,
+    };
+  } catch {
+    return {
+      launched: false,
+      needsPermission: false,
+      error: 'Could not open Android package installer.',
+    };
+  }
 }

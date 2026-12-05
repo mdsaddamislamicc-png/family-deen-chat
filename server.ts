@@ -1481,7 +1481,13 @@ ${JSON.stringify(texts)}`,
           senderName,
           ...(resolvedSenderAvatar ? { senderAvatar: resolvedSenderAvatar } : {}),
           eventType,
-          ...(isSafeCheckIn ? { type: 'safe_checkin' } : {}),
+          ...(isSafeCheckIn
+            ? { type: 'safe_checkin' }
+            : isIncomingCall
+              ? { type: 'incoming_call' }
+              : eventType === 'call_cancel'
+                ? { type: 'call_cancel' }
+                : {}),
           urgency: 'high',
           url: targetUrl,
           ...(isSosEmergency && alertId ? { alertId } : {}),

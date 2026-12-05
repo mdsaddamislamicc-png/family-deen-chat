@@ -26,8 +26,12 @@ import {
   disableNativeSecureScreen,
   enableNativeSecureScreen,
   isNativeAndroidApk,
+  isNativeScreenShareAvailable,
+  type NativeScreenShareSession,
   setNativeBackgroundSession,
   setNativeCallAudioRoute,
+  startNativeScreenShareStream,
+  stopNativeScreenShare,
 } from '../lib/capacitorBridge';
 import { FamilyProfile, reconnectSupabaseRealtime, supabase } from '../lib/supabase';
 import {
@@ -323,6 +327,8 @@ export const CallOverlayModal: React.FC<CallOverlayModalProps> = ({
   const isScreenSharingRef = useRef<boolean>(false);
   const screenStreamRef = useRef<MediaStream | null>(null);
   const screenTrackRef = useRef<MediaStreamTrack | null>(null);
+  const nativeScreenShareRef = useRef<NativeScreenShareSession | null>(null);
+  const renegotiateRetryTimerRef = useRef<number | null>(null);
   const stoppingScreenShareRef = useRef<boolean>(false);
   const preScreenShareCameraOffRef = useRef<boolean>(false);
   const displayMediaPickerOpenRef = useRef<boolean>(false);
@@ -974,6 +980,17 @@ export const CallOverlayModal: React.FC<CallOverlayModalProps> = ({
     }
 
     teardownRemoteAudioBoost(true);
+    if (renegotiateRetryTimerRef.current !== null) {
+      window.clearTimeout(renegotiateRetryTimerRef.current);
+      renegotiateRetryTimerRef.current = null;
+    }
+    if (nativeScreenShareRef.current) {
+      const nativeSession = nativeScreenShareRef.current;
+      nativeScreenShareRef.current = null;
+      void nativeSession.stop().catch(() => undefined);
+    } else if (isScreenSharingRef.current) {
+      void stopNativeScreenShare();
+    }
     if (screenTrackRef.current) {
       screenTrackRef.current.onended = null;
       screenTrackRef.current = null;
@@ -1261,7 +1278,7 @@ export const CallOverlayModal: React.FC<CallOverlayModalProps> = ({
 
     const handleVisibilityChange = () => {
       if (document.visibilityState === 'hidden') {
-        if (displayMediaPickerOpenRef.current) return;
+        if (displayMediaPickerOpenRef.current || isScreenSharingRef.current) return;
         triggerPrivacyCaptureShield('App backgrounded / notification or record shade opened');
       } else if (document.visibilityState === 'visible') {
         setPrivacyCurtainCanDismiss(true);
@@ -1269,7 +1286,11 @@ export const CallOverlayModal: React.FC<CallOverlayModalProps> = ({
     };
 
     const handleWindowBlur = () => {
-      if (displayMediaPickerOpenRef.current || phaseRef.current !== 'connected') {
+      if (
+        displayMediaPickerOpenRef.current ||
+        isScreenSharingRef.current ||
+        phaseRef.current !== 'connected'
+      ) {
         return;
       }
       triggerPrivacyCaptureShield('Window lost focus / notification shade or screen recorder opened');
@@ -2173,6 +2194,9 @@ export const CallOverlayModal: React.FC<CallOverlayModalProps> = ({
       title: peer.full_name,
       subtitle,
       callType,
+      callId: session.callId,
+      callerId: peer.id,
+      callerAvatar: peer.avatar_url || undefined,
       ringing: isRinging,
       incomingRinging: isIncomingRinging,
       speaker: nativeSpeakerOnRef.current,
@@ -2213,12 +2237,28 @@ export const CallOverlayModal: React.FC<CallOverlayModalProps> = ({
     return () => {
       cancelled = true;
     };
-  }, [callType, isReconnecting, peer.full_name, phase, stopRingtone]);
+  }, [
+    callType,
+    isReconnecting,
+    peer.avatar_url,
+    peer.full_name,
+    peer.id,
+    phase,
+    session.callId,
+    stopRingtone,
+  ]);
 
   // Stop native KeepAliveForegroundService + clear MediaSession strictly when the call overlay unmounts
   useEffect(() => {
     return () => {
       nativeRingtoneActiveRef.current = false;
+      if (nativeScreenShareRef.current) {
+        const activeNativeShare = nativeScreenShareRef.current;
+        nativeScreenShareRef.current = null;
+        void activeNativeShare.stop().catch(() => undefined);
+      } else if (isScreenSharingRef.current) {
+        void stopNativeScreenShare();
+      }
       void setNativeBackgroundSession({
         active: false,
         mode: 'call',
@@ -2903,6 +2943,75 @@ export const CallOverlayModal: React.FC<CallOverlayModalProps> = ({
         if (!data || data.callId !== callId || closedRef.current) return;
         handleRemoteRejectSignal({ reason: 'busy' });
       })
+      .on('broadcast', { event: 'renegotiate-offer' }, async ({ payload }) => {
+        const data = payload as {
+          callId?: string;
+          senderId?: string;
+          sdp?: RTCSessionDescriptionInit;
+        } | null;
+        if (
+          !data ||
+          data.callId !== callId ||
+          !data.sdp?.sdp ||
+          data.senderId === currentUserRef.current.id ||
+          closedRef.current
+        ) {
+          return;
+        }
+        const pc = pcRef.current;
+        if (!pc || pc.signalingState === 'closed') return;
+        try {
+          if (pc.signalingState !== 'stable') {
+            if (direction === 'incoming') {
+              await pc.setLocalDescription({ type: 'rollback' });
+            } else {
+              return;
+            }
+          }
+          await pc.setRemoteDescription(new RTCSessionDescription(data.sdp));
+          const answer = await pc.createAnswer();
+          await pc.setLocalDescription(answer);
+          await sendRoomSignal(
+            'renegotiate-answer',
+            {
+              senderId: currentUserRef.current.id,
+              sdp: answer,
+            },
+            { preferHttpAlso: true }
+          );
+          await flushPendingIceCandidates(pc);
+        } catch {
+          // Ignore transient mid-call renegotiation race without disrupting audio
+        }
+      })
+      .on('broadcast', { event: 'renegotiate-answer' }, async ({ payload }) => {
+        const data = payload as {
+          callId?: string;
+          senderId?: string;
+          sdp?: RTCSessionDescriptionInit;
+        } | null;
+        if (
+          !data ||
+          data.callId !== callId ||
+          !data.sdp?.sdp ||
+          data.senderId === currentUserRef.current.id ||
+          closedRef.current
+        ) {
+          return;
+        }
+        const pc = pcRef.current;
+        if (!pc || pc.signalingState !== 'have-local-offer') return;
+        try {
+          if (renegotiateRetryTimerRef.current !== null) {
+            window.clearTimeout(renegotiateRetryTimerRef.current);
+            renegotiateRetryTimerRef.current = null;
+          }
+          await pc.setRemoteDescription(new RTCSessionDescription(data.sdp));
+          await flushPendingIceCandidates(pc);
+        } catch {
+          // Ignore duplicate mid-call renegotiation answer
+        }
+      })
       .on('broadcast', { event: 'media-state' }, ({ payload }) => {
         const data = payload as {
           callId?: string;
@@ -3569,7 +3678,9 @@ export const CallOverlayModal: React.FC<CallOverlayModalProps> = ({
   };
 
   const canAutoHideControls =
-    callType === 'video' && phase === 'connected' && !isReconnecting;
+    (callType === 'video' || remoteScreenSharing) &&
+    phase === 'connected' &&
+    !isReconnecting;
   const shouldShowControls = !canAutoHideControls || controlsVisible;
 
   const scheduleControlsAutoHide = useCallback(() => {
@@ -3848,6 +3959,53 @@ export const CallOverlayModal: React.FC<CallOverlayModalProps> = ({
     }
   };
 
+  const triggerMidCallRenegotiation = useCallback(
+    async (pc: RTCPeerConnection) => {
+      if (closedRef.current || pc.signalingState === 'closed') return;
+      if (pc.signalingState !== 'stable') {
+        await new Promise<void>((resolve) => window.setTimeout(resolve, 350));
+      }
+      if (closedRef.current || pc.signalingState !== 'stable') return;
+      try {
+        const offer = await pc.createOffer();
+        await pc.setLocalDescription(offer);
+        await sendRoomSignal(
+          'renegotiate-offer',
+          {
+            senderId: currentUserRef.current.id,
+            sdp: offer,
+          },
+          { preferHttpAlso: true }
+        );
+        if (renegotiateRetryTimerRef.current !== null) {
+          window.clearTimeout(renegotiateRetryTimerRef.current);
+        }
+        renegotiateRetryTimerRef.current = window.setTimeout(() => {
+          renegotiateRetryTimerRef.current = null;
+          const activePc = pcRef.current;
+          if (
+            !closedRef.current &&
+            activePc === pc &&
+            activePc.signalingState === 'have-local-offer' &&
+            activePc.localDescription
+          ) {
+            void sendRoomSignal(
+              'renegotiate-offer',
+              {
+                senderId: currentUserRef.current.id,
+                sdp: activePc.localDescription,
+              },
+              { preferHttpAlso: true }
+            );
+          }
+        }, 1600);
+      } catch {
+        // Ignore transient renegotiation failure; audio stays connected
+      }
+    },
+    [sendRoomSignal]
+  );
+
   const stopScreenShareAndRestoreCamera = useCallback(async () => {
     if (stoppingScreenShareRef.current || closedRef.current) return;
     stoppingScreenShareRef.current = true;
@@ -3855,6 +4013,19 @@ export const CallOverlayModal: React.FC<CallOverlayModalProps> = ({
 
     try {
       const stream = localStreamRef.current;
+
+      if (renegotiateRetryTimerRef.current !== null) {
+        window.clearTimeout(renegotiateRetryTimerRef.current);
+        renegotiateRetryTimerRef.current = null;
+      }
+
+      if (nativeScreenShareRef.current) {
+        const nativeSession = nativeScreenShareRef.current;
+        nativeScreenShareRef.current = null;
+        await nativeSession.stop().catch(() => undefined);
+      } else if (isNativeScreenShareAvailable()) {
+        await stopNativeScreenShare();
+      }
 
       if (screenTrackRef.current) {
         screenTrackRef.current.onended = null;
@@ -3874,7 +4045,7 @@ export const CallOverlayModal: React.FC<CallOverlayModalProps> = ({
         screenStreamRef.current = null;
       }
 
-      // Also remove any leftover non-camera video tracks before restoring camera
+      // Remove any leftover non-camera video tracks before restoring camera / voice state
       if (stream) {
         stream.getVideoTracks().forEach((t) => {
           stream.removeTrack(t);
@@ -3892,6 +4063,43 @@ export const CallOverlayModal: React.FC<CallOverlayModalProps> = ({
         void enableNativeSecureScreen();
       } else {
         void disableNativeSecureScreen();
+      }
+
+      // Voice call: detach video track cleanly without turning on camera
+      if (callType !== 'video') {
+        const pc = pcRef.current;
+        if (pc && pc.signalingState !== 'closed') {
+          const videoSender = pc
+            .getSenders()
+            .find(
+              (s) =>
+                s.track?.kind === 'video' ||
+                (!s.track &&
+                  pc
+                    .getTransceivers()
+                    .some(
+                      (tr) => tr.sender === s && tr.receiver.track?.kind === 'video'
+                    ))
+            );
+          if (videoSender) {
+            await videoSender.replaceTrack(null).catch(() => undefined);
+          }
+        }
+        setCameraOff(true);
+        if (stream) {
+          attachLocalStreamToVideo(stream);
+        }
+        void sendRoomSignal(
+          'media-state',
+          {
+            senderId: currentUserRef.current.id,
+            micMuted: micMutedRef.current,
+            cameraOff: true,
+            screenSharing: false,
+          },
+          { preferHttpAlso: true }
+        );
+        return;
       }
 
       const restoreCameraOff = preScreenShareCameraOffRef.current;
@@ -3954,12 +4162,16 @@ export const CallOverlayModal: React.FC<CallOverlayModalProps> = ({
         }
       }
 
-      void sendRoomSignal('media-state', {
-        senderId: currentUserRef.current.id,
-        micMuted: micMutedRef.current,
-        cameraOff: result.track ? restoreCameraOff : true,
-        screenSharing: false,
-      });
+      void sendRoomSignal(
+        'media-state',
+        {
+          senderId: currentUserRef.current.id,
+          micMuted: micMutedRef.current,
+          cameraOff: result.track ? restoreCameraOff : true,
+          screenSharing: false,
+        },
+        { preferHttpAlso: true }
+      );
 
       if (canAutoHideControls) {
         setControlsVisible(true);
@@ -3980,7 +4192,7 @@ export const CallOverlayModal: React.FC<CallOverlayModalProps> = ({
   }, [attachLocalStreamToVideo, callType, canAutoHideControls, scheduleControlsAutoHide, sendRoomSignal]);
 
   const handleToggleScreenShare = async () => {
-    if (callType !== 'video' || togglingScreenShare) return;
+    if (togglingScreenShare) return;
 
     if (canAutoHideControls) {
       setControlsVisible(true);
@@ -3992,36 +4204,64 @@ export const CallOverlayModal: React.FC<CallOverlayModalProps> = ({
       return;
     }
 
-    if (
-      typeof navigator === 'undefined' ||
-      !navigator.mediaDevices?.getDisplayMedia
-    ) {
+    const useNativeAndroidProjection = isNativeScreenShareAvailable();
+    const hasWebDisplayMedia =
+      typeof navigator !== 'undefined' &&
+      typeof navigator.mediaDevices?.getDisplayMedia === 'function';
+
+    if (!useNativeAndroidProjection && !hasWebDisplayMedia) {
       onNotifyToast(
-        'Screen sharing is supported on Android Chrome and Desktop browsers.'
+        isNativeAndroidApk()
+          ? 'Please update to the latest APK to use native Android screen sharing.'
+          : 'Screen sharing is supported in the Android app and modern desktop browsers.'
       );
       return;
     }
 
     const pc = pcRef.current;
     if (!pc || (phaseRef.current !== 'connected' && phaseRef.current !== 'connecting')) {
-      onNotifyToast('Wait for the video call to connect before sharing your screen.');
+      onNotifyToast('Wait for the call to connect before sharing your screen.');
       return;
     }
 
     setTogglingScreenShare(true);
     displayMediaPickerOpenRef.current = true;
     await disableNativeSecureScreen();
+
+    let startedNativeSession: NativeScreenShareSession | null = null;
     try {
-      const displayStream = await navigator.mediaDevices.getDisplayMedia({
-        video: { frameRate: { ideal: 30, max: 30 } },
-        audio: false,
-      });
+      let displayStream: MediaStream;
+      let screenTrack: MediaStreamTrack | undefined;
+
+      if (useNativeAndroidProjection) {
+        startedNativeSession = await startNativeScreenShareStream({
+          maxDimension: videoQualityModeRef.current === 'data_saver' ? 720 : 960,
+          fps: videoQualityModeRef.current === 'data_saver' ? 10 : 12,
+          quality: videoQualityModeRef.current === 'data_saver' ? 60 : 72,
+          onSystemStopped: () => {
+            if (!closedRef.current && isScreenSharingRef.current) {
+              void stopScreenShareAndRestoreCamera();
+            }
+          },
+        });
+        displayStream = startedNativeSession.stream;
+        screenTrack = startedNativeSession.track;
+      } else {
+        displayStream = await navigator.mediaDevices.getDisplayMedia({
+          video: { frameRate: { ideal: 30, max: 30 } },
+          audio: false,
+        });
+        screenTrack = displayStream.getVideoTracks()[0];
+      }
       displayMediaPickerOpenRef.current = false;
 
-      const screenTrack = displayStream.getVideoTracks()[0];
       if (!screenTrack) {
-        stopMediaStream(displayStream);
-        if (!closedRef.current && !isMinimizedRef.current) {
+        if (startedNativeSession) {
+          await startedNativeSession.stop().catch(() => undefined);
+        } else {
+          stopMediaStream(displayStream);
+        }
+        if (callType === 'video' && !closedRef.current && !isMinimizedRef.current) {
           void enableNativeSecureScreen();
         }
         onNotifyToast('No screen video track was selected.');
@@ -4029,7 +4269,11 @@ export const CallOverlayModal: React.FC<CallOverlayModalProps> = ({
       }
 
       if (closedRef.current || !pcRef.current) {
-        stopMediaStream(displayStream);
+        if (startedNativeSession) {
+          await startedNativeSession.stop().catch(() => undefined);
+        } else {
+          stopMediaStream(displayStream);
+        }
         void disableNativeSecureScreen();
         return;
       }
@@ -4038,23 +4282,37 @@ export const CallOverlayModal: React.FC<CallOverlayModalProps> = ({
       applyNativeVideoTrackHint(screenTrack, 'screen');
 
       const activePc = pcRef.current;
+      const transceivers = activePc.getTransceivers();
       const videoSender = activePc
         .getSenders()
         .find(
           (s) =>
             s.track?.kind === 'video' ||
             (!s.track &&
-              activePc
-                .getTransceivers()
-                .some((tr) => tr.sender === s && tr.receiver.track?.kind === 'video'))
+              transceivers.some(
+                (tr) => tr.sender === s && tr.receiver.track?.kind === 'video'
+              ))
         );
 
       const stream = localStreamRef.current || new MediaStream();
+      localStreamRef.current = stream;
+      let needsRenegotiation = false;
+
       if (videoSender) {
+        const matchedTr = transceivers.find((tr) => tr.sender === videoSender);
+        if (
+          matchedTr &&
+          (matchedTr.direction === 'recvonly' || matchedTr.direction === 'inactive')
+        ) {
+          matchedTr.direction = 'sendrecv';
+          needsRenegotiation = true;
+        }
         await videoSender.replaceTrack(screenTrack);
       } else {
         activePc.addTrack(screenTrack, stream);
+        needsRenegotiation = true;
       }
+
       await applyAdaptiveVideoSenderParameters(
         activePc,
         'screen',
@@ -4063,7 +4321,7 @@ export const CallOverlayModal: React.FC<CallOverlayModalProps> = ({
 
       // Stop and detach camera video tracks while screen sharing (keeping mic audio intact)
       stream.getVideoTracks().forEach((oldTrack) => {
-        if (oldTrack.id === screenTrack.id) return;
+        if (oldTrack.id === screenTrack!.id) return;
         stream.removeTrack(oldTrack);
         try {
           oldTrack.stop();
@@ -4073,6 +4331,8 @@ export const CallOverlayModal: React.FC<CallOverlayModalProps> = ({
       });
 
       stream.addTrack(screenTrack);
+      nativeScreenShareRef.current = startedNativeSession;
+      startedNativeSession = null;
       screenStreamRef.current = displayStream;
       screenTrackRef.current = screenTrack;
       isScreenSharingRef.current = true;
@@ -4091,13 +4351,24 @@ export const CallOverlayModal: React.FC<CallOverlayModalProps> = ({
       setCameraOff(false);
       attachLocalStreamToVideo(stream);
 
-      void sendRoomSignal('media-state', {
-        senderId: currentUserRef.current.id,
-        micMuted: micMutedRef.current,
-        cameraOff: false,
-        screenSharing: true,
-      });
+      if (needsRenegotiation) {
+        await triggerMidCallRenegotiation(activePc);
+      }
+
+      void sendRoomSignal(
+        'media-state',
+        {
+          senderId: currentUserRef.current.id,
+          micMuted: micMutedRef.current,
+          cameraOff: false,
+          screenSharing: true,
+        },
+        { preferHttpAlso: true }
+      );
     } catch (err) {
+      if (startedNativeSession) {
+        await startedNativeSession.stop().catch(() => undefined);
+      }
       if (callType === 'video' && !closedRef.current && !isMinimizedRef.current) {
         void enableNativeSecureScreen();
       } else {
@@ -4111,7 +4382,11 @@ export const CallOverlayModal: React.FC<CallOverlayModalProps> = ({
         // User cancelled screen picker or denied permission — keep existing call/camera active
         return;
       }
-      onNotifyToast('Could not start screen sharing on this browser.');
+      onNotifyToast(
+        useNativeAndroidProjection
+          ? 'Could not start Android screen sharing. Please try again.'
+          : 'Could not start screen sharing on this browser.'
+      );
     } finally {
       displayMediaPickerOpenRef.current = false;
       if (
@@ -4325,16 +4600,14 @@ export const CallOverlayModal: React.FC<CallOverlayModalProps> = ({
   };
 
   const showRemoteVideoSurface =
-    callType === 'video' &&
     (phase === 'connecting' || phase === 'connected') &&
     hasRemoteVideo &&
-    !remoteCameraOff;
+    (remoteScreenSharing || (callType === 'video' && !remoteCameraOff));
 
   const canShowLocalPreview =
-    callType === 'video' &&
     phase !== 'incoming_ringing' &&
-    !cameraOff &&
-    hasLocalStream;
+    hasLocalStream &&
+    (isScreenSharing || (callType === 'video' && !cameraOff));
 
   const isSwappedInFull = !isMinimized && showRemoteVideoSurface && isPipSwapped;
   const mainShowsLocal = isSwappedInFull;
@@ -4345,12 +4618,10 @@ export const CallOverlayModal: React.FC<CallOverlayModalProps> = ({
     currentUser.id
   );
   const watermarkText = `${currentUser.full_name} • ${watermarkIdentityLabel} • ${watermarkTimeLabel}`;
-  const canShareScreenOnDesktop =
-    typeof navigator !== 'undefined' &&
-    typeof navigator.mediaDevices?.getDisplayMedia === 'function' &&
-    !/Android|webOS|iPhone|iPad|iPod|BlackBerry|IEMobile|Opera Mini/i.test(
-      navigator.userAgent || ''
-    );
+  const canShareScreenInCall =
+    isNativeAndroidApk() ||
+    (typeof navigator !== 'undefined' &&
+      typeof navigator.mediaDevices?.getDisplayMedia === 'function');
 
   const statusLabel =
     phase === 'incoming_ringing'
@@ -4566,7 +4837,7 @@ export const CallOverlayModal: React.FC<CallOverlayModalProps> = ({
         className="relative isolate flex-1 min-h-0 flex items-center justify-center overflow-hidden bg-gradient-to-b from-[#0F2419] via-[#0B141A] to-[#070E12] select-none"
       >
         {/* Persistent Dedicated Remote Video Slot (full-screen z-10, mini background z-10, or swapped PiP z-30) */}
-        {callType === 'video' && (
+        {(callType === 'video' || remoteScreenSharing || hasRemoteVideo) && (
           <div
             ref={isSwappedInFull ? pipContainerRef : undefined}
             onClick={isSwappedInFull ? (e) => e.stopPropagation() : undefined}
@@ -4633,7 +4904,7 @@ export const CallOverlayModal: React.FC<CallOverlayModalProps> = ({
         )}
 
         {/* Persistent Dedicated Local Video Slot (PiP z-30, mini corner z-30, or swapped full-screen z-10) */}
-        {callType === 'video' && (
+        {(callType === 'video' || isScreenSharing) && (
           <div
             ref={!isMinimized && !isSwappedInFull ? pipContainerRef : undefined}
             onClick={
@@ -4959,8 +5230,8 @@ export const CallOverlayModal: React.FC<CallOverlayModalProps> = ({
           </div>
         )}
 
-        {/* Active Live Screen Share Banner with Red Stop Sharing Button (always accessible) */}
-        {!isMinimized && callType === 'video' && isScreenSharing && (
+        {/* Compact Floating Active Screen Share Banner with Direct Stop Button (voice & video calls) */}
+        {!isMinimized && isScreenSharing && (
           <div
             onClick={(e) => e.stopPropagation()}
             style={
@@ -4968,26 +5239,29 @@ export const CallOverlayModal: React.FC<CallOverlayModalProps> = ({
                 ? { top: 'max(8.25rem, calc(env(safe-area-inset-top) + 7.25rem))' }
                 : undefined
             }
-            className="absolute top-[max(4.75rem,calc(env(safe-area-inset-top)+3.75rem))] left-1/2 -translate-x-1/2 z-40 w-[calc(100%-2rem)] max-w-md rounded-2xl bg-[#0F2419]/92 backdrop-blur-md border border-emerald-400/45 px-3.5 py-2.5 shadow-2xl flex items-center justify-between gap-3"
+            className="absolute top-[max(4.75rem,calc(env(safe-area-inset-top)+3.75rem))] left-1/2 -translate-x-1/2 z-40 w-[calc(100%-2rem)] max-w-sm rounded-2xl bg-[#0B2216]/94 backdrop-blur-xl border border-emerald-400/50 pl-3.5 pr-2 py-2 shadow-2xl flex items-center justify-between gap-3"
           >
-            <div className="flex items-center gap-2 min-w-0">
-              <span className="w-2.5 h-2.5 rounded-full bg-emerald-400 animate-pulse shrink-0" />
-              <span className="text-xs sm:text-sm font-semibold text-white truncate">
-                You are sharing your screen
+            <div className="flex items-center gap-2.5 min-w-0">
+              <span className="relative flex h-2.5 w-2.5 shrink-0">
+                <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-emerald-400 opacity-75" />
+                <span className="relative inline-flex rounded-full h-2.5 w-2.5 bg-emerald-400" />
+              </span>
+              <span className="text-xs sm:text-[13px] font-semibold text-white truncate">
+                You&apos;re sharing your screen
               </span>
             </div>
             <button
               type="button"
               disabled={togglingScreenShare}
               onClick={() => void stopScreenShareAndRestoreCamera()}
-              className="min-h-[36px] px-3 py-1.5 rounded-xl bg-red-600 hover:bg-red-500 active:scale-95 text-white text-xs font-bold flex items-center gap-1.5 shrink-0 shadow-md disabled:opacity-60 transition-all"
+              className="min-h-[34px] px-3 py-1.5 rounded-xl bg-red-600 hover:bg-red-500 active:scale-95 text-white text-xs font-bold flex items-center gap-1.5 shrink-0 shadow-md disabled:opacity-60 transition-all"
             >
               {togglingScreenShare ? (
                 <Loader2 className="w-3.5 h-3.5 animate-spin" />
               ) : (
                 <ScreenShareOff className="w-3.5 h-3.5" />
               )}
-              <span>Stop Sharing</span>
+              <span>Stop</span>
             </button>
           </div>
         )}
@@ -5100,17 +5374,79 @@ export const CallOverlayModal: React.FC<CallOverlayModalProps> = ({
                   isAndroidApk ||
                   (audioOutputSupported && availableAudioOutputs.length > 1);
                 const showMoreMenuButton =
-                  callType === 'video' || canSwitchAudioOutput;
+                  callType === 'video' ||
+                  canSwitchAudioOutput ||
+                  canShareScreenInCall;
+                const isCallActiveForScreenShare =
+                  phase === 'connected' || phase === 'connecting';
 
                 return (
                   <>
                     {showMoreMenuButton && shouldShowControls && moreMenuOpen && (
                       <div
                         role="menu"
-                        aria-label="Call camera and audio options"
+                        aria-label="Call options"
                         onClick={(e) => e.stopPropagation()}
-                        className="absolute bottom-full right-2 sm:right-6 mb-3 w-64 max-h-[65vh] overflow-y-auto rounded-2xl bg-[#0B141A]/92 backdrop-blur-xl border border-white/15 shadow-2xl p-2 text-left text-white z-50"
+                        className="absolute bottom-full right-2 sm:right-6 mb-3 w-72 max-w-[calc(100vw-2rem)] max-h-[68vh] overflow-y-auto rounded-2xl bg-[#0B141A]/94 backdrop-blur-xl border border-white/15 shadow-2xl p-2 text-left text-white z-50"
                       >
+                        {canShareScreenInCall && (
+                          <>
+                            <button
+                              type="button"
+                              role="menuitem"
+                              disabled={
+                                togglingScreenShare ||
+                                (!isScreenSharing && !isCallActiveForScreenShare)
+                              }
+                              onClick={() => {
+                                setMoreMenuOpen(false);
+                                void handleToggleScreenShare();
+                              }}
+                              className={`w-full flex items-center justify-between gap-3 px-2.5 py-2.5 rounded-xl text-left transition-all active:scale-[0.98] disabled:opacity-45 ${
+                                isScreenSharing
+                                  ? 'bg-red-500/20 hover:bg-red-500/30 border border-red-400/45 text-white'
+                                  : 'bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-400/35 text-white'
+                              }`}
+                            >
+                              <div className="flex items-center gap-2.5 min-w-0">
+                                <span
+                                  className={`w-8 h-8 rounded-lg flex items-center justify-center shrink-0 ${
+                                    isScreenSharing
+                                      ? 'bg-red-500/30 text-red-200'
+                                      : 'bg-emerald-500/25 text-emerald-200'
+                                  }`}
+                                >
+                                  {togglingScreenShare ? (
+                                    <Loader2 className="w-4 h-4 animate-spin" />
+                                  ) : isScreenSharing ? (
+                                    <ScreenShareOff className="w-4 h-4" />
+                                  ) : (
+                                    <ScreenShare className="w-4 h-4" />
+                                  )}
+                                </span>
+                                <div className="min-w-0">
+                                  <p className="text-xs font-semibold leading-tight text-white">
+                                    {isScreenSharing
+                                      ? 'Stop Screen Share'
+                                      : 'Share Screen'}
+                                  </p>
+                                  <p className="text-[11px] text-white/65 leading-tight mt-0.5 truncate">
+                                    {isScreenSharing
+                                      ? 'Return to normal call view'
+                                      : 'Show your screen to help or guide'}
+                                  </p>
+                                </div>
+                              </div>
+                              {isScreenSharing && (
+                                <span className="w-2 h-2 rounded-full bg-red-400 animate-pulse shrink-0" />
+                              )}
+                            </button>
+                            {(callType === 'video' || canSwitchAudioOutput) && (
+                              <div className="my-1.5 border-t border-white/10" />
+                            )}
+                          </>
+                        )}
+
                         {callType === 'video' && (
                           <>
                             <div className="px-2.5 py-1.5 flex items-center justify-between">
@@ -5373,28 +5709,7 @@ export const CallOverlayModal: React.FC<CallOverlayModalProps> = ({
                         </button>
                       )}
 
-                      {callType === 'video' && canShareScreenOnDesktop && (
-                        <button
-                          type="button"
-                          disabled={togglingScreenShare}
-                          onClick={() => void handleToggleScreenShare()}
-                          aria-label={isScreenSharing ? 'Stop sharing screen' : 'Share screen'}
-                          title={isScreenSharing ? 'Stop Sharing Screen' : 'Share Screen'}
-                          className={`w-12 h-12 sm:w-13 sm:h-13 min-w-[46px] min-h-[46px] rounded-full backdrop-blur-md flex items-center justify-center active:scale-95 transition-all disabled:opacity-50 ${
-                            isScreenSharing
-                              ? 'bg-[#15803D] hover:bg-emerald-600 text-white ring-2 ring-emerald-300/60'
-                              : 'bg-white/15 hover:bg-white/25 text-white'
-                          }`}
-                        >
-                          {togglingScreenShare ? (
-                            <Loader2 className="w-5 h-5 animate-spin" />
-                          ) : isScreenSharing ? (
-                            <ScreenShareOff className="w-5 h-5" />
-                          ) : (
-                            <ScreenShare className="w-5 h-5" />
-                          )}
-                        </button>
-                      )}
+                      {/* Screen Share lives cleanly inside the 3-dot (⋮) menu to keep the call bar uncluttered */}
 
                       <button
                         type="button"

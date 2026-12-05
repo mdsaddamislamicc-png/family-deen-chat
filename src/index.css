@@ -174,13 +174,61 @@
   will-change: transform, opacity;
 }
 
-@media (prefers-reduced-motion: reduce) {
-  .fdc-lantern-sway,
-  .fdc-star-shimmer,
-  .fdc-star-shimmer-delayed {
-    animation: none;
+@keyframes fdcUpdateDotFloatA {
+  0%,
+  100% {
+    transform: translate3d(0, 0, 0) scale(0.88);
+    opacity: 0.65;
+  }
+  50% {
+    transform: translate3d(4px, -10px, 0) scale(1.22);
+    opacity: 1;
   }
 }
 
+@keyframes fdcUpdateDotFloatB {
+  0%,
+  100% {
+    transform: translate3d(0, 0, 0) scale(1.1);
+    opacity: 0.55;
+  }
+  50% {
+    transform: translate3d(-5px, -12px, 0) scale(0.82);
+    opacity: 1;
+  }
+}
 
+@keyframes fdcProgressShimmer {
+  0% {
+    transform: translateX(-120%);
+  }
+  100% {
+    transform: translateX(240%);
+  }
+}
 
+.fdc-update-dot-a {
+  animation: fdcUpdateDotFloatA 2.2s ease-in-out infinite;
+  will-change: transform, opacity;
+}
+
+.fdc-update-dot-b {
+  animation: fdcUpdateDotFloatB 2.7s ease-in-out infinite;
+  will-change: transform, opacity;
+}
+
+.fdc-progress-shimmer {
+  animation: fdcProgressShimmer 1.6s linear infinite;
+  will-change: transform;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .fdc-lantern-sway,
+  .fdc-star-shimmer,
+  .fdc-star-shimmer-delayed,
+  .fdc-update-dot-a,
+  .fdc-update-dot-b,
+  .fdc-progress-shimmer {
+    animation: none;
+  }
+}

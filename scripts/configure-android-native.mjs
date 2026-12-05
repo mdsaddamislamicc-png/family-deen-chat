@@ -16,11 +16,16 @@ const REQUIRED_ANDROID_PERMISSIONS = [
   'android.permission.VIBRATE',
   'android.permission.WAKE_LOCK',
   'android.permission.USE_FULL_SCREEN_INTENT',
+  'android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS',
+  'android.permission.RECEIVE_BOOT_COMPLETED',
   'android.permission.FOREGROUND_SERVICE',
   'android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK',
   'android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION',
   'android.permission.FOREGROUND_SERVICE_MICROPHONE',
   'android.permission.FOREGROUND_SERVICE_CAMERA',
+  'android.permission.FOREGROUND_SERVICE_DATA_SYNC',
+  'android.permission.FOREGROUND_SERVICE_SPECIAL_USE',
+  'android.permission.REQUEST_INSTALL_PACKAGES',
   'android.permission.READ_MEDIA_IMAGES',
   'android.permission.READ_MEDIA_AUDIO',
   'android.permission.READ_MEDIA_VIDEO',
@@ -35,13 +40,70 @@ const SCOPED_LEGACY_PERMISSIONS = [
     name: 'android.permission.WRITE_EXTERNAL_STORAGE',
     tag: '    <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" android:maxSdkVersion="29" />',
   },
+  {
+    name: 'android.permission.SCHEDULE_EXACT_ALARM',
+    tag: '    <uses-permission android:name="android.permission.SCHEDULE_EXACT_ALARM" android:maxSdkVersion="32" />',
+  },
 ];
 
 const MESSAGING_SERVICE_REMOVE_MARKER =
   '<service android:name="com.capacitorjs.plugins.pushnotifications.MessagingService" tools:node="remove" />';
 
-const KEEP_ALIVE_SERVICE_TAG =
-  '<service android:name=".KeepAliveForegroundService" android:exported="false" android:foregroundServiceType="mediaPlayback|microphone|camera" />';
+const KEEP_ALIVE_SERVICE_TAG = `<service
+            android:name=".KeepAliveForegroundService"
+            android:exported="false"
+            android:stopWithTask="false"
+            android:foregroundServiceType="mediaPlayback|microphone|camera|dataSync|specialUse">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="Maintains incoming family voice and video call detection when the app is minimized or closed." />
+        </service>`;
+
+const INCOMING_CALL_ACTIVITY_TAG = `<activity
+            android:name=".IncomingCallActivity"
+            android:exported="false"
+            android:launchMode="singleInstance"
+            android:excludeFromRecents="true"
+            android:showOnLockScreen="true"
+            android:showWhenLocked="true"
+            android:turnScreenOn="true"
+            android:screenOrientation="portrait"
+            android:taskAffinity=""
+            android:theme="@style/Theme.AppCompat.NoActionBar" />`;
+
+const CALL_RESTART_RECEIVER_TAG = `<receiver
+            android:name=".CallServiceRestartReceiver"
+            android:enabled="true"
+            android:exported="true"
+            android:directBootAware="false">
+            <intent-filter>
+                <action android:name="${APP_PACKAGE}.ACTION_RESTART_CALL_WATCHER" />
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
+                <action android:name="android.intent.action.LOCKED_BOOT_COMPLETED" />
+                <action android:name="android.intent.action.QUICKBOOT_POWERON" />
+                <action android:name="com.htc.intent.action.QUICKBOOT_POWERON" />
+                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+            </intent-filter>
+        </receiver>`;
+
+const CALL_ACTION_RECEIVER_TAG = `<receiver
+            android:name=".IncomingCallActionReceiver"
+            android:enabled="true"
+            android:exported="false" />`;
+
+const FAMILY_DEEN_MESSAGING_SERVICE_TAG = `<service
+            android:name=".FamilyDeenMessagingService"
+            android:exported="false">
+            <intent-filter android:priority="1000">
+                <action android:name="com.google.firebase.MESSAGING_EVENT" />
+            </intent-filter>
+        </service>`;
+
+const SCREEN_CAPTURE_SERVICE_TAG = `<service
+            android:name=".ScreenCaptureForegroundService"
+            android:exported="false"
+            android:stopWithTask="false"
+            android:foregroundServiceType="mediaProjection" />`;
 
 const KEEP_ALIVE_FOREGROUND_SERVICE_JAVA = `package ${APP_PACKAGE};
 
@@ -70,6 +132,7 @@ import android.net.wifi.WifiManager;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
+import android.os.HandlerThread;
 import android.os.IBinder;
 import android.os.Looper;
 import android.os.PowerManager;
@@ -80,6 +143,7 @@ import android.speech.tts.TextToSpeech;
 import android.speech.tts.UtteranceProgressListener;
 import androidx.annotation.Nullable;
 import androidx.core.app.NotificationCompat;
+import androidx.core.app.Person;
 import androidx.core.content.ContextCompat;
 import java.io.BufferedReader;
 import java.io.File;
@@ -99,6 +163,11 @@ public class KeepAliveForegroundService extends Service {
     public static final String ACTION_START_TTS_KEEPALIVE = "${APP_PACKAGE}.ACTION_START_TTS_KEEPALIVE";
     public static final String ACTION_STOP_TTS_KEEPALIVE = "${APP_PACKAGE}.ACTION_STOP_TTS_KEEPALIVE";
     public static final String ACTION_SET_CALL_AUDIO_ROUTE = "${APP_PACKAGE}.ACTION_SET_CALL_AUDIO_ROUTE";
+    public static final String ACTION_START_CALL_WATCHER = "${APP_PACKAGE}.ACTION_START_CALL_WATCHER";
+    public static final String ACTION_STOP_CALL_WATCHER = "${APP_PACKAGE}.ACTION_STOP_CALL_WATCHER";
+    public static final String ACTION_NATIVE_INCOMING_CALL = "${APP_PACKAGE}.ACTION_NATIVE_INCOMING_CALL";
+    public static final String ACTION_CANCEL_NATIVE_INCOMING_CALL = "${APP_PACKAGE}.ACTION_CANCEL_NATIVE_INCOMING_CALL";
+    public static final String ACTION_CLOSE_INCOMING_CALL_UI = "${APP_PACKAGE}.ACTION_CLOSE_INCOMING_CALL_UI";
 
     public static final String ACTION_PLAY_PLAYLIST = "${APP_PACKAGE}.ACTION_PLAY_PLAYLIST";
     public static final String ACTION_PAUSE_PLAYLIST = "${APP_PACKAGE}.ACTION_PAUSE_PLAYLIST";
@@ -115,6 +184,10 @@ public class KeepAliveForegroundService extends Service {
     public static final String EXTRA_TITLE = "title";
     public static final String EXTRA_SUBTITLE = "subtitle";
     public static final String EXTRA_CALL_TYPE = "callType";
+    public static final String EXTRA_CALL_ID = "callId";
+    public static final String EXTRA_CALLER_ID = "callerId";
+    public static final String EXTRA_CALLER_NAME = "callerName";
+    public static final String EXTRA_CALLER_AVATAR = "callerAvatar";
     public static final String EXTRA_RINGING = "ringing";
     public static final String EXTRA_INCOMING_RINGING = "incomingRinging";
     public static final String EXTRA_SPEAKER = "speaker";
@@ -123,8 +196,13 @@ public class KeepAliveForegroundService extends Service {
     public static final String EXTRA_LOOP_MODE = "loopMode";
 
     private static final String CHANNEL_ID = "family_deen_background_session";
-    private static final String INCOMING_CALL_CHANNEL_ID = "family_deen_incoming_call_v2";
+    private static final String STANDBY_CHANNEL_ID = "family_deen_call_listener_silent";
+    private static final String INCOMING_CALL_CHANNEL_ID = "family_deen_incoming_call_v3";
     private static final int NOTIFICATION_ID = 41088;
+    public static final int INCOMING_CALL_NOTIFICATION_ID = 41090;
+    private static final long POLL_INTERVAL_BACKGROUND_MS = 2000L;
+    private static final long POLL_INTERVAL_FOREGROUND_MS = 4000L;
+    private static final long MAX_NATIVE_RING_DURATION_MS = 65_000L;
     private static final String PLAYLIST_CACHE_FILE = "quran_playlist_queue.json";
 
     public interface PlaylistStateListener {
@@ -310,6 +388,37 @@ public class KeepAliveForegroundService extends Service {
     private Vibrator callVibrator;
     private boolean callVibrating = false;
 
+    // Background/killed-state native Supabase incoming call watcher
+    private HandlerThread callWatcherThread;
+    private Handler callWatcherHandler;
+    private volatile boolean callWatcherActive = false;
+    private volatile boolean explicitWatcherStop = false;
+    private volatile String activeNativeRingingCallId = null;
+    private volatile long activeNativeRingingStartedAtMs = 0L;
+    private final Runnable callRingTimeoutRunnable = () -> {
+        String cid = activeNativeRingingCallId;
+        if (cid != null && !cid.isEmpty()) {
+            CallSessionPrefs.markCallDismissed(getApplicationContext(), cid);
+            cancelNativeIncomingCallAlert(cid);
+        }
+    };
+    private final Runnable callPollRunnable = new Runnable() {
+        @Override
+        public void run() {
+            if (!callWatcherActive) return;
+            try {
+                runNativeCallPollCycle();
+            } catch (Throwable ignored) {
+            }
+            if (callWatcherActive && callWatcherHandler != null) {
+                long delay = MainActivity.isInForeground && activeNativeRingingCallId == null
+                    ? POLL_INTERVAL_FOREGROUND_MS
+                    : POLL_INTERVAL_BACKGROUND_MS;
+                callWatcherHandler.postDelayed(this, delay);
+            }
+        }
+    };
+
     private MediaPlayer mediaPlayer;
     private boolean mediaPlayerPrepared = false;
     private MediaSession mediaSession;
@@ -349,22 +458,94 @@ public class KeepAliveForegroundService extends Service {
 
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
-        String action = intent != null && intent.getAction() != null
+        // When Android auto-restarts a START_STICKY service after process kill, intent can be null.
+        if (intent == null) {
+            if (CallSessionPrefs.isEnabled(getApplicationContext())) {
+                enterStandbyCallWatcherMode();
+                return START_STICKY;
+            }
+            stopSelf();
+            return START_NOT_STICKY;
+        }
+
+        String action = intent.getAction() != null
             ? intent.getAction()
             : ACTION_START_OR_UPDATE;
 
-        if (ACTION_STOP.equals(action)) {
-            manualSessionActive = false;
-            stopIncomingCallRingtoneAndVibration();
-            releaseScreenWakeLock();
-            clearCallAudioRoute();
-            if (!playlistActive && !ttsKeepAliveActive) {
+        if (ACTION_START_CALL_WATCHER.equals(action)) {
+            explicitWatcherStop = false;
+            if (CallSessionPrefs.isEnabled(getApplicationContext())) {
+                enterStandbyCallWatcherMode();
+                return START_STICKY;
+            }
+            if (!playlistActive && !ttsKeepAliveActive && !manualSessionActive && activeNativeRingingCallId == null) {
+                stopForegroundCompat();
+                stopSelf();
+                return START_NOT_STICKY;
+            }
+            return START_STICKY;
+        }
+
+        if (ACTION_STOP_CALL_WATCHER.equals(action)) {
+            explicitWatcherStop = true;
+            stopCallWatcherLoop();
+            cancelNativeIncomingCallAlert(null);
+            if (!playlistActive && !ttsKeepAliveActive && !manualSessionActive) {
                 releaseLocksAndAudioFocus();
                 stopForegroundCompat();
                 stopSelf();
                 return START_NOT_STICKY;
             }
             return START_STICKY;
+        }
+
+        if (ACTION_NATIVE_INCOMING_CALL.equals(action)) {
+            explicitWatcherStop = false;
+            String callId = intent.getStringExtra(EXTRA_CALL_ID);
+            String callerId = intent.getStringExtra(EXTRA_CALLER_ID);
+            String callerName = intent.getStringExtra(EXTRA_CALLER_NAME);
+            String callerAvatar = intent.getStringExtra(EXTRA_CALLER_AVATAR);
+            String callType = intent.getStringExtra(EXTRA_CALL_TYPE);
+            if (callType == null || callType.trim().isEmpty()) {
+                callType = "video";
+            }
+            if (CallSessionPrefs.isEnabled(getApplicationContext())) {
+                startCallWatcherLoop();
+            }
+            triggerNativeIncomingCallAlert(callId, callerId, callerName, callType, callerAvatar);
+            return START_STICKY;
+        }
+
+        if (ACTION_CANCEL_NATIVE_INCOMING_CALL.equals(action)) {
+            String callId = intent.getStringExtra(EXTRA_CALL_ID);
+            if (callId != null && !callId.trim().isEmpty()) {
+                CallSessionPrefs.markCallDismissed(getApplicationContext(), callId);
+            }
+            cancelNativeIncomingCallAlert(callId);
+            return START_STICKY;
+        }
+
+        if (ACTION_STOP.equals(action)) {
+            manualSessionActive = false;
+            cancelIncomingCallNotificationOnly();
+            broadcastCloseIncomingCallUi(activeNativeRingingCallId);
+            activeNativeRingingCallId = null;
+            CallSessionPrefs.clearActiveRingingCall(getApplicationContext());
+            mainHandler.removeCallbacks(callRingTimeoutRunnable);
+            stopIncomingCallRingtoneAndVibration();
+            releaseScreenWakeLock();
+            clearCallAudioRoute();
+            if (playlistActive || ttsKeepAliveActive) {
+                return START_STICKY;
+            }
+            if (CallSessionPrefs.isEnabled(getApplicationContext()) && !explicitWatcherStop) {
+                enterStandbyCallWatcherMode();
+                return START_STICKY;
+            }
+            releaseLocksAndAudioFocus();
+            stopForegroundCompat();
+            stopSelf();
+            return START_NOT_STICKY;
         }
 
         if (ACTION_SET_CALL_AUDIO_ROUTE.equals(action) && intent != null) {
@@ -392,7 +573,11 @@ public class KeepAliveForegroundService extends Service {
 
         if (ACTION_STOP_TTS_KEEPALIVE.equals(action)) {
             ttsKeepAliveActive = false;
-            if (!playlistActive && !manualSessionActive) {
+            if (!playlistActive && !manualSessionActive && activeNativeRingingCallId == null) {
+                if (CallSessionPrefs.isEnabled(getApplicationContext()) && !explicitWatcherStop) {
+                    enterStandbyCallWatcherMode();
+                    return START_STICKY;
+                }
                 releaseLocksAndAudioFocus();
                 stopForegroundCompat();
                 stopSelf();
@@ -507,32 +692,70 @@ public class KeepAliveForegroundService extends Service {
 
         // Standard ACTION_START_OR_UPDATE (Calls or general keep-alive)
         manualSessionActive = true;
-        String mode = intent != null && intent.getStringExtra(EXTRA_MODE) != null
+        String mode = intent.getStringExtra(EXTRA_MODE) != null
             ? intent.getStringExtra(EXTRA_MODE)
             : "media";
-        String title = intent != null && intent.getStringExtra(EXTRA_TITLE) != null
+        String title = intent.getStringExtra(EXTRA_TITLE) != null
             ? intent.getStringExtra(EXTRA_TITLE)
             : ("call".equals(mode) ? "Family Deen Call" : "Family Deen Audio");
-        String subtitle = intent != null && intent.getStringExtra(EXTRA_SUBTITLE) != null
+        String subtitle = intent.getStringExtra(EXTRA_SUBTITLE) != null
             ? intent.getStringExtra(EXTRA_SUBTITLE)
             : ("call".equals(mode) ? "Call active in background" : "Playing audio in background");
-        String callType = intent != null && intent.getStringExtra(EXTRA_CALL_TYPE) != null
+        String callType = intent.getStringExtra(EXTRA_CALL_TYPE) != null
             ? intent.getStringExtra(EXTRA_CALL_TYPE)
             : "voice";
-        boolean ringing = intent != null && intent.getBooleanExtra(EXTRA_RINGING, false);
-        boolean incomingRinging = intent != null && intent.getBooleanExtra(EXTRA_INCOMING_RINGING, false);
+        String callId = intent.getStringExtra(EXTRA_CALL_ID);
+        String callerId = intent.getStringExtra(EXTRA_CALLER_ID);
+        String callerAvatar = intent.getStringExtra(EXTRA_CALLER_AVATAR);
+        boolean ringing = intent.getBooleanExtra(EXTRA_RINGING, false);
+        boolean incomingRinging = intent.getBooleanExtra(EXTRA_INCOMING_RINGING, false);
         boolean defaultSpeaker = "video".equals(callType);
-        boolean speaker = intent != null ? intent.getBooleanExtra(EXTRA_SPEAKER, defaultSpeaker) : defaultSpeaker;
+        boolean speaker = intent.getBooleanExtra(EXTRA_SPEAKER, defaultSpeaker);
 
         acquireLocks();
         configureAudioFocus(mode, ringing);
 
         if ("call".equals(mode) && incomingRinging) {
+            if (callId != null && !callId.trim().isEmpty()) {
+                activeNativeRingingCallId = callId;
+                activeNativeRingingStartedAtMs = System.currentTimeMillis();
+                CallSessionPrefs.setActiveRingingCall(
+                    getApplicationContext(),
+                    callId,
+                    callerId != null ? callerId : "",
+                    title,
+                    callerAvatar != null ? callerAvatar : "",
+                    callType
+                );
+            }
             acquireScreenWakeLock();
             startIncomingCallRingtoneAndVibration();
-            Notification callNotif = buildIncomingCallNotification(title, subtitle, callType);
-            startForegroundCompat(callNotif, mode, callType);
+            Notification callNotif = buildIncomingCallNotification(
+                callId,
+                callerId,
+                title,
+                subtitle,
+                callType,
+                callerAvatar
+            );
+            Notification ongoingBase = buildOngoingNotification(
+                "call",
+                title,
+                subtitle,
+                false,
+                false
+            );
+            startForegroundCompat(ongoingBase, "call_ringing", callType);
+            if (!MainActivity.isInForeground) {
+                postIncomingCallNotification(callNotif);
+                launchIncomingCallActivityIfAllowed(callId, callerId, title, callType, callerAvatar);
+            }
         } else {
+            cancelIncomingCallNotificationOnly();
+            broadcastCloseIncomingCallUi(activeNativeRingingCallId);
+            activeNativeRingingCallId = null;
+            CallSessionPrefs.clearActiveRingingCall(getApplicationContext());
+            mainHandler.removeCallbacks(callRingTimeoutRunnable);
             stopIncomingCallRingtoneAndVibration();
             releaseScreenWakeLock();
             if ("call".equals(mode)) {
@@ -545,7 +768,27 @@ public class KeepAliveForegroundService extends Service {
     }
 
     @Override
+    public void onTaskRemoved(Intent rootIntent) {
+        if (CallSessionPrefs.isEnabled(getApplicationContext()) && !explicitWatcherStop) {
+            CallSessionPrefs.scheduleServiceRestart(getApplicationContext(), 1000L);
+        }
+        super.onTaskRemoved(rootIntent);
+    }
+
+    public void onTimeout(int startId, int fgsType) {
+        if (CallSessionPrefs.isEnabled(getApplicationContext()) && !explicitWatcherStop) {
+            CallSessionPrefs.scheduleServiceRestart(getApplicationContext(), 1200L);
+        }
+        stopForegroundCompat();
+        stopSelf();
+    }
+
+    @Override
     public void onDestroy() {
+        boolean shouldRestart = CallSessionPrefs.isEnabled(getApplicationContext()) && !explicitWatcherStop;
+        stopCallWatcherLoop();
+        mainHandler.removeCallbacks(callRingTimeoutRunnable);
+        cancelIncomingCallNotificationOnly();
         stopIncomingCallRingtoneAndVibration();
         releaseScreenWakeLock();
         clearCallAudioRoute();
@@ -554,7 +797,323 @@ public class KeepAliveForegroundService extends Service {
         shutdownTtsEngine();
         releaseLocksAndAudioFocus();
         stopForegroundCompat();
+        if (shouldRestart) {
+            CallSessionPrefs.scheduleServiceRestart(getApplicationContext(), 1000L);
+        }
         super.onDestroy();
+    }
+
+    private void enterStandbyCallWatcherMode() {
+        startCallWatcherLoop();
+        acquireStandbyWakeLock();
+        if (!playlistActive && !ttsKeepAliveActive && !manualSessionActive && activeNativeRingingCallId == null) {
+            Notification standby = buildStandbyNotification();
+            startForegroundCompat(standby, "standby", "voice");
+        }
+    }
+
+    private synchronized void startCallWatcherLoop() {
+        if (callWatcherActive) return;
+        callWatcherActive = true;
+        if (callWatcherThread == null || !callWatcherThread.isAlive()) {
+            callWatcherThread = new HandlerThread("FamilyDeenCallWatcher");
+            callWatcherThread.start();
+            callWatcherHandler = new Handler(callWatcherThread.getLooper());
+        }
+        callWatcherHandler.removeCallbacks(callPollRunnable);
+        callWatcherHandler.post(callPollRunnable);
+    }
+
+    private synchronized void stopCallWatcherLoop() {
+        callWatcherActive = false;
+        if (callWatcherHandler != null) {
+            callWatcherHandler.removeCallbacks(callPollRunnable);
+        }
+        if (callWatcherThread != null) {
+            try {
+                callWatcherThread.quitSafely();
+            } catch (Throwable ignored) {
+            }
+            callWatcherThread = null;
+            callWatcherHandler = null;
+        }
+    }
+
+    private void runNativeCallPollCycle() {
+        Context appCtx = getApplicationContext();
+        if (!CallSessionPrefs.isEnabled(appCtx)) {
+            return;
+        }
+
+        String currentRingingId = activeNativeRingingCallId;
+        if (currentRingingId != null && !currentRingingId.isEmpty()) {
+            // While ringing natively, verify call is still 'ringing' on Supabase so caller cancel stops ring immediately
+            if (System.currentTimeMillis() - activeNativeRingingStartedAtMs > MAX_NATIVE_RING_DURATION_MS) {
+                CallSessionPrefs.markCallDismissed(appCtx, currentRingingId);
+                mainHandler.post(() -> cancelNativeIncomingCallAlert(currentRingingId));
+                return;
+            }
+            String liveStatus = CallSessionPrefs.fetchCallStatus(appCtx, currentRingingId);
+            if (liveStatus != null && !"ringing".equals(liveStatus)) {
+                CallSessionPrefs.markCallDismissed(appCtx, currentRingingId);
+                mainHandler.post(() -> cancelNativeIncomingCallAlert(currentRingingId));
+            }
+            return;
+        }
+
+        // Do not ring over an already active connected call
+        if (manualSessionActive) {
+            return;
+        }
+
+        JSONObject callRow = CallSessionPrefs.fetchLatestRingingCall(appCtx);
+        if (callRow == null) {
+            return;
+        }
+        final String callId = callRow.optString("id", "").trim();
+        final String callerId = callRow.optString("caller_id", "").trim();
+        final String callType = "voice".equalsIgnoreCase(callRow.optString("call_type", "video")) ? "voice" : "video";
+        final String callerAvatar = callRow.optString("caller_avatar", "").trim();
+        String rawCallerName = callRow.optString("caller_name", "").trim();
+        if (callId.isEmpty() || CallSessionPrefs.isCallDismissed(appCtx, callId)) {
+            return;
+        }
+        if (rawCallerName.isEmpty() && !callerId.isEmpty()) {
+            String fetchedName = CallSessionPrefs.fetchProfileDisplayName(appCtx, callerId);
+            if (fetchedName != null && !fetchedName.trim().isEmpty()) {
+                rawCallerName = fetchedName.trim();
+            }
+        }
+        final String callerName = !rawCallerName.isEmpty() ? rawCallerName : "Family Member";
+
+        mainHandler.post(() -> triggerNativeIncomingCallAlert(callId, callerId, callerName, callType, callerAvatar));
+    }
+
+    private void triggerNativeIncomingCallAlert(
+        @Nullable String callId,
+        @Nullable String callerId,
+        @Nullable String callerName,
+        @Nullable String callType,
+        @Nullable String callerAvatar
+    ) {
+        String safeCallId = callId != null ? callId.trim() : "";
+        String safeCallerId = callerId != null ? callerId.trim() : "";
+        String safeName = callerName != null && !callerName.trim().isEmpty() ? callerName.trim() : "Family Member";
+        String safeType = "voice".equalsIgnoreCase(callType) ? "voice" : "video";
+        String safeAvatar = callerAvatar != null ? callerAvatar.trim() : "";
+
+        if (!safeCallId.isEmpty() && CallSessionPrefs.isCallDismissed(getApplicationContext(), safeCallId)) {
+            return;
+        }
+        if (!safeCallId.isEmpty() && safeCallId.equals(activeNativeRingingCallId)) {
+            return;
+        }
+
+        // Pause Quran playback gently if a live family call arrives
+        if (playlistActive && !playlistPaused) {
+            pausePlaylistInternal();
+        }
+
+        activeNativeRingingCallId = !safeCallId.isEmpty() ? safeCallId : ("call_" + System.currentTimeMillis());
+        activeNativeRingingStartedAtMs = System.currentTimeMillis();
+        CallSessionPrefs.setActiveRingingCall(
+            getApplicationContext(),
+            activeNativeRingingCallId,
+            safeCallerId,
+            safeName,
+            safeAvatar,
+            safeType
+        );
+
+        acquireLocks();
+        acquireScreenWakeLock();
+        configureAudioFocus("call", true);
+        startIncomingCallRingtoneAndVibration();
+
+        mainHandler.removeCallbacks(callRingTimeoutRunnable);
+        mainHandler.postDelayed(callRingTimeoutRunnable, MAX_NATIVE_RING_DURATION_MS);
+
+        if (MainActivity.isInForeground) {
+            // App is already visible in foreground: hand off straight to React CallOverlayModal without stacking native screen
+            Notification ongoing = buildOngoingNotification(
+                "call",
+                safeName,
+                "video".equals(safeType) ? "Incoming Video Call" : "Incoming Voice Call",
+                false,
+                false
+            );
+            startForegroundCompat(ongoing, "call_ringing", safeType);
+            ScreenSecurityPlugin.emitIncomingCallToJs(
+                activeNativeRingingCallId,
+                safeCallerId,
+                safeName,
+                safeAvatar,
+                safeType,
+                "ring"
+            );
+            return;
+        }
+
+        Notification standbyOrCallBase = buildOngoingNotification(
+            "call",
+            safeName,
+            "video".equals(safeType) ? "Incoming Video Call" : "Incoming Voice Call",
+            false,
+            false
+        );
+        startForegroundCompat(standbyOrCallBase, "call_ringing", safeType);
+
+        Notification callNotif = buildIncomingCallNotification(
+            activeNativeRingingCallId,
+            safeCallerId,
+            safeName,
+            "video".equals(safeType) ? "Incoming Video Call" : "Incoming Voice Call",
+            safeType,
+            safeAvatar
+        );
+        postIncomingCallNotification(callNotif);
+        launchIncomingCallActivityIfAllowed(
+            activeNativeRingingCallId,
+            safeCallerId,
+            safeName,
+            safeType,
+            safeAvatar
+        );
+    }
+
+    private void cancelNativeIncomingCallAlert(@Nullable String targetCallId) {
+        String currentId = activeNativeRingingCallId;
+        if (targetCallId != null && !targetCallId.trim().isEmpty() && currentId != null && !currentId.equals(targetCallId.trim())) {
+            return;
+        }
+        mainHandler.removeCallbacks(callRingTimeoutRunnable);
+        activeNativeRingingCallId = null;
+        CallSessionPrefs.clearActiveRingingCall(getApplicationContext());
+        cancelIncomingCallNotificationOnly();
+        broadcastCloseIncomingCallUi(currentId != null ? currentId : targetCallId);
+        stopIncomingCallRingtoneAndVibration();
+        releaseScreenWakeLock();
+
+        if (!manualSessionActive && !playlistActive && !ttsKeepAliveActive) {
+            if (CallSessionPrefs.isEnabled(getApplicationContext()) && !explicitWatcherStop) {
+                enterStandbyCallWatcherMode();
+            } else {
+                releaseLocksAndAudioFocus();
+                stopForegroundCompat();
+                stopSelf();
+            }
+        }
+    }
+
+    private void cancelIncomingCallNotificationOnly() {
+        try {
+            NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
+            if (nm != null) {
+                nm.cancel(INCOMING_CALL_NOTIFICATION_ID);
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private void broadcastCloseIncomingCallUi(@Nullable String callId) {
+        try {
+            Intent closeIntent = new Intent(ACTION_CLOSE_INCOMING_CALL_UI);
+            closeIntent.setPackage(getPackageName());
+            if (callId != null) {
+                closeIntent.putExtra(EXTRA_CALL_ID, callId);
+            }
+            sendBroadcast(closeIntent);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private void postIncomingCallNotification(Notification notification) {
+        try {
+            NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
+            if (nm != null) {
+                nm.notify(INCOMING_CALL_NOTIFICATION_ID, notification);
+            }
+        } catch (Throwable err) {
+            // Fallback in case an OEM rejects CallStyle via notify()
+            try {
+                NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
+                if (nm != null) {
+                    Notification fallback = buildSimpleIncomingCallNotification(
+                        activeNativeRingingCallId,
+                        CallSessionPrefs.getActiveRingingCallerId(getApplicationContext()),
+                        CallSessionPrefs.getActiveRingingCallerName(getApplicationContext()),
+                        "Incoming Call",
+                        CallSessionPrefs.getActiveRingingCallType(getApplicationContext()),
+                        CallSessionPrefs.getActiveRingingCallerAvatar(getApplicationContext())
+                    );
+                    nm.notify(INCOMING_CALL_NOTIFICATION_ID, fallback);
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
+    private void launchIncomingCallActivityIfAllowed(
+        @Nullable String callId,
+        @Nullable String callerId,
+        String callerName,
+        String callType,
+        @Nullable String callerAvatar
+    ) {
+        try {
+            Intent fullIntent = buildIncomingCallActivityIntent(callId, callerId, callerName, callType, callerAvatar);
+            startActivity(fullIntent);
+        } catch (Throwable ignored) {
+            // Android 10+ may restrict direct startActivity from background when unlocked;
+            // fullScreenIntent + CallStyle heads-up WhatsApp banner automatically handles it!
+        }
+    }
+
+    private Intent buildIncomingCallActivityIntent(
+        @Nullable String callId,
+        @Nullable String callerId,
+        String callerName,
+        String callType,
+        @Nullable String callerAvatar
+    ) {
+        Intent intent = new Intent(this, IncomingCallActivity.class);
+        intent.addFlags(
+            Intent.FLAG_ACTIVITY_NEW_TASK
+                | Intent.FLAG_ACTIVITY_SINGLE_TOP
+                | Intent.FLAG_ACTIVITY_CLEAR_TOP
+                | Intent.FLAG_ACTIVITY_NO_USER_ACTION
+        );
+        intent.putExtra(EXTRA_CALL_ID, callId != null ? callId : "");
+        intent.putExtra(EXTRA_CALLER_ID, callerId != null ? callerId : "");
+        intent.putExtra(EXTRA_CALLER_NAME, callerName != null ? callerName : "Family Member");
+        intent.putExtra(EXTRA_CALL_TYPE, callType != null ? callType : "video");
+        intent.putExtra(EXTRA_CALLER_AVATAR, callerAvatar != null ? callerAvatar : "");
+        return intent;
+    }
+
+    private Intent buildMainActivityCallIntent(
+        @Nullable String callId,
+        @Nullable String callerId,
+        String callerName,
+        String callType,
+        @Nullable String callerAvatar,
+        String callAction
+    ) {
+        Intent launchIntent = new Intent(this, MainActivity.class);
+        launchIntent.setAction("${APP_PACKAGE}.ACTION_OPEN_INCOMING_CALL_" + callAction);
+        launchIntent.addFlags(
+            Intent.FLAG_ACTIVITY_NEW_TASK
+                | Intent.FLAG_ACTIVITY_SINGLE_TOP
+                | Intent.FLAG_ACTIVITY_CLEAR_TOP
+                | Intent.FLAG_ACTIVITY_REORDER_TO_FRONT
+        );
+        launchIntent.putExtra("incomingCallId", callId != null ? callId : "");
+        launchIntent.putExtra("senderId", callerId != null ? callerId : "");
+        launchIntent.putExtra("callerName", callerName != null ? callerName : "Family Member");
+        launchIntent.putExtra("callerAvatar", callerAvatar != null ? callerAvatar : "");
+        launchIntent.putExtra("callType", callType != null ? callType : "video");
+        launchIntent.putExtra("callAction", callAction);
+        return launchIntent;
     }
 
     @Nullable
@@ -1131,7 +1690,11 @@ public class KeepAliveForegroundService extends Service {
         }
         emitPlaylistState(terminalState, lastTrack, message);
 
-        if (!manualSessionActive && !ttsKeepAliveActive) {
+        if (!manualSessionActive && !ttsKeepAliveActive && activeNativeRingingCallId == null) {
+            if (CallSessionPrefs.isEnabled(getApplicationContext()) && !explicitWatcherStop) {
+                enterStandbyCallWatcherMode();
+                return;
+            }
             releaseLocksAndAudioFocus();
             stopForegroundCompat();
             stopSelf();
@@ -1176,59 +1739,209 @@ public class KeepAliveForegroundService extends Service {
                 channel.setSound(null, null);
                 nm.createNotificationChannel(channel);
             }
+            if (nm != null && nm.getNotificationChannel(STANDBY_CHANNEL_ID) == null) {
+                NotificationChannel standbyChannel = new NotificationChannel(
+                    STANDBY_CHANNEL_ID,
+                    "Family Call Listener (Silent)",
+                    NotificationManager.IMPORTANCE_MIN
+                );
+                standbyChannel.setDescription("Silently listens for incoming family voice and video calls when the app is closed.");
+                standbyChannel.setShowBadge(false);
+                standbyChannel.setSound(null, null);
+                standbyChannel.enableVibration(false);
+                standbyChannel.enableLights(false);
+                standbyChannel.setLockscreenVisibility(Notification.VISIBILITY_SECRET);
+                nm.createNotificationChannel(standbyChannel);
+            }
             if (nm != null && nm.getNotificationChannel(INCOMING_CALL_CHANNEL_ID) == null) {
                 NotificationChannel callChannel = new NotificationChannel(
                     INCOMING_CALL_CHANNEL_ID,
-                    "Incoming Voice & Video Calls",
+                    "Incoming Family Calls",
                     NotificationManager.IMPORTANCE_HIGH
                 );
-                callChannel.setDescription("Full-screen high-priority alerts for incoming family calls on lock screen.");
+                callChannel.setDescription("WhatsApp-style full-screen and banner alerts for incoming family voice and video calls.");
                 callChannel.setLockscreenVisibility(Notification.VISIBILITY_PUBLIC);
                 callChannel.enableLights(true);
+                callChannel.setLightColor(0xFF16A34A);
                 callChannel.enableVibration(false);
                 callChannel.setSound(null, null);
                 callChannel.setShowBadge(true);
+                try {
+                    callChannel.setBypassDnd(true);
+                } catch (Throwable ignored) {
+                }
                 nm.createNotificationChannel(callChannel);
             }
         }
     }
 
-    private Notification buildIncomingCallNotification(String title, String subtitle, String callType) {
+    private Notification buildStandbyNotification() {
         Intent launchIntent = new Intent(this, MainActivity.class);
-        launchIntent.addFlags(
-            Intent.FLAG_ACTIVITY_NEW_TASK
-                | Intent.FLAG_ACTIVITY_SINGLE_TOP
-                | Intent.FLAG_ACTIVITY_CLEAR_TOP
-                | Intent.FLAG_ACTIVITY_REORDER_TO_FRONT
-        );
+        launchIntent.addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP);
         int piFlags = PendingIntent.FLAG_UPDATE_CURRENT;
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
             piFlags |= PendingIntent.FLAG_IMMUTABLE;
         }
-        PendingIntent pendingIntent = PendingIntent.getActivity(this, 41089, launchIntent, piFlags);
+        PendingIntent pendingIntent = PendingIntent.getActivity(this, 41087, launchIntent, piFlags);
+        int iconRes = getApplicationInfo().icon;
+        if (iconRes == 0) {
+            iconRes = android.R.drawable.sym_call_incoming;
+        }
+        return new NotificationCompat.Builder(this, STANDBY_CHANNEL_ID)
+            .setSmallIcon(iconRes)
+            .setContentTitle("Family Deen Chat")
+            .setContentText("Ready for incoming family calls")
+            .setContentIntent(pendingIntent)
+            .setOngoing(true)
+            .setSilent(true)
+            .setShowWhen(false)
+            .setVisibility(NotificationCompat.VISIBILITY_SECRET)
+            .setCategory(NotificationCompat.CATEGORY_SERVICE)
+            .setPriority(NotificationCompat.PRIORITY_MIN)
+            .build();
+    }
+
+    private Notification buildIncomingCallNotification(
+        @Nullable String callId,
+        @Nullable String callerId,
+        String title,
+        String subtitle,
+        String callType,
+        @Nullable String callerAvatar
+    ) {
+        String safeTitle = title != null && !title.trim().isEmpty() ? title.trim() : "Family Member";
+        String safeType = "voice".equalsIgnoreCase(callType) ? "voice" : "video";
+        String displaySub = subtitle != null && !subtitle.trim().isEmpty()
+            ? subtitle
+            : ("video".equals(safeType) ? "Incoming Video Call" : "Incoming Voice Call");
+
+        int piFlags = PendingIntent.FLAG_UPDATE_CURRENT;
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            piFlags |= PendingIntent.FLAG_IMMUTABLE;
+        }
+
+        // Direct Activity PendingIntents (compliant with Android 12+ notification trampoline ban)
+        PendingIntent contentPi = PendingIntent.getActivity(
+            this,
+            41091,
+            buildMainActivityCallIntent(callId, callerId, safeTitle, safeType, callerAvatar, "ring"),
+            piFlags
+        );
+        PendingIntent answerPi = PendingIntent.getActivity(
+            this,
+            41092,
+            buildMainActivityCallIntent(callId, callerId, safeTitle, safeType, callerAvatar, "accept"),
+            piFlags
+        );
+        PendingIntent fullScreenPi = PendingIntent.getActivity(
+            this,
+            41093,
+            buildIncomingCallActivityIntent(callId, callerId, safeTitle, safeType, callerAvatar),
+            piFlags
+        );
+
+        Intent declineIntent = new Intent(this, IncomingCallActionReceiver.class);
+        declineIntent.setAction(IncomingCallActionReceiver.ACTION_DECLINE_CALL);
+        declineIntent.putExtra(EXTRA_CALL_ID, callId != null ? callId : "");
+        declineIntent.putExtra(EXTRA_CALLER_ID, callerId != null ? callerId : "");
+        PendingIntent declinePi = PendingIntent.getBroadcast(this, 41094, declineIntent, piFlags);
 
         int iconRes = getApplicationInfo().icon;
         if (iconRes == 0) {
             iconRes = android.R.drawable.sym_call_incoming;
         }
 
-        String displaySub = subtitle != null && !subtitle.trim().isEmpty()
-            ? subtitle
-            : ("video".equals(callType) ? "Incoming Video Call - Tap to answer" : "Incoming Voice Call - Tap to answer");
-
-        return new NotificationCompat.Builder(this, INCOMING_CALL_CHANNEL_ID)
+        NotificationCompat.Builder builder = new NotificationCompat.Builder(this, INCOMING_CALL_CHANNEL_ID)
             .setSmallIcon(iconRes)
-            .setContentTitle(title)
+            .setContentTitle(safeTitle)
             .setContentText(displaySub)
-            .setContentIntent(pendingIntent)
-            .setFullScreenIntent(pendingIntent, true)
+            .setSubText("Family Deen Chat")
+            .setColor(0xFF15803D)
+            .setColorized(true)
+            .setContentIntent(contentPi)
+            .setFullScreenIntent(fullScreenPi, true)
             .setOngoing(true)
             .setAutoCancel(false)
-            .setSilent(true)
+            .setOnlyAlertOnce(false)
+            .setTimeoutAfter(MAX_NATIVE_RING_DURATION_MS)
+            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+            .setCategory(NotificationCompat.CATEGORY_CALL)
+            .setPriority(NotificationCompat.PRIORITY_MAX);
+
+        try {
+            Person callerPerson = new Person.Builder()
+                .setName(safeTitle)
+                .setImportant(true)
+                .build();
+            NotificationCompat.CallStyle callStyle = NotificationCompat.CallStyle
+                .forIncomingCall(callerPerson, declinePi, answerPi)
+                .setIsVideo("video".equals(safeType))
+                .setAnswerButtonColorHint(0xFF16A34A)
+                .setDeclineButtonColorHint(0xFFDC2626);
+            builder.setStyle(callStyle);
+        } catch (Throwable ignored) {
+            builder.addAction(android.R.drawable.ic_menu_close_clear_cancel, "Decline", declinePi);
+            builder.addAction(android.R.drawable.ic_menu_call, "Accept", answerPi);
+        }
+
+        Notification built = builder.build();
+        built.flags |= Notification.FLAG_INSISTENT | Notification.FLAG_ONGOING_EVENT | Notification.FLAG_NO_CLEAR;
+        return built;
+    }
+
+    private Notification buildSimpleIncomingCallNotification(
+        @Nullable String callId,
+        @Nullable String callerId,
+        String title,
+        String subtitle,
+        String callType,
+        @Nullable String callerAvatar
+    ) {
+        String safeTitle = title != null && !title.trim().isEmpty() ? title.trim() : "Family Member";
+        String safeType = "voice".equalsIgnoreCase(callType) ? "voice" : "video";
+        int piFlags = PendingIntent.FLAG_UPDATE_CURRENT;
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            piFlags |= PendingIntent.FLAG_IMMUTABLE;
+        }
+        PendingIntent contentPi = PendingIntent.getActivity(
+            this,
+            41091,
+            buildMainActivityCallIntent(callId, callerId, safeTitle, safeType, callerAvatar, "ring"),
+            piFlags
+        );
+        PendingIntent answerPi = PendingIntent.getActivity(
+            this,
+            41092,
+            buildMainActivityCallIntent(callId, callerId, safeTitle, safeType, callerAvatar, "accept"),
+            piFlags
+        );
+        PendingIntent fullScreenPi = PendingIntent.getActivity(
+            this,
+            41093,
+            buildIncomingCallActivityIntent(callId, callerId, safeTitle, safeType, callerAvatar),
+            piFlags
+        );
+        Intent declineIntent = new Intent(this, IncomingCallActionReceiver.class);
+        declineIntent.setAction(IncomingCallActionReceiver.ACTION_DECLINE_CALL);
+        declineIntent.putExtra(EXTRA_CALL_ID, callId != null ? callId : "");
+        PendingIntent declinePi = PendingIntent.getBroadcast(this, 41094, declineIntent, piFlags);
+        int iconRes = getApplicationInfo().icon;
+        if (iconRes == 0) {
+            iconRes = android.R.drawable.sym_call_incoming;
+        }
+        return new NotificationCompat.Builder(this, INCOMING_CALL_CHANNEL_ID)
+            .setSmallIcon(iconRes)
+            .setContentTitle(safeTitle)
+            .setContentText(subtitle != null ? subtitle : "Incoming Call")
+            .setContentIntent(contentPi)
+            .setFullScreenIntent(fullScreenPi, true)
+            .setOngoing(true)
+            .setAutoCancel(false)
             .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
             .setCategory(NotificationCompat.CATEGORY_CALL)
             .setPriority(NotificationCompat.PRIORITY_MAX)
-            .addAction(android.R.drawable.ic_menu_call, "Open Call", pendingIntent)
+            .addAction(android.R.drawable.ic_menu_close_clear_cancel, "Decline", declinePi)
+            .addAction(android.R.drawable.ic_menu_call, "Accept", answerPi)
             .build();
     }
 
@@ -1510,7 +2223,13 @@ public class KeepAliveForegroundService extends Service {
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 int serviceType = ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK;
-                if ("call".equals(mode) && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                if ("standby".equals(mode) || "call_ringing".equals(mode)) {
+                    if (Build.VERSION.SDK_INT >= 34) {
+                        serviceType = ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE;
+                    } else {
+                        serviceType = ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC;
+                    }
+                } else if ("call".equals(mode) && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                     boolean hasMic = ContextCompat.checkSelfPermission(
                         this,
                         Manifest.permission.RECORD_AUDIO
@@ -1533,14 +2252,43 @@ public class KeepAliveForegroundService extends Service {
             }
         } catch (Throwable ignored) {
             try {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                if (Build.VERSION.SDK_INT >= 34) {
+                    startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE);
+                } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                     startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK);
                 } else {
                     startForeground(NOTIFICATION_ID, notification);
                 }
-            } catch (Throwable innerIgnored) {
-                // Non-fatal fallback
+            } catch (Throwable secondIgnored) {
+                try {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                        startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC);
+                    } else {
+                        startForeground(NOTIFICATION_ID, notification);
+                    }
+                } catch (Throwable innerIgnored) {
+                    // Non-fatal fallback
+                }
             }
+        }
+    }
+
+    private void acquireStandbyWakeLock() {
+        try {
+            if (partialWakeLock == null) {
+                PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
+                if (pm != null) {
+                    partialWakeLock = pm.newWakeLock(
+                        PowerManager.PARTIAL_WAKE_LOCK,
+                        "${APP_PACKAGE}:BackgroundMediaCallLock"
+                    );
+                    partialWakeLock.setReferenceCounted(false);
+                }
+            }
+            if (partialWakeLock != null && !partialWakeLock.isHeld()) {
+                partialWakeLock.acquire(12 * 60 * 60 * 1000L);
+            }
+        } catch (Throwable ignored) {
         }
     }
 
@@ -1679,6 +2427,1529 @@ public class KeepAliveForegroundService extends Service {
             hasAudioFocus = false;
         } catch (Throwable ignored) {
         }
+    }
+}
+`;
+
+const CALL_SESSION_PREFS_JAVA = `package ${APP_PACKAGE};
+
+import android.app.AlarmManager;
+import android.app.PendingIntent;
+import android.content.Context;
+import android.content.Intent;
+import android.content.SharedPreferences;
+import android.os.Build;
+import android.os.PowerManager;
+import android.os.SystemClock;
+import androidx.annotation.Nullable;
+import androidx.core.content.ContextCompat;
+import java.io.BufferedReader;
+import java.io.InputStream;
+import java.io.InputStreamReader;
+import java.io.OutputStream;
+import java.net.HttpURLConnection;
+import java.net.URL;
+import java.net.URLEncoder;
+import java.nio.charset.StandardCharsets;
+import java.time.Instant;
+import java.time.OffsetDateTime;
+import java.util.ArrayList;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Set;
+import org.json.JSONArray;
+import org.json.JSONObject;
+
+public final class CallSessionPrefs {
+    private static final String PREFS_NAME = "fdc_call_watcher_prefs";
+    private static final String KEY_ENABLED = "enabled";
+    private static final String KEY_SUPABASE_URL = "supabase_url";
+    private static final String KEY_SUPABASE_ANON_KEY = "supabase_anon_key";
+    private static final String KEY_USER_ID = "user_id";
+    private static final String KEY_ACCESS_TOKEN = "access_token";
+    private static final String KEY_REFRESH_TOKEN = "refresh_token";
+    private static final String KEY_EXPIRES_AT_MS = "expires_at_ms";
+    private static final String KEY_DISMISSED_IDS = "dismissed_call_ids";
+    private static final String KEY_PENDING_LAUNCH_JSON = "pending_launch_call_json";
+
+    private static final String KEY_RING_CALL_ID = "ring_call_id";
+    private static final String KEY_RING_CALLER_ID = "ring_caller_id";
+    private static final String KEY_RING_CALLER_NAME = "ring_caller_name";
+    private static final String KEY_RING_CALLER_AVATAR = "ring_caller_avatar";
+    private static final String KEY_RING_CALL_TYPE = "ring_call_type";
+
+    private static final long MAX_RING_AGE_MS = 70_000L;
+    private static final long MAX_PENDING_LAUNCH_AGE_MS = 90_000L;
+    private static final int CONNECT_TIMEOUT_MS = 4500;
+    private static final int READ_TIMEOUT_MS = 5000;
+    private static final int MAX_DISMISSED_HISTORY = 40;
+
+    private static final Object LOCK = new Object();
+
+    private CallSessionPrefs() {}
+
+    private static SharedPreferences prefs(Context ctx) {
+        return ctx.getApplicationContext().getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
+    }
+
+    public static void saveSession(
+        Context ctx,
+        boolean enabled,
+        @Nullable String supabaseUrl,
+        @Nullable String anonKey,
+        @Nullable String userId,
+        @Nullable String accessToken,
+        @Nullable String refreshToken,
+        long expiresAtMs
+    ) {
+        if (ctx == null) return;
+        synchronized (LOCK) {
+            SharedPreferences.Editor ed = prefs(ctx).edit();
+            if (!enabled || userId == null || userId.trim().isEmpty() || accessToken == null || accessToken.trim().isEmpty()) {
+                ed.putBoolean(KEY_ENABLED, false);
+                ed.remove(KEY_USER_ID);
+                ed.remove(KEY_ACCESS_TOKEN);
+                ed.remove(KEY_REFRESH_TOKEN);
+                ed.remove(KEY_EXPIRES_AT_MS);
+                ed.apply();
+                return;
+            }
+            String cleanUrl = supabaseUrl != null ? supabaseUrl.trim().replaceAll("/+$", "") : "";
+            String cleanAnon = anonKey != null ? anonKey.trim() : "";
+            if (!cleanUrl.startsWith("https://") && !cleanUrl.startsWith("http://")) {
+                return;
+            }
+            ed.putBoolean(KEY_ENABLED, true);
+            ed.putString(KEY_SUPABASE_URL, cleanUrl);
+            ed.putString(KEY_SUPABASE_ANON_KEY, cleanAnon);
+            ed.putString(KEY_USER_ID, userId.trim());
+            ed.putString(KEY_ACCESS_TOKEN, accessToken.trim());
+            if (refreshToken != null && !refreshToken.trim().isEmpty()) {
+                ed.putString(KEY_REFRESH_TOKEN, refreshToken.trim());
+            }
+            if (expiresAtMs > 0L) {
+                ed.putLong(KEY_EXPIRES_AT_MS, expiresAtMs);
+            }
+            ed.apply();
+        }
+    }
+
+    public static void clearSession(Context ctx) {
+        if (ctx == null) return;
+        synchronized (LOCK) {
+            prefs(ctx).edit()
+                .putBoolean(KEY_ENABLED, false)
+                .remove(KEY_USER_ID)
+                .remove(KEY_ACCESS_TOKEN)
+                .remove(KEY_REFRESH_TOKEN)
+                .remove(KEY_EXPIRES_AT_MS)
+                .remove(KEY_PENDING_LAUNCH_JSON)
+                .apply();
+        }
+    }
+
+    public static boolean isEnabled(Context ctx) {
+        if (ctx == null) return false;
+        SharedPreferences sp = prefs(ctx);
+        if (!sp.getBoolean(KEY_ENABLED, false)) return false;
+        String url = sp.getString(KEY_SUPABASE_URL, "");
+        String uid = sp.getString(KEY_USER_ID, "");
+        String tok = sp.getString(KEY_ACCESS_TOKEN, "");
+        String anon = sp.getString(KEY_SUPABASE_ANON_KEY, "");
+        return url != null && !url.isEmpty()
+            && uid != null && !uid.isEmpty()
+            && tok != null && !tok.isEmpty()
+            && anon != null && !anon.isEmpty();
+    }
+
+    public static void markCallDismissed(Context ctx, @Nullable String callId) {
+        if (ctx == null || callId == null || callId.trim().isEmpty()) return;
+        String clean = callId.trim();
+        synchronized (LOCK) {
+            SharedPreferences sp = prefs(ctx);
+            String existing = sp.getString(KEY_DISMISSED_IDS, "");
+            Set<String> set = new LinkedHashSet<>();
+            if (existing != null && !existing.isEmpty()) {
+                for (String part : existing.split(",")) {
+                    String p = part.trim();
+                    if (!p.isEmpty() && !p.equals(clean)) {
+                        set.add(p);
+                    }
+                }
+            }
+            set.add(clean);
+            List<String> list = new ArrayList<>(set);
+            while (list.size() > MAX_DISMISSED_HISTORY) {
+                list.remove(0);
+            }
+            StringBuilder sb = new StringBuilder();
+            for (int i = 0; i < list.size(); i++) {
+                if (i > 0) sb.append(',');
+                sb.append(list.get(i));
+            }
+            sp.edit().putString(KEY_DISMISSED_IDS, sb.toString()).apply();
+        }
+    }
+
+    public static boolean isCallDismissed(Context ctx, @Nullable String callId) {
+        if (ctx == null || callId == null || callId.trim().isEmpty()) return false;
+        String clean = callId.trim();
+        synchronized (LOCK) {
+            String existing = prefs(ctx).getString(KEY_DISMISSED_IDS, "");
+            if (existing == null || existing.isEmpty()) return false;
+            for (String part : existing.split(",")) {
+                if (clean.equals(part.trim())) {
+                    return true;
+                }
+            }
+            return false;
+        }
+    }
+
+    public static void setActiveRingingCall(
+        Context ctx,
+        String callId,
+        String callerId,
+        String callerName,
+        String callerAvatar,
+        String callType
+    ) {
+        if (ctx == null) return;
+        prefs(ctx).edit()
+            .putString(KEY_RING_CALL_ID, callId != null ? callId : "")
+            .putString(KEY_RING_CALLER_ID, callerId != null ? callerId : "")
+            .putString(KEY_RING_CALLER_NAME, callerName != null ? callerName : "Family Member")
+            .putString(KEY_RING_CALLER_AVATAR, callerAvatar != null ? callerAvatar : "")
+            .putString(KEY_RING_CALL_TYPE, callType != null ? callType : "video")
+            .apply();
+    }
+
+    public static void clearActiveRingingCall(Context ctx) {
+        if (ctx == null) return;
+        prefs(ctx).edit()
+            .remove(KEY_RING_CALL_ID)
+            .remove(KEY_RING_CALLER_ID)
+            .remove(KEY_RING_CALLER_NAME)
+            .remove(KEY_RING_CALLER_AVATAR)
+            .remove(KEY_RING_CALL_TYPE)
+            .apply();
+    }
+
+    public static String getActiveRingingCallerId(Context ctx) {
+        return ctx != null ? prefs(ctx).getString(KEY_RING_CALLER_ID, "") : "";
+    }
+
+    public static String getActiveRingingCallerName(Context ctx) {
+        String name = ctx != null ? prefs(ctx).getString(KEY_RING_CALLER_NAME, "Family Member") : "Family Member";
+        return name != null && !name.isEmpty() ? name : "Family Member";
+    }
+
+    public static String getActiveRingingCallerAvatar(Context ctx) {
+        return ctx != null ? prefs(ctx).getString(KEY_RING_CALLER_AVATAR, "") : "";
+    }
+
+    public static String getActiveRingingCallType(Context ctx) {
+        String t = ctx != null ? prefs(ctx).getString(KEY_RING_CALL_TYPE, "video") : "video";
+        return "voice".equalsIgnoreCase(t) ? "voice" : "video";
+    }
+
+    public static void setPendingLaunchCall(
+        Context ctx,
+        String callId,
+        @Nullable String senderId,
+        @Nullable String callerName,
+        @Nullable String callerAvatar,
+        @Nullable String callType,
+        @Nullable String action
+    ) {
+        if (ctx == null || callId == null || callId.trim().isEmpty()) return;
+        try {
+            JSONObject obj = new JSONObject();
+            obj.put("callId", callId.trim());
+            obj.put("senderId", senderId != null ? senderId.trim() : "");
+            obj.put("callerName", callerName != null ? callerName.trim() : "");
+            obj.put("callerAvatar", callerAvatar != null ? callerAvatar.trim() : "");
+            obj.put("callType", "voice".equalsIgnoreCase(callType) ? "voice" : "video");
+            String safeAction = "accept".equals(action) ? "accept" : ("reject".equals(action) ? "reject" : "ring");
+            obj.put("action", safeAction);
+            obj.put("timestampMs", System.currentTimeMillis());
+            synchronized (LOCK) {
+                prefs(ctx).edit().putString(KEY_PENDING_LAUNCH_JSON, obj.toString()).apply();
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    @Nullable
+    public static JSONObject consumePendingLaunchCall(Context ctx) {
+        if (ctx == null) return null;
+        synchronized (LOCK) {
+            SharedPreferences sp = prefs(ctx);
+            String raw = sp.getString(KEY_PENDING_LAUNCH_JSON, null);
+            if (raw == null || raw.trim().isEmpty()) return null;
+            sp.edit().remove(KEY_PENDING_LAUNCH_JSON).apply();
+            try {
+                JSONObject obj = new JSONObject(raw);
+                long ts = obj.optLong("timestampMs", 0L);
+                if (ts > 0L && (System.currentTimeMillis() - ts) > MAX_PENDING_LAUNCH_AGE_MS) {
+                    return null;
+                }
+                String cid = obj.optString("callId", "").trim();
+                if (cid.isEmpty()) return null;
+                return obj;
+            } catch (Throwable ignored) {
+                return null;
+            }
+        }
+    }
+
+    public static void scheduleServiceRestart(Context ctx, long delayMs) {
+        if (ctx == null) return;
+        try {
+            Context appCtx = ctx.getApplicationContext();
+            Intent restartIntent = new Intent(appCtx, CallServiceRestartReceiver.class);
+            restartIntent.setAction("${APP_PACKAGE}.ACTION_RESTART_CALL_WATCHER");
+            int piFlags = PendingIntent.FLAG_UPDATE_CURRENT;
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                piFlags |= PendingIntent.FLAG_IMMUTABLE;
+            }
+            PendingIntent pi = PendingIntent.getBroadcast(appCtx, 41095, restartIntent, piFlags);
+            AlarmManager am = (AlarmManager) appCtx.getSystemService(Context.ALARM_SERVICE);
+            if (am == null) return;
+            long triggerAt = SystemClock.elapsedRealtime() + Math.max(800L, delayMs);
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                boolean canExact = false;
+                try {
+                    canExact = am.canScheduleExactAlarms();
+                } catch (Throwable ignored) {
+                }
+                if (!canExact) {
+                    try {
+                        PowerManager pm = (PowerManager) appCtx.getSystemService(Context.POWER_SERVICE);
+                        canExact = pm != null && pm.isIgnoringBatteryOptimizations(appCtx.getPackageName());
+                    } catch (Throwable ignored) {
+                    }
+                }
+                if (canExact) {
+                    try {
+                        am.setExactAndAllowWhileIdle(AlarmManager.ELAPSED_REALTIME_WAKEUP, triggerAt, pi);
+                        return;
+                    } catch (Throwable ignored) {
+                    }
+                }
+                am.setAndAllowWhileIdle(AlarmManager.ELAPSED_REALTIME_WAKEUP, triggerAt, pi);
+            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                am.setExactAndAllowWhileIdle(AlarmManager.ELAPSED_REALTIME_WAKEUP, triggerAt, pi);
+            } else {
+                am.setExact(AlarmManager.ELAPSED_REALTIME_WAKEUP, triggerAt, pi);
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    public static void startWatcherServiceSafely(Context ctx, Intent intent) {
+        if (ctx == null || intent == null) return;
+        try {
+            ContextCompat.startForegroundService(ctx.getApplicationContext(), intent);
+        } catch (Throwable ignored) {
+            try {
+                ctx.getApplicationContext().startService(intent);
+            } catch (Throwable innerIgnored) {
+            }
+        }
+    }
+
+    public static boolean refreshAccessTokenIfNeeded(Context ctx, boolean force) {
+        if (ctx == null) return false;
+        SharedPreferences sp = prefs(ctx);
+        String baseUrl = sp.getString(KEY_SUPABASE_URL, "");
+        String anonKey = sp.getString(KEY_SUPABASE_ANON_KEY, "");
+        String refreshToken = sp.getString(KEY_REFRESH_TOKEN, "");
+        long expiresAtMs = sp.getLong(KEY_EXPIRES_AT_MS, 0L);
+
+        if (baseUrl == null || baseUrl.isEmpty() || anonKey == null || anonKey.isEmpty() || refreshToken == null || refreshToken.isEmpty()) {
+            return false;
+        }
+        if (!force && expiresAtMs > 0L && (expiresAtMs - System.currentTimeMillis()) > 120_000L) {
+            return true;
+        }
+
+        HttpURLConnection conn = null;
+        try {
+            URL url = new URL(baseUrl + "/auth/v1/token?grant_type=refresh_token");
+            conn = (HttpURLConnection) url.openConnection();
+            conn.setRequestMethod("POST");
+            conn.setConnectTimeout(CONNECT_TIMEOUT_MS);
+            conn.setReadTimeout(READ_TIMEOUT_MS);
+            conn.setDoOutput(true);
+            conn.setRequestProperty("apikey", anonKey);
+            conn.setRequestProperty("Content-Type", "application/json");
+            conn.setRequestProperty("Accept", "application/json");
+
+            JSONObject body = new JSONObject();
+            body.put("refresh_token", refreshToken);
+            byte[] payload = body.toString().getBytes(StandardCharsets.UTF_8);
+            try (OutputStream os = conn.getOutputStream()) {
+                os.write(payload);
+                os.flush();
+            }
+
+            int code = conn.getResponseCode();
+            if (code >= 200 && code < 300) {
+                String resp = readStream(conn.getInputStream());
+                JSONObject json = new JSONObject(resp);
+                String newAccess = json.optString("access_token", "").trim();
+                String newRefresh = json.optString("refresh_token", "").trim();
+                long expiresInSec = json.optLong("expires_in", 3600L);
+                if (!newAccess.isEmpty()) {
+                    synchronized (LOCK) {
+                        SharedPreferences.Editor ed = sp.edit();
+                        ed.putString(KEY_ACCESS_TOKEN, newAccess);
+                        if (!newRefresh.isEmpty()) {
+                            ed.putString(KEY_REFRESH_TOKEN, newRefresh);
+                        }
+                        ed.putLong(KEY_EXPIRES_AT_MS, System.currentTimeMillis() + (expiresInSec * 1000L));
+                        ed.apply();
+                    }
+                    return true;
+                }
+            }
+        } catch (Throwable ignored) {
+        } finally {
+            if (conn != null) conn.disconnect();
+        }
+        return false;
+    }
+
+    @Nullable
+    public static JSONObject fetchLatestRingingCall(Context ctx) {
+        if (!isEnabled(ctx)) return null;
+        refreshAccessTokenIfNeeded(ctx, false);
+        JSONObject row = fetchLatestRingingCallOnce(ctx, false);
+        return row;
+    }
+
+    @Nullable
+    private static JSONObject fetchLatestRingingCallOnce(Context ctx, boolean alreadyRetried) {
+        SharedPreferences sp = prefs(ctx);
+        String baseUrl = sp.getString(KEY_SUPABASE_URL, "");
+        String anonKey = sp.getString(KEY_SUPABASE_ANON_KEY, "");
+        String userId = sp.getString(KEY_USER_ID, "");
+        String accessToken = sp.getString(KEY_ACCESS_TOKEN, "");
+        if (baseUrl == null || anonKey == null || userId == null || accessToken == null) return null;
+
+        HttpURLConnection conn = null;
+        try {
+            String encodedUid = URLEncoder.encode(userId, "UTF-8");
+            String endpoint = baseUrl
+                + "/rest/v1/calls?select=id,caller_id,caller_name,caller_avatar,call_type,status,created_at"
+                + "&receiver_id=eq." + encodedUid
+                + "&status=eq.ringing"
+                + "&order=created_at.desc&limit=1";
+            conn = (HttpURLConnection) new URL(endpoint).openConnection();
+            conn.setRequestMethod("GET");
+            conn.setConnectTimeout(CONNECT_TIMEOUT_MS);
+            conn.setReadTimeout(READ_TIMEOUT_MS);
+            conn.setUseCaches(false);
+            conn.setRequestProperty("apikey", anonKey);
+            conn.setRequestProperty("Authorization", "Bearer " + accessToken);
+            conn.setRequestProperty("Accept", "application/json");
+            conn.setRequestProperty("Cache-Control", "no-cache");
+
+            int code = conn.getResponseCode();
+            if (code == 401 && !alreadyRetried) {
+                conn.disconnect();
+                conn = null;
+                if (refreshAccessTokenIfNeeded(ctx, true)) {
+                    return fetchLatestRingingCallOnce(ctx, true);
+                }
+                return null;
+            }
+            if (code < 200 || code >= 300) {
+                return null;
+            }
+            String body = readStream(conn.getInputStream());
+            JSONArray arr = new JSONArray(body);
+            if (arr.length() == 0) return null;
+            JSONObject obj = arr.optJSONObject(0);
+            if (obj == null) return null;
+            String createdAt = obj.optString("created_at", "").trim();
+            if (!createdAt.isEmpty()) {
+                long createdMs = parseIsoTimestampMs(createdAt);
+                if (createdMs > 0L) {
+                    long ageMs = System.currentTimeMillis() - createdMs;
+                    if (ageMs > MAX_RING_AGE_MS) {
+                        return null;
+                    }
+                }
+            }
+            return obj;
+        } catch (Throwable ignored) {
+            return null;
+        } finally {
+            if (conn != null) conn.disconnect();
+        }
+    }
+
+    @Nullable
+    public static String fetchCallStatus(Context ctx, String callId) {
+        if (!isEnabled(ctx) || callId == null || callId.trim().isEmpty()) return null;
+        return fetchCallStatusOnce(ctx, callId.trim(), false);
+    }
+
+    @Nullable
+    private static String fetchCallStatusOnce(Context ctx, String callId, boolean alreadyRetried) {
+        SharedPreferences sp = prefs(ctx);
+        String baseUrl = sp.getString(KEY_SUPABASE_URL, "");
+        String anonKey = sp.getString(KEY_SUPABASE_ANON_KEY, "");
+        String accessToken = sp.getString(KEY_ACCESS_TOKEN, "");
+        if (baseUrl == null || anonKey == null || accessToken == null) return null;
+
+        HttpURLConnection conn = null;
+        try {
+            String encodedId = URLEncoder.encode(callId, "UTF-8");
+            String endpoint = baseUrl + "/rest/v1/calls?select=status&id=eq." + encodedId + "&limit=1";
+            conn = (HttpURLConnection) new URL(endpoint).openConnection();
+            conn.setRequestMethod("GET");
+            conn.setConnectTimeout(CONNECT_TIMEOUT_MS);
+            conn.setReadTimeout(READ_TIMEOUT_MS);
+            conn.setUseCaches(false);
+            conn.setRequestProperty("apikey", anonKey);
+            conn.setRequestProperty("Authorization", "Bearer " + accessToken);
+            conn.setRequestProperty("Accept", "application/json");
+
+            int code = conn.getResponseCode();
+            if (code == 401 && !alreadyRetried) {
+                conn.disconnect();
+                conn = null;
+                if (refreshAccessTokenIfNeeded(ctx, true)) {
+                    return fetchCallStatusOnce(ctx, callId, true);
+                }
+                return null;
+            }
+            if (code < 200 || code >= 300) return null;
+            String body = readStream(conn.getInputStream());
+            JSONArray arr = new JSONArray(body);
+            if (arr.length() == 0) return "ended";
+            JSONObject obj = arr.optJSONObject(0);
+            return obj != null ? obj.optString("status", "ringing") : null;
+        } catch (Throwable ignored) {
+            return null;
+        } finally {
+            if (conn != null) conn.disconnect();
+        }
+    }
+
+    @Nullable
+    public static String fetchProfileDisplayName(Context ctx, String profileId) {
+        if (!isEnabled(ctx) || profileId == null || profileId.trim().isEmpty()) return null;
+        SharedPreferences sp = prefs(ctx);
+        String baseUrl = sp.getString(KEY_SUPABASE_URL, "");
+        String anonKey = sp.getString(KEY_SUPABASE_ANON_KEY, "");
+        String accessToken = sp.getString(KEY_ACCESS_TOKEN, "");
+        if (baseUrl == null || anonKey == null || accessToken == null) return null;
+
+        HttpURLConnection conn = null;
+        try {
+            String encodedId = URLEncoder.encode(profileId.trim(), "UTF-8");
+            String endpoint = baseUrl + "/rest/v1/profiles?select=full_name&id=eq." + encodedId + "&limit=1";
+            conn = (HttpURLConnection) new URL(endpoint).openConnection();
+            conn.setRequestMethod("GET");
+            conn.setConnectTimeout(3000);
+            conn.setReadTimeout(3000);
+            conn.setRequestProperty("apikey", anonKey);
+            conn.setRequestProperty("Authorization", "Bearer " + accessToken);
+            conn.setRequestProperty("Accept", "application/json");
+            if (conn.getResponseCode() >= 200 && conn.getResponseCode() < 300) {
+                JSONArray arr = new JSONArray(readStream(conn.getInputStream()));
+                if (arr.length() > 0) {
+                    JSONObject obj = arr.optJSONObject(0);
+                    if (obj != null) {
+                        String name = obj.optString("full_name", "").trim();
+                        if (!name.isEmpty()) return name;
+                    }
+                }
+            }
+        } catch (Throwable ignored) {
+        } finally {
+            if (conn != null) conn.disconnect();
+        }
+        return null;
+    }
+
+    public static void patchCallRejected(Context ctx, @Nullable String callId) {
+        if (!isEnabled(ctx) || callId == null || callId.trim().isEmpty()) return;
+        patchCallRejectedOnce(ctx, callId.trim(), false);
+    }
+
+    private static void patchCallRejectedOnce(Context ctx, String callId, boolean alreadyRetried) {
+        SharedPreferences sp = prefs(ctx);
+        String baseUrl = sp.getString(KEY_SUPABASE_URL, "");
+        String anonKey = sp.getString(KEY_SUPABASE_ANON_KEY, "");
+        String accessToken = sp.getString(KEY_ACCESS_TOKEN, "");
+        if (baseUrl == null || anonKey == null || accessToken == null) return;
+
+        HttpURLConnection conn = null;
+        try {
+            String encodedId = URLEncoder.encode(callId, "UTF-8");
+            String endpoint = baseUrl + "/rest/v1/calls?id=eq." + encodedId + "&status=eq.ringing";
+            conn = (HttpURLConnection) new URL(endpoint).openConnection();
+            conn.setRequestMethod("PATCH");
+            conn.setConnectTimeout(CONNECT_TIMEOUT_MS);
+            conn.setReadTimeout(READ_TIMEOUT_MS);
+            conn.setDoOutput(true);
+            conn.setRequestProperty("apikey", anonKey);
+            conn.setRequestProperty("Authorization", "Bearer " + accessToken);
+            conn.setRequestProperty("Content-Type", "application/json");
+            conn.setRequestProperty("Prefer", "return=minimal");
+
+            JSONObject body = new JSONObject();
+            body.put("status", "rejected");
+            body.put("updated_at", Instant.now().toString());
+            byte[] payload = body.toString().getBytes(StandardCharsets.UTF_8);
+            try (OutputStream os = conn.getOutputStream()) {
+                os.write(payload);
+                os.flush();
+            }
+
+            int code = conn.getResponseCode();
+            if (code == 401 && !alreadyRetried) {
+                conn.disconnect();
+                conn = null;
+                if (refreshAccessTokenIfNeeded(ctx, true)) {
+                    patchCallRejectedOnce(ctx, callId, true);
+                }
+            }
+        } catch (Throwable ignored) {
+        } finally {
+            if (conn != null) conn.disconnect();
+        }
+    }
+
+    private static long parseIsoTimestampMs(String iso) {
+        try {
+            return Instant.parse(iso).toEpochMilli();
+        } catch (Throwable ignored) {
+        }
+        try {
+            return OffsetDateTime.parse(iso).toInstant().toEpochMilli();
+        } catch (Throwable ignored) {
+        }
+        return 0L;
+    }
+
+    private static String readStream(InputStream is) throws Exception {
+        StringBuilder sb = new StringBuilder();
+        try (BufferedReader br = new BufferedReader(new InputStreamReader(is, StandardCharsets.UTF_8))) {
+            String line;
+            while ((line = br.readLine()) != null) {
+                sb.append(line);
+            }
+        }
+        return sb.toString();
+    }
+}
+`;
+
+const CALL_SERVICE_RESTART_RECEIVER_JAVA = `package ${APP_PACKAGE};
+
+import android.content.BroadcastReceiver;
+import android.content.Context;
+import android.content.Intent;
+
+public class CallServiceRestartReceiver extends BroadcastReceiver {
+    @Override
+    public void onReceive(Context context, Intent intent) {
+        if (context == null) return;
+        try {
+            if (!CallSessionPrefs.isEnabled(context)) {
+                return;
+            }
+            Intent serviceIntent = new Intent(context.getApplicationContext(), KeepAliveForegroundService.class);
+            serviceIntent.setAction(KeepAliveForegroundService.ACTION_START_CALL_WATCHER);
+            CallSessionPrefs.startWatcherServiceSafely(context, serviceIntent);
+        } catch (Throwable ignored) {
+        }
+    }
+}
+`;
+
+const INCOMING_CALL_ACTION_RECEIVER_JAVA = `package ${APP_PACKAGE};
+
+import android.app.NotificationManager;
+import android.content.BroadcastReceiver;
+import android.content.Context;
+import android.content.Intent;
+import androidx.annotation.Nullable;
+import java.util.concurrent.Executors;
+
+public class IncomingCallActionReceiver extends BroadcastReceiver {
+    public static final String ACTION_DECLINE_CALL = "${APP_PACKAGE}.ACTION_DECLINE_INCOMING_CALL";
+
+    @Override
+    public void onReceive(Context context, Intent intent) {
+        if (context == null || intent == null) return;
+        String action = intent.getAction();
+        if (!ACTION_DECLINE_CALL.equals(action)) return;
+
+        final String callId = intent.getStringExtra(KeepAliveForegroundService.EXTRA_CALL_ID);
+        final Context appCtx = context.getApplicationContext();
+        stopLocalAlertImmediately(appCtx, callId);
+
+        final PendingResult pendingResult = goAsync();
+        Executors.newSingleThreadExecutor().execute(() -> {
+            try {
+                CallSessionPrefs.patchCallRejected(appCtx, callId);
+            } catch (Throwable ignored) {
+            } finally {
+                try {
+                    pendingResult.finish();
+                } catch (Throwable ignored) {
+                }
+            }
+        });
+    }
+
+    public static void performDeclineFromUi(Context context, @Nullable String callId) {
+        if (context == null) return;
+        final Context appCtx = context.getApplicationContext();
+        stopLocalAlertImmediately(appCtx, callId);
+        Executors.newSingleThreadExecutor().execute(() -> {
+            try {
+                CallSessionPrefs.patchCallRejected(appCtx, callId);
+            } catch (Throwable ignored) {
+            }
+        });
+    }
+
+    public static void stopLocalAlertImmediately(Context appCtx, @Nullable String callId) {
+        if (callId != null && !callId.trim().isEmpty()) {
+            CallSessionPrefs.markCallDismissed(appCtx, callId);
+        }
+        try {
+            NotificationManager nm = (NotificationManager) appCtx.getSystemService(Context.NOTIFICATION_SERVICE);
+            if (nm != null) {
+                nm.cancel(KeepAliveForegroundService.INCOMING_CALL_NOTIFICATION_ID);
+            }
+        } catch (Throwable ignored) {
+        }
+        try {
+            Intent closeUi = new Intent(KeepAliveForegroundService.ACTION_CLOSE_INCOMING_CALL_UI);
+            closeUi.setPackage(appCtx.getPackageName());
+            if (callId != null) {
+                closeUi.putExtra(KeepAliveForegroundService.EXTRA_CALL_ID, callId);
+            }
+            appCtx.sendBroadcast(closeUi);
+        } catch (Throwable ignored) {
+        }
+        try {
+            Intent stopRing = new Intent(appCtx, KeepAliveForegroundService.class);
+            stopRing.setAction(KeepAliveForegroundService.ACTION_CANCEL_NATIVE_INCOMING_CALL);
+            if (callId != null) {
+                stopRing.putExtra(KeepAliveForegroundService.EXTRA_CALL_ID, callId);
+            }
+            appCtx.startService(stopRing);
+        } catch (Throwable ignored) {
+        }
+    }
+}
+`;
+
+const INCOMING_CALL_ACTIVITY_JAVA = `package ${APP_PACKAGE};
+
+import android.animation.AnimatorSet;
+import android.animation.ObjectAnimator;
+import android.animation.ValueAnimator;
+import android.app.KeyguardManager;
+import android.app.NotificationManager;
+import android.content.BroadcastReceiver;
+import android.content.Context;
+import android.content.Intent;
+import android.content.IntentFilter;
+import android.graphics.Bitmap;
+import android.graphics.BitmapFactory;
+import android.graphics.BitmapShader;
+import android.graphics.Canvas;
+import android.graphics.Color;
+import android.graphics.Paint;
+import android.graphics.Path;
+import android.graphics.RectF;
+import android.graphics.Shader;
+import android.graphics.Typeface;
+import android.graphics.drawable.GradientDrawable;
+import android.os.Build;
+import android.os.Bundle;
+import android.util.TypedValue;
+import android.view.Gravity;
+import android.view.View;
+import android.view.Window;
+import android.view.WindowManager;
+import android.view.animation.AccelerateDecelerateInterpolator;
+import android.widget.FrameLayout;
+import android.widget.ImageView;
+import android.widget.LinearLayout;
+import android.widget.TextView;
+import androidx.annotation.Nullable;
+import androidx.appcompat.app.AppCompatActivity;
+import java.io.InputStream;
+import java.net.HttpURLConnection;
+import java.net.URL;
+import java.util.concurrent.Executors;
+
+public class IncomingCallActivity extends AppCompatActivity {
+    private String callId = "";
+    private String callerId = "";
+    private String callerName = "Family Member";
+    private String callerAvatar = "";
+    private String callType = "video";
+
+    private TextView callerNameView;
+    private TextView callSubtitleView;
+    private TextView avatarInitialView;
+    private ImageView avatarImageView;
+    private AnimatorSet pulseAnimatorSet;
+    private boolean closeReceiverRegistered = false;
+
+    private final BroadcastReceiver closeUiReceiver = new BroadcastReceiver() {
+        @Override
+        public void onReceive(Context context, Intent intent) {
+            if (intent == null) return;
+            String targetId = intent.getStringExtra(KeepAliveForegroundService.EXTRA_CALL_ID);
+            if (targetId == null || targetId.isEmpty() || callId.isEmpty() || targetId.equals(callId)) {
+                finishCleanly();
+            }
+        }
+    };
+
+    private int dp(int value) {
+        return Math.round(TypedValue.applyDimension(
+            TypedValue.COMPLEX_UNIT_DIP,
+            value,
+            getResources().getDisplayMetrics()
+        ));
+    }
+
+    @Override
+    protected void onCreate(@Nullable Bundle savedInstanceState) {
+        super.onCreate(savedInstanceState);
+        applyLockScreenWakeFlags();
+        extractIntentExtras(getIntent());
+        setContentView(buildWhatsAppStyleCallLayout());
+        bindCallInfo();
+        registerCloseReceiver();
+    }
+
+    @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+        applyLockScreenWakeFlags();
+        extractIntentExtras(intent);
+        bindCallInfo();
+    }
+
+    @SuppressWarnings("deprecation")
+    private void applyLockScreenWakeFlags() {
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+                setShowWhenLocked(true);
+                setTurnScreenOn(true);
+            }
+            Window w = getWindow();
+            if (w != null) {
+                w.addFlags(
+                    WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED
+                        | WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON
+                        | WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON
+                        | WindowManager.LayoutParams.FLAG_ALLOW_LOCK_WHILE_SCREEN_ON
+                );
+                w.setStatusBarColor(Color.parseColor("#0B1F16"));
+                w.setNavigationBarColor(Color.parseColor("#07130E"));
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private void extractIntentExtras(@Nullable Intent intent) {
+        if (intent == null) return;
+        String cid = intent.getStringExtra(KeepAliveForegroundService.EXTRA_CALL_ID);
+        String sid = intent.getStringExtra(KeepAliveForegroundService.EXTRA_CALLER_ID);
+        String name = intent.getStringExtra(KeepAliveForegroundService.EXTRA_CALLER_NAME);
+        String avatar = intent.getStringExtra(KeepAliveForegroundService.EXTRA_CALLER_AVATAR);
+        String type = intent.getStringExtra(KeepAliveForegroundService.EXTRA_CALL_TYPE);
+        if (cid != null) callId = cid.trim();
+        if (sid != null) callerId = sid.trim();
+        if (name != null && !name.trim().isEmpty()) callerName = name.trim();
+        if (avatar != null) callerAvatar = avatar.trim();
+        callType = "voice".equalsIgnoreCase(type) ? "voice" : "video";
+    }
+
+    private void registerCloseReceiver() {
+        if (closeReceiverRegistered) return;
+        try {
+            IntentFilter filter = new IntentFilter(KeepAliveForegroundService.ACTION_CLOSE_INCOMING_CALL_UI);
+            if (Build.VERSION.SDK_INT >= 33) {
+                registerReceiver(closeUiReceiver, filter, Context.RECEIVER_NOT_EXPORTED);
+            } else {
+                registerReceiver(closeUiReceiver, filter);
+            }
+            closeReceiverRegistered = true;
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private View buildWhatsAppStyleCallLayout() {
+        FrameLayout root = new FrameLayout(this);
+        GradientDrawable bg = new GradientDrawable(
+            GradientDrawable.Orientation.TOP_BOTTOM,
+            new int[]{
+                Color.parseColor("#0B1F16"),
+                Color.parseColor("#0F2E21"),
+                Color.parseColor("#07130E")
+            }
+        );
+        root.setBackground(bg);
+
+        LinearLayout content = new LinearLayout(this);
+        content.setOrientation(LinearLayout.VERTICAL);
+        content.setGravity(Gravity.CENTER_HORIZONTAL);
+        content.setPadding(dp(24), dp(58), dp(24), dp(48));
+        root.addView(content, new FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.MATCH_PARENT,
+            FrameLayout.LayoutParams.MATCH_PARENT
+        ));
+
+        // Top encrypted pill badge
+        TextView encryptedBadge = new TextView(this);
+        encryptedBadge.setText("FAMILY DEEN CHAT  \\u00B7  ENCRYPTED");
+        encryptedBadge.setTextColor(Color.parseColor("#A7F3D0"));
+        encryptedBadge.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
+        encryptedBadge.setTypeface(Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD));
+        encryptedBadge.setLetterSpacing(0.08f);
+        encryptedBadge.setPadding(dp(14), dp(6), dp(14), dp(6));
+        GradientDrawable badgeBg = new GradientDrawable();
+        badgeBg.setColor(Color.parseColor("#2416A34A"));
+        badgeBg.setStroke(dp(1), Color.parseColor("#4434D399"));
+        badgeBg.setCornerRadius(dp(999));
+        encryptedBadge.setBackground(badgeBg);
+        content.addView(encryptedBadge, new LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.WRAP_CONTENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT
+        ));
+
+        // Caller Name
+        callerNameView = new TextView(this);
+        callerNameView.setTextColor(Color.WHITE);
+        callerNameView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 30);
+        callerNameView.setTypeface(Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD));
+        callerNameView.setGravity(Gravity.CENTER);
+        callerNameView.setMaxLines(2);
+        LinearLayout.LayoutParams nameLp = new LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT
+        );
+        nameLp.topMargin = dp(26);
+        content.addView(callerNameView, nameLp);
+
+        // Call type subtitle
+        callSubtitleView = new TextView(this);
+        callSubtitleView.setTextColor(Color.parseColor("#D1FAE5"));
+        callSubtitleView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
+        callSubtitleView.setGravity(Gravity.CENTER);
+        LinearLayout.LayoutParams subLp = new LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.WRAP_CONTENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT
+        );
+        subLp.topMargin = dp(8);
+        content.addView(callSubtitleView, subLp);
+
+        // Center Avatar with animated WhatsApp-style emerald pulse rings
+        FrameLayout avatarStage = new FrameLayout(this);
+        LinearLayout.LayoutParams stageLp = new LinearLayout.LayoutParams(
+            dp(220),
+            dp(220)
+        );
+        stageLp.topMargin = dp(24);
+        stageLp.weight = 1f;
+        stageLp.gravity = Gravity.CENTER;
+        content.addView(avatarStage, stageLp);
+
+        View outerRing = new View(this);
+        GradientDrawable outerRingBg = new GradientDrawable();
+        outerRingBg.setShape(GradientDrawable.OVAL);
+        outerRingBg.setColor(Color.parseColor("#2210B981"));
+        outerRing.setBackground(outerRingBg);
+        FrameLayout.LayoutParams outerLp = new FrameLayout.LayoutParams(dp(128), dp(128), Gravity.CENTER);
+        avatarStage.addView(outerRing, outerLp);
+
+        View innerRing = new View(this);
+        GradientDrawable innerRingBg = new GradientDrawable();
+        innerRingBg.setShape(GradientDrawable.OVAL);
+        innerRingBg.setColor(Color.parseColor("#3316A34A"));
+        innerRing.setBackground(innerRingBg);
+        FrameLayout.LayoutParams innerLp = new FrameLayout.LayoutParams(dp(128), dp(128), Gravity.CENTER);
+        avatarStage.addView(innerRing, innerLp);
+
+        FrameLayout avatarCircle = new FrameLayout(this);
+        GradientDrawable circleBg = new GradientDrawable(
+            GradientDrawable.Orientation.TL_BR,
+            new int[]{ Color.parseColor("#15803D"), Color.parseColor("#065F46") }
+        );
+        circleBg.setShape(GradientDrawable.OVAL);
+        circleBg.setStroke(dp(3), Color.parseColor("#6EE7B7"));
+        avatarCircle.setBackground(circleBg);
+        avatarCircle.setElevation(dp(8));
+        FrameLayout.LayoutParams circleLp = new FrameLayout.LayoutParams(dp(124), dp(124), Gravity.CENTER);
+        avatarStage.addView(avatarCircle, circleLp);
+
+        avatarInitialView = new TextView(this);
+        avatarInitialView.setTextColor(Color.WHITE);
+        avatarInitialView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 44);
+        avatarInitialView.setTypeface(Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD));
+        avatarInitialView.setGravity(Gravity.CENTER);
+        avatarCircle.addView(avatarInitialView, new FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.MATCH_PARENT,
+            FrameLayout.LayoutParams.MATCH_PARENT
+        ));
+
+        avatarImageView = new ImageView(this);
+        avatarImageView.setScaleType(ImageView.ScaleType.CENTER_CROP);
+        avatarImageView.setVisibility(View.GONE);
+        avatarCircle.addView(avatarImageView, new FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.MATCH_PARENT,
+            FrameLayout.LayoutParams.MATCH_PARENT
+        ));
+
+        // Bottom WhatsApp-style Decline / Accept action row
+        LinearLayout actionsRow = new LinearLayout(this);
+        actionsRow.setOrientation(LinearLayout.HORIZONTAL);
+        actionsRow.setGravity(Gravity.CENTER);
+        LinearLayout.LayoutParams rowLp = new LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT
+        );
+        rowLp.bottomMargin = dp(20);
+        content.addView(actionsRow, rowLp);
+
+        // Decline button column
+        LinearLayout declineCol = buildRoundCallButton(
+            Color.parseColor("#DC2626"),
+            "Decline",
+            false,
+            v -> handleDeclineClicked()
+        );
+        LinearLayout.LayoutParams colLeftLp = new LinearLayout.LayoutParams(
+            0,
+            LinearLayout.LayoutParams.WRAP_CONTENT,
+            1f
+        );
+        actionsRow.addView(declineCol, colLeftLp);
+
+        // Accept button column
+        LinearLayout acceptCol = buildRoundCallButton(
+            Color.parseColor("#16A34A"),
+            "Accept",
+            true,
+            v -> handleAcceptClicked()
+        );
+        LinearLayout.LayoutParams colRightLp = new LinearLayout.LayoutParams(
+            0,
+            LinearLayout.LayoutParams.WRAP_CONTENT,
+            1f
+        );
+        actionsRow.addView(acceptCol, colRightLp);
+
+        // Subtle footer hint
+        TextView hintView = new TextView(this);
+        hintView.setText("Tap Accept to answer or Decline to reject");
+        hintView.setTextColor(Color.parseColor("#86EFAC"));
+        hintView.setAlpha(0.7f);
+        hintView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        hintView.setGravity(Gravity.CENTER);
+        LinearLayout.LayoutParams hintLp = new LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.WRAP_CONTENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT
+        );
+        hintLp.topMargin = dp(6);
+        content.addView(hintView, hintLp);
+
+        startPulseAnimations(outerRing, innerRing, acceptCol.getChildAt(0));
+        return root;
+    }
+
+    private LinearLayout buildRoundCallButton(
+        int circleColor,
+        String label,
+        boolean isAccept,
+        View.OnClickListener onClick
+    ) {
+        LinearLayout col = new LinearLayout(this);
+        col.setOrientation(LinearLayout.VERTICAL);
+        col.setGravity(Gravity.CENTER_HORIZONTAL);
+
+        FrameLayout btn = new FrameLayout(this);
+        GradientDrawable btnBg = new GradientDrawable();
+        btnBg.setShape(GradientDrawable.OVAL);
+        btnBg.setColor(circleColor);
+        btn.setBackground(btnBg);
+        btn.setElevation(dp(10));
+        btn.setClickable(true);
+        btn.setFocusable(true);
+        btn.setContentDescription(label);
+        btn.setOnClickListener(onClick);
+
+        View iconView = new CallGlyphView(this, isAccept, "video".equals(callType) && isAccept);
+        FrameLayout.LayoutParams iconLp = new FrameLayout.LayoutParams(dp(34), dp(34), Gravity.CENTER);
+        btn.addView(iconView, iconLp);
+
+        col.addView(btn, new LinearLayout.LayoutParams(dp(74), dp(74)));
+
+        TextView tv = new TextView(this);
+        tv.setText(label);
+        tv.setTextColor(Color.WHITE);
+        tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+        tv.setTypeface(Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD));
+        tv.setGravity(Gravity.CENTER);
+        LinearLayout.LayoutParams tvLp = new LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.WRAP_CONTENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT
+        );
+        tvLp.topMargin = dp(12);
+        col.addView(tv, tvLp);
+        return col;
+    }
+
+    private void startPulseAnimations(View outerRing, View innerRing, View acceptBtn) {
+        try {
+            ObjectAnimator oSx = ObjectAnimator.ofFloat(outerRing, "scaleX", 1f, 1.65f);
+            ObjectAnimator oSy = ObjectAnimator.ofFloat(outerRing, "scaleY", 1f, 1.65f);
+            ObjectAnimator oAlpha = ObjectAnimator.ofFloat(outerRing, "alpha", 0.75f, 0f);
+            for (ObjectAnimator a : new ObjectAnimator[]{oSx, oSy, oAlpha}) {
+                a.setDuration(1800L);
+                a.setRepeatCount(ValueAnimator.INFINITE);
+                a.setInterpolator(new AccelerateDecelerateInterpolator());
+            }
+
+            ObjectAnimator iSx = ObjectAnimator.ofFloat(innerRing, "scaleX", 1f, 1.38f);
+            ObjectAnimator iSy = ObjectAnimator.ofFloat(innerRing, "scaleY", 1f, 1.38f);
+            ObjectAnimator iAlpha = ObjectAnimator.ofFloat(innerRing, "alpha", 0.85f, 0f);
+            for (ObjectAnimator a : new ObjectAnimator[]{iSx, iSy, iAlpha}) {
+                a.setDuration(1800L);
+                a.setStartDelay(450L);
+                a.setRepeatCount(ValueAnimator.INFINITE);
+                a.setInterpolator(new AccelerateDecelerateInterpolator());
+            }
+
+            ObjectAnimator bY = ObjectAnimator.ofFloat(acceptBtn, "translationY", 0f, -dp(6), 0f);
+            bY.setDuration(1100L);
+            bY.setRepeatCount(ValueAnimator.INFINITE);
+            bY.setInterpolator(new AccelerateDecelerateInterpolator());
+
+            pulseAnimatorSet = new AnimatorSet();
+            pulseAnimatorSet.playTogether(oSx, oSy, oAlpha, iSx, iSy, iAlpha, bY);
+            pulseAnimatorSet.start();
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private void bindCallInfo() {
+        if (callerNameView != null) {
+            callerNameView.setText(callerName);
+        }
+        if (callSubtitleView != null) {
+            callSubtitleView.setText(
+                "video".equals(callType) ? "Incoming Video Call..." : "Incoming Voice Call..."
+            );
+        }
+        if (avatarInitialView != null) {
+            avatarInitialView.setText(extractInitials(callerName));
+        }
+        if (avatarImageView != null && callerAvatar != null && (callerAvatar.startsWith("https://") || callerAvatar.startsWith("http://"))) {
+            final String urlStr = callerAvatar;
+            Executors.newSingleThreadExecutor().execute(() -> {
+                Bitmap bmp = fetchCircularBitmap(urlStr);
+                if (bmp != null && !isFinishing() && !isDestroyed()) {
+                    runOnUiThread(() -> {
+                        if (avatarImageView != null && !isFinishing() && !isDestroyed()) {
+                            avatarImageView.setImageBitmap(bmp);
+                            avatarImageView.setVisibility(View.VISIBLE);
+                            if (avatarInitialView != null) {
+                                avatarInitialView.setVisibility(View.GONE);
+                            }
+                        }
+                    });
+                }
+            });
+        }
+    }
+
+    private static String extractInitials(String name) {
+        if (name == null || name.trim().isEmpty()) return "F";
+        String[] parts = name.trim().split("\\\\s+");
+        if (parts.length == 1) {
+            return parts[0].substring(0, 1).toUpperCase();
+        }
+        return (parts[0].substring(0, 1) + parts[parts.length - 1].substring(0, 1)).toUpperCase();
+    }
+
+    @Nullable
+    private static Bitmap fetchCircularBitmap(String urlStr) {
+        HttpURLConnection conn = null;
+        try {
+            conn = (HttpURLConnection) new URL(urlStr).openConnection();
+            conn.setConnectTimeout(3000);
+            conn.setReadTimeout(3000);
+            if (conn.getResponseCode() >= 200 && conn.getResponseCode() < 300) {
+                try (InputStream is = conn.getInputStream()) {
+                    Bitmap raw = BitmapFactory.decodeStream(is);
+                    if (raw == null) return null;
+                    int size = Math.min(raw.getWidth(), raw.getHeight());
+                    int x = (raw.getWidth() - size) / 2;
+                    int y = (raw.getHeight() - size) / 2;
+                    Bitmap squared = Bitmap.createBitmap(raw, x, y, size, size);
+                    Bitmap output = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888);
+                    Canvas canvas = new Canvas(output);
+                    Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+                    paint.setShader(new BitmapShader(squared, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP));
+                    float r = size / 2f;
+                    canvas.drawCircle(r, r, r, paint);
+                    return output;
+                }
+            }
+        } catch (Throwable ignored) {
+        } finally {
+            if (conn != null) conn.disconnect();
+        }
+        return null;
+    }
+
+    private void handleDeclineClicked() {
+        IncomingCallActionReceiver.performDeclineFromUi(getApplicationContext(), callId);
+        finishCleanly();
+    }
+
+    private void handleAcceptClicked() {
+        Context appCtx = getApplicationContext();
+        // Cancel incoming notification and stop native ringtone immediately
+        try {
+            NotificationManager nm = (NotificationManager) appCtx.getSystemService(Context.NOTIFICATION_SERVICE);
+            if (nm != null) {
+                nm.cancel(KeepAliveForegroundService.INCOMING_CALL_NOTIFICATION_ID);
+            }
+        } catch (Throwable ignored) {
+        }
+        try {
+            Intent stopRing = new Intent(appCtx, KeepAliveForegroundService.class);
+            stopRing.setAction(KeepAliveForegroundService.ACTION_CANCEL_NATIVE_INCOMING_CALL);
+            stopRing.putExtra(KeepAliveForegroundService.EXTRA_CALL_ID, "");
+            appCtx.startService(stopRing);
+        } catch (Throwable ignored) {
+        }
+
+        // Mark handled natively so 2s background poller never re-opens IncomingCallActivity while WebView cold-starts
+        if (callId != null && !callId.isEmpty()) {
+            CallSessionPrefs.markCallDismissed(appCtx, callId);
+        }
+
+        // Persist cold-start payload so React picks it up even if WebView boots slowly
+        CallSessionPrefs.setPendingLaunchCall(
+            appCtx,
+            callId,
+            callerId,
+            callerName,
+            callerAvatar,
+            callType,
+            "accept"
+        );
+
+        final Intent mainIntent = new Intent(appCtx, MainActivity.class);
+        mainIntent.setAction("${APP_PACKAGE}.ACTION_OPEN_INCOMING_CALL_accept");
+        mainIntent.addFlags(
+            Intent.FLAG_ACTIVITY_NEW_TASK
+                | Intent.FLAG_ACTIVITY_SINGLE_TOP
+                | Intent.FLAG_ACTIVITY_CLEAR_TOP
+                | Intent.FLAG_ACTIVITY_REORDER_TO_FRONT
+        );
+        mainIntent.putExtra("incomingCallId", callId);
+        mainIntent.putExtra("senderId", callerId);
+        mainIntent.putExtra("callerName", callerName);
+        mainIntent.putExtra("callerAvatar", callerAvatar);
+        mainIntent.putExtra("callType", callType);
+        mainIntent.putExtra("callAction", "accept");
+
+        startActivity(mainIntent);
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            try {
+                KeyguardManager km = (KeyguardManager) getSystemService(Context.KEYGUARD_SERVICE);
+                if (km != null && km.isKeyguardLocked()) {
+                    km.requestDismissKeyguard(this, null);
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        finishCleanly();
+    }
+
+    private void finishCleanly() {
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+                finishAndRemoveTask();
+            } else {
+                finish();
+            }
+        } catch (Throwable ignored) {
+            try {
+                finish();
+            } catch (Throwable innerIgnored) {
+            }
+        }
+    }
+
+    @Override
+    @SuppressWarnings("deprecation")
+    public void onBackPressed() {
+        // Keep full-screen incoming call screen visible until user taps Accept or Decline (matches WhatsApp)
+    }
+
+    @Override
+    protected void onDestroy() {
+        if (pulseAnimatorSet != null) {
+            try {
+                pulseAnimatorSet.cancel();
+            } catch (Throwable ignored) {
+            }
+            pulseAnimatorSet = null;
+        }
+        if (closeReceiverRegistered) {
+            try {
+                unregisterReceiver(closeUiReceiver);
+            } catch (Throwable ignored) {
+            }
+            closeReceiverRegistered = false;
+        }
+        super.onDestroy();
+    }
+
+    private static final class CallGlyphView extends View {
+        private final boolean isAccept;
+        private final boolean isVideo;
+        private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+
+        CallGlyphView(Context ctx, boolean isAccept, boolean isVideo) {
+            super(ctx);
+            this.isAccept = isAccept;
+            this.isVideo = isVideo;
+            paint.setColor(Color.WHITE);
+            paint.setStyle(Paint.Style.FILL);
+        }
+
+        @Override
+        protected void onDraw(Canvas canvas) {
+            super.onDraw(canvas);
+            float w = getWidth();
+            float h = getHeight();
+            if (isVideo) {
+                RectF body = new RectF(w * 0.12f, h * 0.28f, w * 0.66f, h * 0.72f);
+                canvas.drawRoundRect(body, w * 0.10f, w * 0.10f, paint);
+                Path lens = new Path();
+                lens.moveTo(w * 0.68f, h * 0.42f);
+                lens.lineTo(w * 0.90f, h * 0.28f);
+                lens.lineTo(w * 0.90f, h * 0.72f);
+                lens.lineTo(w * 0.68f, h * 0.58f);
+                lens.close();
+                canvas.drawPath(lens, paint);
+                return;
+            }
+            canvas.save();
+            if (!isAccept) {
+                // Horizontal hang-up handset
+                canvas.rotate(135f, w / 2f, h / 2f);
+            }
+            // Classic tilted WhatsApp handset arc drawn cleanly
+            Paint stroke = new Paint(Paint.ANTI_ALIAS_FLAG);
+            stroke.setColor(Color.WHITE);
+            stroke.setStyle(Paint.Style.STROKE);
+            stroke.setStrokeWidth(w * 0.17f);
+            stroke.setStrokeCap(Paint.Cap.ROUND);
+            RectF arc = new RectF(w * 0.18f, h * 0.18f, w * 0.82f, h * 0.82f);
+            canvas.drawArc(arc, 150f, 120f, false, stroke);
+            // Handset earpieces
+            canvas.drawCircle(w * 0.24f, h * 0.34f, w * 0.11f, paint);
+            canvas.drawCircle(w * 0.66f, h * 0.76f, w * 0.11f, paint);
+            canvas.restore();
+        }
+    }
+}
+`;
+
+const FAMILY_DEEN_MESSAGING_SERVICE_JAVA = `package ${APP_PACKAGE};
+
+import android.app.Notification;
+import android.app.NotificationChannel;
+import android.app.NotificationManager;
+import android.app.PendingIntent;
+import android.content.Context;
+import android.content.Intent;
+import android.os.Build;
+import android.os.PowerManager;
+import androidx.annotation.NonNull;
+import androidx.core.app.NotificationCompat;
+import com.capacitorjs.plugins.pushnotifications.PushNotificationsPlugin;
+import com.google.firebase.messaging.FirebaseMessagingService;
+import com.google.firebase.messaging.RemoteMessage;
+import java.util.Map;
+
+public class FamilyDeenMessagingService extends FirebaseMessagingService {
+    @Override
+    public void onNewToken(@NonNull String token) {
+        super.onNewToken(token);
+        try {
+            PushNotificationsPlugin.onNewToken(token);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    @Override
+    public void onMessageReceived(@NonNull RemoteMessage remoteMessage) {
+        super.onMessageReceived(remoteMessage);
+        Map<String, String> data = remoteMessage.getData();
+        if (data != null && !data.isEmpty()) {
+            String type = safeGet(data, "type");
+            String eventType = safeGet(data, "eventType");
+
+            boolean isIncomingCall = "incoming_call".equalsIgnoreCase(type)
+                || "call".equalsIgnoreCase(eventType);
+            boolean isCallCancel = "call_cancel".equalsIgnoreCase(type)
+                || "call_cancel".equalsIgnoreCase(eventType);
+
+            if (isIncomingCall) {
+                acquireBriefWakeLock();
+                String callId = safeGet(data, "callId");
+                if (callId.isEmpty()) callId = safeGet(data, "call_id");
+                String senderId = safeGet(data, "senderId");
+                if (senderId.isEmpty()) senderId = safeGet(data, "callerId");
+                String senderName = safeGet(data, "senderName");
+                if (senderName.isEmpty()) senderName = safeGet(data, "callerName");
+                if (senderName.isEmpty()) senderName = safeGet(data, "title");
+                if (senderName.isEmpty()) senderName = "Family Member";
+                String senderAvatar = safeGet(data, "senderAvatar");
+                if (senderAvatar.isEmpty()) senderAvatar = safeGet(data, "callerAvatar");
+                String callType = "voice".equalsIgnoreCase(safeGet(data, "callType")) ? "voice" : "video";
+
+                if (!callId.isEmpty() && CallSessionPrefs.isCallDismissed(getApplicationContext(), callId)) {
+                    return;
+                }
+
+                Intent svcIntent = new Intent(getApplicationContext(), KeepAliveForegroundService.class);
+                svcIntent.setAction(KeepAliveForegroundService.ACTION_NATIVE_INCOMING_CALL);
+                svcIntent.putExtra(KeepAliveForegroundService.EXTRA_CALL_ID, callId);
+                svcIntent.putExtra(KeepAliveForegroundService.EXTRA_CALLER_ID, senderId);
+                svcIntent.putExtra(KeepAliveForegroundService.EXTRA_CALLER_NAME, senderName);
+                svcIntent.putExtra(KeepAliveForegroundService.EXTRA_CALLER_AVATAR, senderAvatar);
+                svcIntent.putExtra(KeepAliveForegroundService.EXTRA_CALL_TYPE, callType);
+                CallSessionPrefs.startWatcherServiceSafely(getApplicationContext(), svcIntent);
+
+                if (MainActivity.isInForeground) {
+                    try {
+                        PushNotificationsPlugin.sendRemoteMessage(remoteMessage);
+                    } catch (Throwable ignored) {
+                    }
+                }
+                return;
+            }
+
+            if (isCallCancel) {
+                String callId = safeGet(data, "callId");
+                if (callId.isEmpty()) callId = safeGet(data, "call_id");
+                IncomingCallActionReceiver.stopLocalAlertImmediately(getApplicationContext(), callId);
+                return;
+            }
+
+            // Data-only non-call messages while app is backgrounded/killed: show a crisp Android notification
+            if (!MainActivity.isInForeground && remoteMessage.getNotification() == null) {
+                String title = safeGet(data, "title");
+                String body = safeGet(data, "body");
+                if (!title.isEmpty() || !body.isEmpty()) {
+                    showBackgroundDataNotification(title, body, data);
+                }
+            }
+        }
+
+        try {
+            PushNotificationsPlugin.sendRemoteMessage(remoteMessage);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private void acquireBriefWakeLock() {
+        try {
+            PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
+            if (pm != null) {
+                PowerManager.WakeLock wl = pm.newWakeLock(
+                    PowerManager.PARTIAL_WAKE_LOCK,
+                    "${APP_PACKAGE}:FcmCallWakeLock"
+                );
+                wl.setReferenceCounted(false);
+                wl.acquire(10_000L);
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private void showBackgroundDataNotification(String title, String body, Map<String, String> data) {
+        try {
+            NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
+            if (nm == null) return;
+            String channelId = "family_deen_messages";
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && nm.getNotificationChannel(channelId) == null) {
+                NotificationChannel ch = new NotificationChannel(
+                    channelId,
+                    "Family Messages & Alerts",
+                    NotificationManager.IMPORTANCE_HIGH
+                );
+                ch.setLockscreenVisibility(Notification.VISIBILITY_PUBLIC);
+                ch.enableVibration(true);
+                ch.enableLights(true);
+                ch.setShowBadge(true);
+                nm.createNotificationChannel(ch);
+            }
+            Intent launch = new Intent(this, MainActivity.class);
+            launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP);
+            for (Map.Entry<String, String> entry : data.entrySet()) {
+                launch.putExtra(entry.getKey(), entry.getValue());
+            }
+            int piFlags = PendingIntent.FLAG_UPDATE_CURRENT;
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                piFlags |= PendingIntent.FLAG_IMMUTABLE;
+            }
+            PendingIntent pi = PendingIntent.getActivity(
+                this,
+                (int) (System.currentTimeMillis() & 0x7fff),
+                launch,
+                piFlags
+            );
+            int iconRes = getApplicationInfo().icon;
+            if (iconRes == 0) iconRes = android.R.drawable.ic_dialog_info;
+            Notification notif = new NotificationCompat.Builder(this, channelId)
+                .setSmallIcon(iconRes)
+                .setContentTitle(!title.isEmpty() ? title : "Family Deen Chat")
+                .setContentText(!body.isEmpty() ? body : "New family alert")
+                .setStyle(new NotificationCompat.BigTextStyle().bigText(!body.isEmpty() ? body : "New family alert"))
+                .setContentIntent(pi)
+                .setAutoCancel(true)
+                .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+                .setPriority(NotificationCompat.PRIORITY_HIGH)
+                .setDefaults(NotificationCompat.DEFAULT_ALL)
+                .build();
+            nm.notify((int) (System.currentTimeMillis() & 0x7fffffff), notif);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private static String safeGet(Map<String, String> map, String key) {
+        String v = map.get(key);
+        return v != null ? v.trim() : "";
     }
 }
 `;
@@ -2269,9 +4540,12 @@ import android.media.MediaScannerConnection;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Environment;
+import android.os.PowerManager;
 import android.provider.MediaStore;
+import android.provider.Settings;
 import android.util.Base64;
 import android.view.WindowManager;
+import androidx.annotation.Nullable;
 import androidx.core.app.NotificationCompat;
 import androidx.core.content.ContextCompat;
 import com.getcapacitor.JSObject;
@@ -2284,9 +4558,60 @@ import java.io.FileOutputStream;
 import java.io.OutputStream;
 import java.lang.reflect.Method;
 import java.util.List;
+import org.json.JSONObject;
 
 @CapacitorPlugin(name = "ScreenSecurity")
 public class ScreenSecurityPlugin extends Plugin {
+    private static volatile ScreenSecurityPlugin activeInstance = null;
+
+    @Override
+    public void load() {
+        super.load();
+        activeInstance = this;
+    }
+
+    @Override
+    protected void handleOnDestroy() {
+        if (activeInstance == this) {
+            activeInstance = null;
+        }
+        super.handleOnDestroy();
+    }
+
+    public static void emitIncomingCallToJs(
+        @Nullable String callId,
+        @Nullable String senderId,
+        @Nullable String callerName,
+        @Nullable String callerAvatar,
+        @Nullable String callType,
+        @Nullable String action
+    ) {
+        if (callId == null || callId.trim().isEmpty()) return;
+        final ScreenSecurityPlugin plugin = activeInstance;
+        if (plugin == null) return;
+        try {
+            JSObject payload = new JSObject();
+            payload.put("callId", callId.trim());
+            payload.put("senderId", senderId != null ? senderId.trim() : "");
+            payload.put("callerName", callerName != null ? callerName.trim() : "");
+            payload.put("callerAvatar", callerAvatar != null ? callerAvatar.trim() : "");
+            payload.put("callType", "voice".equalsIgnoreCase(callType) ? "voice" : "video");
+            String safeAction = "accept".equals(action) ? "accept" : ("reject".equals(action) ? "reject" : "ring");
+            payload.put("action", safeAction);
+            Activity act = plugin.getActivity();
+            if (act != null) {
+                act.runOnUiThread(() -> {
+                    try {
+                        plugin.notifyListeners("nativeIncomingCall", payload, true);
+                    } catch (Throwable ignored) {
+                    }
+                });
+            } else {
+                plugin.notifyListeners("nativeIncomingCall", payload, true);
+            }
+        } catch (Throwable ignored) {
+        }
+    }
     private void applySecureScreenFlag(final boolean secure, final PluginCall call) {
         final Activity activity = getActivity();
         if (activity == null) {
@@ -2366,6 +4691,9 @@ public class ScreenSecurityPlugin extends Plugin {
         String title = call.getString("title", "Family Deen Chat");
         String subtitle = call.getString("subtitle", "Active in background");
         String callType = call.getString("callType", "voice");
+        String callId = call.getString("callId", "");
+        String callerId = call.getString("callerId", "");
+        String callerAvatar = call.getString("callerAvatar", "");
         boolean ringing = Boolean.TRUE.equals(call.getBoolean("ringing", false));
         boolean incomingRinging = Boolean.TRUE.equals(call.getBoolean("incomingRinging", false));
         boolean defaultSpeaker = "video".equals(callType);
@@ -2388,6 +4716,15 @@ public class ScreenSecurityPlugin extends Plugin {
                     serviceIntent.putExtra(KeepAliveForegroundService.EXTRA_TITLE, title);
                     serviceIntent.putExtra(KeepAliveForegroundService.EXTRA_SUBTITLE, subtitle);
                     serviceIntent.putExtra(KeepAliveForegroundService.EXTRA_CALL_TYPE, callType);
+                    if (callId != null && !callId.isEmpty()) {
+                        serviceIntent.putExtra(KeepAliveForegroundService.EXTRA_CALL_ID, callId);
+                    }
+                    if (callerId != null && !callerId.isEmpty()) {
+                        serviceIntent.putExtra(KeepAliveForegroundService.EXTRA_CALLER_ID, callerId);
+                    }
+                    if (callerAvatar != null && !callerAvatar.isEmpty()) {
+                        serviceIntent.putExtra(KeepAliveForegroundService.EXTRA_CALLER_AVATAR, callerAvatar);
+                    }
                     serviceIntent.putExtra(KeepAliveForegroundService.EXTRA_RINGING, ringing);
                     serviceIntent.putExtra(KeepAliveForegroundService.EXTRA_INCOMING_RINGING, incomingRinging);
                     serviceIntent.putExtra(KeepAliveForegroundService.EXTRA_SPEAKER, speaker);
@@ -2406,6 +4743,220 @@ public class ScreenSecurityPlugin extends Plugin {
         result.put("active", active);
         result.put("nativeRingtoneActive", active && isCall && incomingRinging && serviceStarted);
         call.resolve(result);
+    }
+
+    @PluginMethod
+    public void syncCallWatcherSession(PluginCall call) {
+        Context ctx = getContext();
+        if (ctx == null) {
+            JSObject errRes = new JSObject();
+            errRes.put("enabled", false);
+            call.resolve(errRes);
+            return;
+        }
+        boolean enabled = Boolean.TRUE.equals(call.getBoolean("enabled", false));
+        String supabaseUrl = call.getString("supabaseUrl", "");
+        String anonKey = call.getString("supabaseAnonKey", "");
+        String userId = call.getString("userId", "");
+        String accessToken = call.getString("accessToken", "");
+        String refreshToken = call.getString("refreshToken", "");
+        Long expiresAtObj = call.getLong("expiresAtMs", 0L);
+        long expiresAtMs = expiresAtObj != null ? expiresAtObj : 0L;
+
+        if (!enabled || userId == null || userId.trim().isEmpty() || accessToken == null || accessToken.trim().isEmpty()) {
+            CallSessionPrefs.clearSession(ctx);
+            try {
+                Intent stopIntent = new Intent(ctx, KeepAliveForegroundService.class);
+                stopIntent.setAction(KeepAliveForegroundService.ACTION_STOP_CALL_WATCHER);
+                ctx.startService(stopIntent);
+            } catch (Throwable ignored) {
+            }
+            JSObject res = new JSObject();
+            res.put("enabled", false);
+            call.resolve(res);
+            return;
+        }
+
+        CallSessionPrefs.saveSession(ctx, true, supabaseUrl, anonKey, userId, accessToken, refreshToken, expiresAtMs);
+        boolean started = false;
+        try {
+            Intent startIntent = new Intent(ctx, KeepAliveForegroundService.class);
+            startIntent.setAction(KeepAliveForegroundService.ACTION_START_CALL_WATCHER);
+            CallSessionPrefs.startWatcherServiceSafely(ctx, startIntent);
+            started = true;
+        } catch (Throwable ignored) {
+        }
+        JSObject res = new JSObject();
+        res.put("enabled", started);
+        call.resolve(res);
+    }
+
+    @PluginMethod
+    public void markCallDismissed(PluginCall call) {
+        Context ctx = getContext();
+        String callId = call.getString("callId", "");
+        if (ctx != null && callId != null && !callId.trim().isEmpty()) {
+            IncomingCallActionReceiver.stopLocalAlertImmediately(ctx.getApplicationContext(), callId.trim());
+        }
+        JSObject res = new JSObject();
+        res.put("dismissed", true);
+        call.resolve(res);
+    }
+
+    @PluginMethod
+    public void consumePendingIncomingCall(PluginCall call) {
+        Context ctx = getContext();
+        if (ctx == null) {
+            call.resolve(new JSObject());
+            return;
+        }
+        JSONObject pending = CallSessionPrefs.consumePendingLaunchCall(ctx);
+        if (pending == null) {
+            call.resolve(new JSObject());
+            return;
+        }
+        try {
+            call.resolve(JSObject.fromJSONObject(pending));
+        } catch (Throwable ignored) {
+            call.resolve(new JSObject());
+        }
+    }
+
+    @PluginMethod
+    public void getCallWakePermissions(PluginCall call) {
+        Context ctx = getContext();
+        JSObject res = new JSObject();
+        res.put("sdkInt", Build.VERSION.SDK_INT);
+        res.put("manufacturer", Build.MANUFACTURER != null ? Build.MANUFACTURER : "");
+        if (ctx == null) {
+            res.put("ignoringBatteryOptimizations", true);
+            res.put("canUseFullScreenIntent", true);
+            res.put("notificationsEnabled", true);
+            call.resolve(res);
+            return;
+        }
+        boolean batteryOk = true;
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            try {
+                PowerManager pm = (PowerManager) ctx.getSystemService(Context.POWER_SERVICE);
+                batteryOk = pm == null || pm.isIgnoringBatteryOptimizations(ctx.getPackageName());
+            } catch (Throwable ignored) {
+                batteryOk = true;
+            }
+        }
+        boolean fullScreenOk = true;
+        boolean notifOk = true;
+        try {
+            NotificationManager nm = (NotificationManager) ctx.getSystemService(Context.NOTIFICATION_SERVICE);
+            if (nm != null) {
+                notifOk = nm.areNotificationsEnabled();
+                if (Build.VERSION.SDK_INT >= 34) {
+                    fullScreenOk = nm.canUseFullScreenIntent();
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        if (Build.VERSION.SDK_INT >= 33) {
+            try {
+                int granted = ContextCompat.checkSelfPermission(ctx, "android.permission.POST_NOTIFICATIONS");
+                if (granted != PackageManager.PERMISSION_GRANTED) {
+                    notifOk = false;
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        res.put("ignoringBatteryOptimizations", batteryOk);
+        res.put("canUseFullScreenIntent", fullScreenOk);
+        res.put("notificationsEnabled", notifOk);
+        call.resolve(res);
+    }
+
+    @PluginMethod
+    public void requestIgnoreBatteryOptimizations(PluginCall call) {
+        Context ctx = getContext();
+        boolean opened = false;
+        if (ctx != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            try {
+                PowerManager pm = (PowerManager) ctx.getSystemService(Context.POWER_SERVICE);
+                if (pm != null && pm.isIgnoringBatteryOptimizations(ctx.getPackageName())) {
+                    JSObject already = new JSObject();
+                    already.put("opened", false);
+                    already.put("alreadyGranted", true);
+                    call.resolve(already);
+                    return;
+                }
+                Intent intent = new Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS);
+                intent.setData(Uri.parse("package:" + ctx.getPackageName()));
+                intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                ctx.startActivity(intent);
+                opened = true;
+            } catch (Throwable ignored) {
+                try {
+                    Intent fallback = new Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS);
+                    fallback.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                    ctx.startActivity(fallback);
+                    opened = true;
+                } catch (Throwable innerIgnored) {
+                }
+            }
+        }
+        JSObject res = new JSObject();
+        res.put("opened", opened);
+        res.put("alreadyGranted", false);
+        call.resolve(res);
+    }
+
+    @PluginMethod
+    public void openFullScreenIntentSettings(PluginCall call) {
+        Context ctx = getContext();
+        boolean opened = false;
+        if (ctx != null) {
+            if (Build.VERSION.SDK_INT >= 34) {
+                try {
+                    Intent intent = new Intent("android.settings.MANAGE_APP_USE_FULL_SCREEN_INTENT");
+                    intent.setData(Uri.parse("package:" + ctx.getPackageName()));
+                    intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                    ctx.startActivity(intent);
+                    opened = true;
+                } catch (Throwable ignored) {
+                }
+            }
+            if (!opened) {
+                opened = launchAppNotificationSettings(ctx);
+            }
+        }
+        JSObject res = new JSObject();
+        res.put("opened", opened);
+        call.resolve(res);
+    }
+
+    @PluginMethod
+    public void openAppNotificationSettings(PluginCall call) {
+        Context ctx = getContext();
+        boolean opened = ctx != null && launchAppNotificationSettings(ctx);
+        JSObject res = new JSObject();
+        res.put("opened", opened);
+        call.resolve(res);
+    }
+
+    private static boolean launchAppNotificationSettings(Context ctx) {
+        try {
+            Intent intent = new Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS);
+            intent.putExtra(Settings.EXTRA_APP_PACKAGE, ctx.getPackageName());
+            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            ctx.startActivity(intent);
+            return true;
+        } catch (Throwable ignored) {
+            try {
+                Intent fallback = new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS);
+                fallback.setData(Uri.parse("package:" + ctx.getPackageName()));
+                fallback.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                ctx.startActivity(fallback);
+                return true;
+            } catch (Throwable innerIgnored) {
+                return false;
+            }
+        }
     }
 
     @PluginMethod
@@ -2646,10 +5197,1570 @@ public class ScreenSecurityPlugin extends Plugin {
 }
 `;
 
+const SCREEN_CAPTURE_FOREGROUND_SERVICE_JAVA = `package ${APP_PACKAGE};
+
+import android.app.Activity;
+import android.app.Notification;
+import android.app.NotificationChannel;
+import android.app.NotificationManager;
+import android.app.PendingIntent;
+import android.app.Service;
+import android.content.Context;
+import android.content.Intent;
+import android.content.pm.ServiceInfo;
+import android.content.res.Configuration;
+import android.graphics.Bitmap;
+import android.graphics.Canvas;
+import android.graphics.PixelFormat;
+import android.graphics.Rect;
+import android.hardware.display.DisplayManager;
+import android.hardware.display.VirtualDisplay;
+import android.media.Image;
+import android.media.ImageReader;
+import android.media.projection.MediaProjection;
+import android.media.projection.MediaProjectionManager;
+import android.os.Build;
+import android.os.Handler;
+import android.os.HandlerThread;
+import android.os.IBinder;
+import android.os.SystemClock;
+import android.util.Base64;
+import android.util.DisplayMetrics;
+import android.view.WindowManager;
+import android.view.WindowMetrics;
+import androidx.annotation.Nullable;
+import androidx.core.app.NotificationCompat;
+import java.io.ByteArrayOutputStream;
+import java.nio.ByteBuffer;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
+
+/**
+ * Dedicated foreground service (FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION) for live 1-on-1 call
+ * screen sharing on Android 8-16+. Kept independent from KeepAliveForegroundService so Quran
+ * playlist, TTS, and incoming-call standby watcher stay unaffected.
+ */
+public class ScreenCaptureForegroundService extends Service {
+    public static final String ACTION_START_CAPTURE = "${APP_PACKAGE}.ACTION_START_SCREEN_CAPTURE";
+    public static final String ACTION_STOP_CAPTURE = "${APP_PACKAGE}.ACTION_STOP_SCREEN_CAPTURE";
+
+    public static final String EXTRA_RESULT_CODE = "resultCode";
+    public static final String EXTRA_RESULT_DATA = "resultData";
+    public static final String EXTRA_MAX_DIMENSION = "maxDimension";
+    public static final String EXTRA_FPS = "fps";
+    public static final String EXTRA_QUALITY = "quality";
+
+    private static final String CHANNEL_ID = "family_deen_screen_share";
+    private static final int NOTIFICATION_ID = 41092;
+    private static final int DEFAULT_MAX_DIMENSION = 960;
+    private static final int DEFAULT_FPS = 12;
+    private static final int DEFAULT_QUALITY = 70;
+
+    private static volatile boolean capturing = false;
+    private static volatile int currentCaptureWidth = 0;
+    private static volatile int currentCaptureHeight = 0;
+
+    private final Object captureLock = new Object();
+    private final AtomicBoolean encodingFrame = new AtomicBoolean(false);
+    private final AtomicLong frameSequence = new AtomicLong(0L);
+
+    private HandlerThread captureThread = null;
+    private Handler captureHandler = null;
+    private MediaProjection mediaProjection = null;
+    private MediaProjection.Callback projectionCallback = null;
+    private VirtualDisplay virtualDisplay = null;
+    private ImageReader imageReader = null;
+    private Bitmap paddedBitmap = null;
+    private Bitmap croppedBitmap = null;
+    private final ByteArrayOutputStream jpegBuffer = new ByteArrayOutputStream(48 * 1024);
+
+    private int maxDimension = DEFAULT_MAX_DIMENSION;
+    private long minFrameIntervalMs = 1000L / DEFAULT_FPS;
+    private int jpegQuality = DEFAULT_QUALITY;
+    private int densityDpi = DisplayMetrics.DENSITY_DEFAULT;
+    private int captureWidth = 540;
+    private int captureHeight = 960;
+    private volatile long lastEncodedAtMs = 0L;
+    private boolean notifiedStop = false;
+
+    public static boolean isCapturing() {
+        return capturing;
+    }
+
+    public static int getCurrentWidth() {
+        return currentCaptureWidth;
+    }
+
+    public static int getCurrentHeight() {
+        return currentCaptureHeight;
+    }
+
+    public static void requestStop(Context context) {
+        if (context == null) return;
+        try {
+            Intent stopIntent = new Intent(context.getApplicationContext(), ScreenCaptureForegroundService.class);
+            stopIntent.setAction(ACTION_STOP_CAPTURE);
+            context.getApplicationContext().startService(stopIntent);
+        } catch (Throwable ignored) {
+            try {
+                context.getApplicationContext().stopService(
+                    new Intent(context.getApplicationContext(), ScreenCaptureForegroundService.class)
+                );
+            } catch (Throwable innerIgnored) {
+                // ignore
+            }
+        }
+    }
+
+    @Nullable
+    @Override
+    public IBinder onBind(Intent intent) {
+        return null;
+    }
+
+    @Override
+    public int onStartCommand(Intent intent, int flags, int startId) {
+        String action = intent != null ? intent.getAction() : null;
+        if (ACTION_STOP_CAPTURE.equals(action)) {
+            stopCaptureInternal("user_stopped", true);
+            stopSelf();
+            return START_NOT_STICKY;
+        }
+
+        if (!ACTION_START_CAPTURE.equals(action) || intent == null) {
+            if (!capturing) {
+                stopSelf();
+            }
+            return START_NOT_STICKY;
+        }
+
+        // Android 10+/14+ strictly requires startForeground(..., MEDIA_PROJECTION) right after
+        // user grants consent and BEFORE MediaProjectionManager.getMediaProjection().
+        ensureChannel();
+        Notification notification = buildOngoingNotification();
+        if (!startForegroundProjectionCompat(notification)) {
+            NativeScreenSharePlugin.onCaptureFailed("Could not start Android screen share foreground service.");
+            stopSelf();
+            return START_NOT_STICKY;
+        }
+
+        int resultCode = intent.getIntExtra(EXTRA_RESULT_CODE, Activity.RESULT_CANCELED);
+        Intent resultData = getParcelableIntentExtra(intent, EXTRA_RESULT_DATA);
+        if (resultCode != Activity.RESULT_OK || resultData == null) {
+            NativeScreenSharePlugin.onCaptureFailed("Screen share permission was not granted.");
+            stopForegroundCompat();
+            stopSelf();
+            return START_NOT_STICKY;
+        }
+
+        int reqMax = intent.getIntExtra(EXTRA_MAX_DIMENSION, DEFAULT_MAX_DIMENSION);
+        int reqFps = intent.getIntExtra(EXTRA_FPS, DEFAULT_FPS);
+        int reqQuality = intent.getIntExtra(EXTRA_QUALITY, DEFAULT_QUALITY);
+
+        maxDimension = Math.max(480, Math.min(1280, reqMax));
+        int safeFps = Math.max(5, Math.min(20, reqFps));
+        minFrameIntervalMs = Math.max(45L, 1000L / safeFps);
+        jpegQuality = Math.max(40, Math.min(90, reqQuality));
+
+        startProjectionCapture(resultCode, resultData);
+        return START_NOT_STICKY;
+    }
+
+    @SuppressWarnings("deprecation")
+    @Nullable
+    private static Intent getParcelableIntentExtra(Intent source, String key) {
+        try {
+            if (Build.VERSION.SDK_INT >= 33) {
+                return source.getParcelableExtra(key, Intent.class);
+            }
+            return source.getParcelableExtra(key);
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    private void ensureChannel() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
+            if (nm == null) return;
+            NotificationChannel existing = nm.getNotificationChannel(CHANNEL_ID);
+            if (existing == null) {
+                NotificationChannel ch = new NotificationChannel(
+                    CHANNEL_ID,
+                    "Active Screen Sharing",
+                    NotificationManager.IMPORTANCE_LOW
+                );
+                ch.setDescription("Shown while your screen is being shared during a family call.");
+                ch.setSound(null, null);
+                ch.enableVibration(false);
+                ch.setShowBadge(false);
+                nm.createNotificationChannel(ch);
+            }
+        }
+    }
+
+    private Notification buildOngoingNotification() {
+        Intent openIntent = new Intent(this, MainActivity.class);
+        openIntent.setFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP);
+        PendingIntent contentPi = PendingIntent.getActivity(
+            this,
+            41092,
+            openIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE
+        );
+
+        Intent stopIntent = new Intent(this, ScreenCaptureForegroundService.class);
+        stopIntent.setAction(ACTION_STOP_CAPTURE);
+        PendingIntent stopPi = PendingIntent.getService(
+            this,
+            41093,
+            stopIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE
+        );
+
+        int smallIcon = getApplicationInfo().icon != 0
+            ? getApplicationInfo().icon
+            : android.R.drawable.ic_menu_share;
+
+        return new NotificationCompat.Builder(this, CHANNEL_ID)
+            .setSmallIcon(smallIcon)
+            .setContentTitle("You're sharing your screen")
+            .setContentText("Your screen is visible in the active call. Tap Stop to end.")
+            .setOngoing(true)
+            .setOnlyAlertOnce(true)
+            .setSilent(true)
+            .setCategory(NotificationCompat.CATEGORY_SERVICE)
+            .setPriority(NotificationCompat.PRIORITY_LOW)
+            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+            .setContentIntent(contentPi)
+            .addAction(android.R.drawable.ic_menu_close_clear_cancel, "Stop", stopPi)
+            .build();
+    }
+
+    private boolean startForegroundProjectionCompat(Notification notification) {
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                startForeground(
+                    NOTIFICATION_ID,
+                    notification,
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
+                );
+            } else {
+                startForeground(NOTIFICATION_ID, notification);
+            }
+            return true;
+        } catch (Throwable err) {
+            return false;
+        }
+    }
+
+    @SuppressWarnings("deprecation")
+    private void stopForegroundCompat() {
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                stopForeground(STOP_FOREGROUND_REMOVE);
+            } else {
+                stopForeground(true);
+            }
+        } catch (Throwable ignored) {
+            // ignore
+        }
+        try {
+            NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
+            if (nm != null) {
+                nm.cancel(NOTIFICATION_ID);
+            }
+        } catch (Throwable ignored) {
+            // ignore
+        }
+    }
+
+    @SuppressWarnings("deprecation")
+    private int[] computeDisplayBounds() {
+        DisplayMetrics resMetrics = getResources().getDisplayMetrics();
+        int rawW = resMetrics.widthPixels;
+        int rawH = resMetrics.heightPixels;
+        int dpi = resMetrics.densityDpi > 0 ? resMetrics.densityDpi : DisplayMetrics.DENSITY_DEFAULT;
+
+        try {
+            WindowManager wm = (WindowManager) getSystemService(Context.WINDOW_SERVICE);
+            if (wm != null) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    WindowMetrics metrics = wm.getMaximumWindowMetrics();
+                    if (metrics != null) {
+                        Rect bounds = metrics.getBounds();
+                        if (bounds.width() > 0 && bounds.height() > 0) {
+                            rawW = bounds.width();
+                            rawH = bounds.height();
+                        }
+                    }
+                } else {
+                    DisplayMetrics dm = new DisplayMetrics();
+                    wm.getDefaultDisplay().getRealMetrics(dm);
+                    if (dm.widthPixels > 0 && dm.heightPixels > 0) {
+                        rawW = dm.widthPixels;
+                        rawH = dm.heightPixels;
+                        if (dm.densityDpi > 0) {
+                            dpi = dm.densityDpi;
+                        }
+                    }
+                }
+            }
+        } catch (Throwable ignored) {
+            // fallback to resources DisplayMetrics
+        }
+
+        int[] scaled = scaleToMaxEven(rawW, rawH, maxDimension);
+        return new int[] { scaled[0], scaled[1], dpi };
+    }
+
+    private static int[] scaleToMaxEven(int rawW, int rawH, int maxDim) {
+        int safeW = Math.max(120, rawW);
+        int safeH = Math.max(120, rawH);
+        int longest = Math.max(safeW, safeH);
+        float scale = longest > maxDim ? ((float) maxDim / (float) longest) : 1.0f;
+        int outW = Math.max(2, Math.round(safeW * scale) & ~1);
+        int outH = Math.max(2, Math.round(safeH * scale) & ~1);
+        return new int[] { outW, outH };
+    }
+
+    private void startProjectionCapture(int resultCode, Intent resultData) {
+        // Clean any stale previous session without firing premature stop to JS
+        releaseCaptureObjectsLockedOnly();
+
+        try {
+            MediaProjectionManager mpm =
+                (MediaProjectionManager) getSystemService(Context.MEDIA_PROJECTION_SERVICE);
+            if (mpm == null) {
+                throw new IllegalStateException("MediaProjectionManager unavailable");
+            }
+
+            MediaProjection projection = mpm.getMediaProjection(resultCode, resultData);
+            if (projection == null) {
+                throw new IllegalStateException("Could not acquire MediaProjection token");
+            }
+
+            int[] bounds = computeDisplayBounds();
+            synchronized (captureLock) {
+                captureWidth = bounds[0];
+                captureHeight = bounds[1];
+                densityDpi = bounds[2];
+                notifiedStop = false;
+                lastEncodedAtMs = 0L;
+                frameSequence.set(0L);
+                encodingFrame.set(false);
+
+                captureThread = new HandlerThread("FdcScreenCapture");
+                captureThread.start();
+                captureHandler = new Handler(captureThread.getLooper());
+
+                mediaProjection = projection;
+                projectionCallback = new MediaProjection.Callback() {
+                    @Override
+                    public void onStop() {
+                        stopCaptureInternal("system_revoked", true);
+                        stopSelf();
+                    }
+
+                    // Invoked on Android 14+ (API 34+) when single-app or rotated capture resizes
+                    public void onCapturedContentResize(int width, int height) {
+                        if (width > 0 && height > 0 && capturing) {
+                            int[] next = scaleToMaxEven(width, height, maxDimension);
+                            reconfigureCaptureSurface(next[0], next[1]);
+                        }
+                    }
+                };
+
+                // Mandatory on Android 14+ (API 34+) BEFORE createVirtualDisplay()
+                mediaProjection.registerCallback(projectionCallback, captureHandler);
+
+                imageReader = ImageReader.newInstance(
+                    captureWidth,
+                    captureHeight,
+                    PixelFormat.RGBA_8888,
+                    2
+                );
+                imageReader.setOnImageAvailableListener(this::handleImageAvailable, captureHandler);
+
+                virtualDisplay = mediaProjection.createVirtualDisplay(
+                    "FamilyDeenScreenShare",
+                    captureWidth,
+                    captureHeight,
+                    densityDpi,
+                    DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
+                    imageReader.getSurface(),
+                    null,
+                    captureHandler
+                );
+
+                capturing = true;
+                currentCaptureWidth = captureWidth;
+                currentCaptureHeight = captureHeight;
+            }
+
+            NativeScreenSharePlugin.onCaptureStarted(captureWidth, captureHeight);
+        } catch (Throwable err) {
+            stopCaptureInternal("start_failed", false);
+            String msg = err.getMessage() != null ? err.getMessage() : "Unable to start screen capture";
+            NativeScreenSharePlugin.onCaptureFailed(msg);
+            stopSelf();
+        }
+    }
+
+    private void reconfigureCaptureSurface(int nextW, int nextH) {
+        synchronized (captureLock) {
+            if (!capturing || virtualDisplay == null || captureHandler == null) {
+                return;
+            }
+            if (nextW == captureWidth && nextH == captureHeight) {
+                return;
+            }
+            try {
+                ImageReader oldReader = imageReader;
+                ImageReader newReader = ImageReader.newInstance(
+                    nextW,
+                    nextH,
+                    PixelFormat.RGBA_8888,
+                    2
+                );
+                newReader.setOnImageAvailableListener(this::handleImageAvailable, captureHandler);
+                virtualDisplay.resize(nextW, nextH, densityDpi);
+                virtualDisplay.setSurface(newReader.getSurface());
+                imageReader = newReader;
+                captureWidth = nextW;
+                captureHeight = nextH;
+                currentCaptureWidth = nextW;
+                currentCaptureHeight = nextH;
+                recycleBitmapsLocked();
+                if (oldReader != null) {
+                    try {
+                        oldReader.setOnImageAvailableListener(null, null);
+                        oldReader.close();
+                    } catch (Throwable ignored) {
+                        // ignore
+                    }
+                }
+            } catch (Throwable ignored) {
+                // Keep previous surface active on transient OEM resize error
+            }
+        }
+    }
+
+    private void handleImageAvailable(ImageReader reader) {
+        Image image = null;
+        try {
+            image = reader.acquireLatestImage();
+            if (image == null || !capturing) {
+                return;
+            }
+
+            long now = SystemClock.elapsedRealtime();
+            if (now - lastEncodedAtMs < minFrameIntervalMs) {
+                return;
+            }
+            if (!NativeScreenSharePlugin.canAcceptFrame(now)) {
+                return;
+            }
+            if (!encodingFrame.compareAndSet(false, true)) {
+                return;
+            }
+
+            try {
+                Image.Plane[] planes = image.getPlanes();
+                if (planes == null || planes.length == 0) {
+                    return;
+                }
+                int imgW = image.getWidth();
+                int imgH = image.getHeight();
+                if (imgW <= 0 || imgH <= 0) {
+                    return;
+                }
+
+                Image.Plane plane = planes[0];
+                ByteBuffer buffer = plane.getBuffer();
+                if (buffer == null) {
+                    return;
+                }
+                int pixelStride = plane.getPixelStride();
+                int rowStride = plane.getRowStride();
+                if (pixelStride <= 0) {
+                    return;
+                }
+                int rowPadding = rowStride - pixelStride * imgW;
+                int paddedW = imgW + (rowPadding > 0 ? (rowPadding / pixelStride) : 0);
+
+                String base64Jpeg;
+                synchronized (captureLock) {
+                    if (!capturing) {
+                        return;
+                    }
+                    if (
+                        paddedBitmap == null ||
+                        paddedBitmap.isRecycled() ||
+                        paddedBitmap.getWidth() != paddedW ||
+                        paddedBitmap.getHeight() != imgH
+                    ) {
+                        if (paddedBitmap != null && !paddedBitmap.isRecycled()) {
+                            paddedBitmap.recycle();
+                        }
+                        paddedBitmap = Bitmap.createBitmap(paddedW, imgH, Bitmap.Config.ARGB_8888);
+                    }
+                    buffer.rewind();
+                    paddedBitmap.copyPixelsFromBuffer(buffer);
+
+                    Bitmap targetBitmap = paddedBitmap;
+                    if (paddedW != imgW) {
+                        if (
+                            croppedBitmap == null ||
+                            croppedBitmap.isRecycled() ||
+                            croppedBitmap.getWidth() != imgW ||
+                            croppedBitmap.getHeight() != imgH
+                        ) {
+                            if (croppedBitmap != null && !croppedBitmap.isRecycled()) {
+                                croppedBitmap.recycle();
+                            }
+                            croppedBitmap = Bitmap.createBitmap(imgW, imgH, Bitmap.Config.ARGB_8888);
+                        }
+                        Canvas canvas = new Canvas(croppedBitmap);
+                        Rect src = new Rect(0, 0, imgW, imgH);
+                        Rect dst = new Rect(0, 0, imgW, imgH);
+                        canvas.drawBitmap(paddedBitmap, src, dst, null);
+                        targetBitmap = croppedBitmap;
+                    }
+
+                    jpegBuffer.reset();
+                    targetBitmap.compress(Bitmap.CompressFormat.JPEG, jpegQuality, jpegBuffer);
+                    byte[] bytes = jpegBuffer.toByteArray();
+                    base64Jpeg = Base64.encodeToString(bytes, Base64.NO_WRAP);
+                }
+
+                lastEncodedAtMs = now;
+                long seq = frameSequence.incrementAndGet();
+                NativeScreenSharePlugin.onFrameAvailable(base64Jpeg, imgW, imgH, seq, now);
+            } finally {
+                encodingFrame.set(false);
+            }
+        } catch (Throwable ignored) {
+            // Skip occasional transient buffer frame on rotation or OEM redraw
+        } finally {
+            if (image != null) {
+                try {
+                    image.close();
+                } catch (Throwable ignored) {
+                    // ignore
+                }
+            }
+        }
+    }
+
+    private void recycleBitmapsLocked() {
+        if (croppedBitmap != null) {
+            try {
+                if (!croppedBitmap.isRecycled()) croppedBitmap.recycle();
+            } catch (Throwable ignored) {
+            }
+            croppedBitmap = null;
+        }
+        if (paddedBitmap != null) {
+            try {
+                if (!paddedBitmap.isRecycled()) paddedBitmap.recycle();
+            } catch (Throwable ignored) {
+            }
+            paddedBitmap = null;
+        }
+    }
+
+    private void releaseCaptureObjectsLockedOnly() {
+        MediaProjection projToStop;
+        MediaProjection.Callback cbToUnregister;
+        VirtualDisplay vdToRelease;
+        ImageReader readerToClose;
+        HandlerThread threadToQuit;
+
+        synchronized (captureLock) {
+            capturing = false;
+            currentCaptureWidth = 0;
+            currentCaptureHeight = 0;
+            vdToRelease = virtualDisplay;
+            virtualDisplay = null;
+            readerToClose = imageReader;
+            imageReader = null;
+            cbToUnregister = projectionCallback;
+            projectionCallback = null;
+            projToStop = mediaProjection;
+            mediaProjection = null;
+            threadToQuit = captureThread;
+            captureThread = null;
+            captureHandler = null;
+            recycleBitmapsLocked();
+        }
+
+        if (vdToRelease != null) {
+            try {
+                vdToRelease.release();
+            } catch (Throwable ignored) {
+            }
+        }
+        if (readerToClose != null) {
+            try {
+                readerToClose.setOnImageAvailableListener(null, null);
+                readerToClose.close();
+            } catch (Throwable ignored) {
+            }
+        }
+        if (projToStop != null) {
+            if (cbToUnregister != null) {
+                try {
+                    projToStop.unregisterCallback(cbToUnregister);
+                } catch (Throwable ignored) {
+                }
+            }
+            try {
+                projToStop.stop();
+            } catch (Throwable ignored) {
+            }
+        }
+        if (threadToQuit != null) {
+            try {
+                threadToQuit.quitSafely();
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
+    private void stopCaptureInternal(String reason, boolean notifyJs) {
+        boolean shouldNotify = false;
+        synchronized (captureLock) {
+            if (notifyJs && !notifiedStop) {
+                notifiedStop = true;
+                shouldNotify = true;
+            }
+        }
+        releaseCaptureObjectsLockedOnly();
+        stopForegroundCompat();
+        if (shouldNotify) {
+            NativeScreenSharePlugin.onCaptureStopped(reason);
+        }
+    }
+
+    @Override
+    public void onConfigurationChanged(Configuration newConfig) {
+        super.onConfigurationChanged(newConfig);
+        if (!capturing) return;
+        int[] bounds = computeDisplayBounds();
+        reconfigureCaptureSurface(bounds[0], bounds[1]);
+    }
+
+    @Override
+    public void onTaskRemoved(Intent rootIntent) {
+        stopCaptureInternal("task_removed", true);
+        stopSelf();
+        super.onTaskRemoved(rootIntent);
+    }
+
+    @Override
+    public void onDestroy() {
+        stopCaptureInternal("service_destroyed", true);
+        super.onDestroy();
+    }
+}
+`;
+
+const NATIVE_SCREEN_SHARE_PLUGIN_JAVA = `package ${APP_PACKAGE};
+
+import android.app.Activity;
+import android.content.Context;
+import android.content.Intent;
+import android.media.projection.MediaProjectionManager;
+import android.os.Build;
+import android.os.Handler;
+import android.os.Looper;
+import android.os.SystemClock;
+import android.view.WindowManager;
+import androidx.activity.result.ActivityResult;
+import androidx.core.content.ContextCompat;
+import com.getcapacitor.Bridge;
+import com.getcapacitor.JSObject;
+import com.getcapacitor.Plugin;
+import com.getcapacitor.PluginCall;
+import com.getcapacitor.PluginMethod;
+import com.getcapacitor.annotation.ActivityCallback;
+import com.getcapacitor.annotation.CapacitorPlugin;
+
+/**
+ * Capacitor bridge exposing native Android MediaProjection screen sharing to WebRTC calls.
+ */
+@CapacitorPlugin(name = "NativeScreenShare")
+public class NativeScreenSharePlugin extends Plugin {
+    private static final Object STATE_LOCK = new Object();
+    private static final Handler MAIN_HANDLER = new Handler(Looper.getMainLooper());
+    private static final long START_TIMEOUT_MS = 8500L;
+    private static final long BACKPRESSURE_STALL_RESET_MS = 480L;
+
+    private static volatile NativeScreenSharePlugin activeInstance = null;
+    private static volatile String pendingStartCallbackId = null;
+    private static volatile Runnable pendingTimeoutRunnable = null;
+    private static volatile long lastEmittedSeq = 0L;
+    private static volatile long lastAckedSeq = 0L;
+    private static volatile long lastEmitAtMs = 0L;
+
+    private int requestedMaxDimension = 960;
+    private int requestedFps = 12;
+    private int requestedQuality = 70;
+
+    @Override
+    public void load() {
+        super.load();
+        activeInstance = this;
+    }
+
+    @Override
+    protected void handleOnDestroy() {
+        Activity act = getActivity();
+        if (act != null && act.isFinishing() && ScreenCaptureForegroundService.isCapturing()) {
+            ScreenCaptureForegroundService.requestStop(act.getApplicationContext());
+        }
+        if (activeInstance == this) {
+            activeInstance = null;
+        }
+        super.handleOnDestroy();
+    }
+
+    @PluginMethod
+    public void isSupported(PluginCall call) {
+        JSObject res = new JSObject();
+        res.put("supported", true);
+        res.put("sdkInt", Build.VERSION.SDK_INT);
+        call.resolve(res);
+    }
+
+    @PluginMethod
+    public void isActive(PluginCall call) {
+        JSObject res = new JSObject();
+        res.put("active", ScreenCaptureForegroundService.isCapturing());
+        res.put("width", ScreenCaptureForegroundService.getCurrentWidth());
+        res.put("height", ScreenCaptureForegroundService.getCurrentHeight());
+        call.resolve(res);
+    }
+
+    @PluginMethod
+    public void start(PluginCall call) {
+        Activity activity = getActivity();
+        if (activity == null) {
+            call.reject("Activity unavailable for screen sharing");
+            return;
+        }
+
+        if (ScreenCaptureForegroundService.isCapturing()) {
+            JSObject already = new JSObject();
+            already.put("started", true);
+            already.put("width", ScreenCaptureForegroundService.getCurrentWidth());
+            already.put("height", ScreenCaptureForegroundService.getCurrentHeight());
+            call.resolve(already);
+            return;
+        }
+
+        Integer maxDim = call.getInt("maxDimension", 960);
+        Integer fps = call.getInt("fps", 12);
+        Integer quality = call.getInt("quality", 70);
+        requestedMaxDimension = maxDim != null ? Math.max(480, Math.min(1280, maxDim)) : 960;
+        requestedFps = fps != null ? Math.max(5, Math.min(20, fps)) : 12;
+        requestedQuality = quality != null ? Math.max(40, Math.min(90, quality)) : 70;
+
+        // Clear FLAG_SECURE immediately so capturing our own app screen does not turn black
+        activity.runOnUiThread(() -> {
+            try {
+                activity.getWindow().clearFlags(WindowManager.LayoutParams.FLAG_SECURE);
+            } catch (Throwable ignored) {
+            }
+        });
+
+        try {
+            MediaProjectionManager mpm =
+                (MediaProjectionManager) activity.getSystemService(Context.MEDIA_PROJECTION_SERVICE);
+            if (mpm == null) {
+                call.reject("Screen sharing is not supported on this Android device.");
+                return;
+            }
+            Intent captureIntent = mpm.createScreenCaptureIntent();
+            startActivityForResult(call, captureIntent, "handleScreenCaptureResult");
+        } catch (Throwable err) {
+            call.reject("Unable to launch screen share permission prompt: " + err.getMessage());
+        }
+    }
+
+    @ActivityCallback
+    private void handleScreenCaptureResult(PluginCall call, ActivityResult result) {
+        if (call == null) {
+            return;
+        }
+        if (result == null || result.getResultCode() != Activity.RESULT_OK || result.getData() == null) {
+            call.reject("Screen share permission cancelled by user", "CANCELLED");
+            return;
+        }
+
+        Activity activity = getActivity();
+        Context ctx = activity != null ? activity.getApplicationContext() : getContext();
+        if (ctx == null) {
+            call.reject("Context unavailable to start screen capture service");
+            return;
+        }
+
+        if (activity instanceof MainActivity) {
+            try {
+                ((MainActivity) activity).setKeepWebViewAliveState(true, true);
+            } catch (Throwable ignored) {
+            }
+        }
+
+        Bridge bridge = getBridge();
+        if (bridge == null) {
+            call.reject("Bridge unavailable");
+            return;
+        }
+
+        clearPendingStartCall("Superseded by a newer screen share request");
+        synchronized (STATE_LOCK) {
+            lastEmittedSeq = 0L;
+            lastAckedSeq = 0L;
+            lastEmitAtMs = 0L;
+            bridge.saveCall(call);
+            pendingStartCallbackId = call.getCallbackId();
+            Runnable timeout = () -> onCaptureFailed("Timed out waiting for Android screen capture to start.");
+            pendingTimeoutRunnable = timeout;
+            MAIN_HANDLER.postDelayed(timeout, START_TIMEOUT_MS);
+        }
+
+        try {
+            Intent svcIntent = new Intent(ctx, ScreenCaptureForegroundService.class);
+            svcIntent.setAction(ScreenCaptureForegroundService.ACTION_START_CAPTURE);
+            svcIntent.putExtra(ScreenCaptureForegroundService.EXTRA_RESULT_CODE, result.getResultCode());
+            svcIntent.putExtra(ScreenCaptureForegroundService.EXTRA_RESULT_DATA, result.getData());
+            svcIntent.putExtra(ScreenCaptureForegroundService.EXTRA_MAX_DIMENSION, requestedMaxDimension);
+            svcIntent.putExtra(ScreenCaptureForegroundService.EXTRA_FPS, requestedFps);
+            svcIntent.putExtra(ScreenCaptureForegroundService.EXTRA_QUALITY, requestedQuality);
+            ContextCompat.startForegroundService(ctx, svcIntent);
+        } catch (Throwable err) {
+            onCaptureFailed("Failed to start screen share service: " + err.getMessage());
+        }
+    }
+
+    @PluginMethod
+    public void stop(PluginCall call) {
+        clearPendingStartCall("Screen share stopped");
+        Context ctx = getContext();
+        if (ctx != null) {
+            ScreenCaptureForegroundService.requestStop(ctx);
+        }
+        JSObject res = new JSObject();
+        res.put("stopped", true);
+        call.resolve(res);
+    }
+
+    @PluginMethod
+    public void ackFrame(PluginCall call) {
+        Long seq = call.getLong("seq", 0L);
+        if (seq != null && seq > lastAckedSeq) {
+            lastAckedSeq = seq;
+        }
+        call.resolve();
+    }
+
+    public static boolean canAcceptFrame(long nowElapsedMs) {
+        long pending = lastEmittedSeq - lastAckedSeq;
+        if (pending <= 2L) {
+            return true;
+        }
+        // Auto-release after brief stall so backgrounded WebView timer jitter never freezes share
+        return (nowElapsedMs - lastEmitAtMs) >= BACKPRESSURE_STALL_RESET_MS;
+    }
+
+    public static void onCaptureStarted(final int width, final int height) {
+        MAIN_HANDLER.post(() -> {
+            PluginCall saved = takePendingStartCall();
+            if (saved != null) {
+                JSObject res = new JSObject();
+                res.put("started", true);
+                res.put("width", width);
+                res.put("height", height);
+                saved.resolve(res);
+            }
+        });
+    }
+
+    public static void onCaptureFailed(final String message) {
+        MAIN_HANDLER.post(() -> {
+            PluginCall saved = takePendingStartCall();
+            if (saved != null) {
+                saved.reject(message != null ? message : "Unable to start screen capture");
+            }
+        });
+    }
+
+    public static void onFrameAvailable(
+        final String base64Jpeg,
+        final int width,
+        final int height,
+        final long seq,
+        final long nowElapsedMs
+    ) {
+        final NativeScreenSharePlugin plugin = activeInstance;
+        if (plugin == null || base64Jpeg == null || base64Jpeg.isEmpty()) {
+            return;
+        }
+        lastEmittedSeq = seq;
+        lastEmitAtMs = nowElapsedMs > 0L ? nowElapsedMs : SystemClock.elapsedRealtime();
+
+        JSObject payload = new JSObject();
+        payload.put("data", base64Jpeg);
+        payload.put("width", width);
+        payload.put("height", height);
+        payload.put("seq", seq);
+        try {
+            plugin.notifyListeners("screenFrame", payload);
+        } catch (Throwable ignored) {
+            // ignore transient bridge detach
+        }
+    }
+
+    public static void onCaptureStopped(final String reason) {
+        MAIN_HANDLER.post(() -> {
+            PluginCall saved = takePendingStartCall();
+            if (saved != null) {
+                saved.reject("Screen share stopped (" + (reason != null ? reason : "stopped") + ")", "CANCELLED");
+            }
+            NativeScreenSharePlugin plugin = activeInstance;
+            if (plugin != null) {
+                JSObject payload = new JSObject();
+                payload.put("reason", reason != null ? reason : "stopped");
+                try {
+                    plugin.notifyListeners("screenShareStopped", payload);
+                } catch (Throwable ignored) {
+                }
+            }
+        });
+    }
+
+    private static PluginCall takePendingStartCall() {
+        String cbId;
+        Runnable timeout;
+        synchronized (STATE_LOCK) {
+            cbId = pendingStartCallbackId;
+            pendingStartCallbackId = null;
+            timeout = pendingTimeoutRunnable;
+            pendingTimeoutRunnable = null;
+        }
+        if (timeout != null) {
+            MAIN_HANDLER.removeCallbacks(timeout);
+        }
+        if (cbId == null) {
+            return null;
+        }
+        NativeScreenSharePlugin plugin = activeInstance;
+        if (plugin == null || plugin.getBridge() == null) {
+            return null;
+        }
+        PluginCall saved = plugin.getBridge().getSavedCall(cbId);
+        if (saved != null) {
+            plugin.getBridge().releaseCall(cbId);
+        }
+        return saved;
+    }
+
+    private static void clearPendingStartCall(String rejectMsg) {
+        PluginCall saved = takePendingStartCall();
+        if (saved != null) {
+            try {
+                saved.reject(rejectMsg, "CANCELLED");
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+}
+`;
+
+const APP_UPDATER_PLUGIN_JAVA = `package ${APP_PACKAGE};
+
+import android.app.Activity;
+import android.content.Context;
+import android.content.Intent;
+import android.net.Uri;
+import android.os.Build;
+import android.os.Handler;
+import android.os.Looper;
+import android.os.SystemClock;
+import android.provider.Settings;
+import androidx.core.content.FileProvider;
+import com.getcapacitor.JSObject;
+import com.getcapacitor.Plugin;
+import com.getcapacitor.PluginCall;
+import com.getcapacitor.PluginMethod;
+import com.getcapacitor.annotation.CapacitorPlugin;
+import java.io.BufferedInputStream;
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.FileOutputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.net.HttpURLConnection;
+import java.net.URL;
+import java.util.Locale;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicBoolean;
+
+/**
+ * Zero-browser native in-app APK downloader & Package Installer trigger.
+ * Downloads FamilyDeenChat.apk into app-private external cache (or internal cache fallback),
+ * streams real-time progress events to WebView, verifies APK magic bytes, checks
+ * REQUEST_INSTALL_PACKAGES permission, and launches Android's native update dialog via FileProvider.
+ */
+@CapacitorPlugin(name = "AppUpdater")
+public class AppUpdaterPlugin extends Plugin {
+    private static final String UPDATES_SUBDIR = "updates";
+    private static final String APK_FILE_NAME = "FamilyDeenChat.apk";
+    private static final String APK_TMP_NAME = "FamilyDeenChat.apk.tmp";
+    private static final String APK_MIME_TYPE = "application/vnd.android.package-archive";
+    private static final int CONNECT_TIMEOUT_MS = 20_000;
+    private static final int READ_TIMEOUT_MS = 30_000;
+    private static final int MAX_REDIRECTS = 8;
+    private static final int BUFFER_SIZE = 32 * 1024;
+    private static final long MIN_VALID_APK_BYTES = 512L * 1024L;
+    private static final long PROGRESS_THROTTLE_MS = 110L;
+    private static final long STALE_APK_AGE_MS = 24L * 60L * 60L * 1000L;
+
+    private static final Handler MAIN_HANDLER = new Handler(Looper.getMainLooper());
+    private static final ExecutorService EXECUTOR = Executors.newSingleThreadExecutor();
+    private static final AtomicBoolean DOWNLOADING = new AtomicBoolean(false);
+    private static final AtomicBoolean CANCEL_REQUESTED = new AtomicBoolean(false);
+
+    private static volatile AppUpdaterPlugin activeInstance = null;
+    private static volatile HttpURLConnection activeConnection = null;
+    private static volatile String lastDownloadedApkPath = null;
+
+    @Override
+    public void load() {
+        super.load();
+        activeInstance = this;
+        final Context ctx = getContext() != null ? getContext().getApplicationContext() : null;
+        if (ctx != null) {
+            EXECUTOR.execute(() -> cleanupStaleFiles(ctx, STALE_APK_AGE_MS));
+        }
+    }
+
+    @Override
+    protected void handleOnDestroy() {
+        if (activeInstance == this) {
+            activeInstance = null;
+        }
+        super.handleOnDestroy();
+    }
+
+    private static boolean isAllowedDownloadHost(URL url) {
+        if (url == null) return false;
+        String protocol = url.getProtocol();
+        if (!"https".equalsIgnoreCase(protocol)) return false;
+        if (url.getUserInfo() != null && !url.getUserInfo().isEmpty()) return false;
+        String host = url.getHost();
+        if (host == null) return false;
+        String lower = host.toLowerCase(Locale.US).trim();
+        return "github.com".equals(lower)
+            || "api.github.com".equals(lower)
+            || lower.endsWith(".githubusercontent.com");
+    }
+
+    private static File resolveUpdatesDir(Context ctx) {
+        File base = ctx.getExternalCacheDir();
+        if (base == null || (!base.exists() && !base.mkdirs())) {
+            base = ctx.getCacheDir();
+        }
+        File dir = new File(base, UPDATES_SUBDIR);
+        if (!dir.exists()) {
+            //noinspection ResultOfMethodCallIgnored
+            dir.mkdirs();
+        }
+        return dir;
+    }
+
+    private static File resolveFinalApkFile(Context ctx) {
+        if (lastDownloadedApkPath != null) {
+            File f = new File(lastDownloadedApkPath);
+            if (f.exists() && f.isFile() && isValidApkFile(f)) {
+                return f;
+            }
+        }
+        File dir = resolveUpdatesDir(ctx);
+        File f = new File(dir, APK_FILE_NAME);
+        if (f.exists() && f.isFile() && isValidApkFile(f)) {
+            lastDownloadedApkPath = f.getAbsolutePath();
+            return f;
+        }
+        // Also check internal cache fallback in case external cache state changed
+        File internalDir = new File(ctx.getCacheDir(), UPDATES_SUBDIR);
+        File internalFile = new File(internalDir, APK_FILE_NAME);
+        if (internalFile.exists() && internalFile.isFile() && isValidApkFile(internalFile)) {
+            lastDownloadedApkPath = internalFile.getAbsolutePath();
+            return internalFile;
+        }
+        return null;
+    }
+
+    private static boolean isValidApkFile(File file) {
+        if (file == null || !file.exists() || !file.isFile()) return false;
+        if (file.length() < MIN_VALID_APK_BYTES) return false;
+        try (FileInputStream fis = new FileInputStream(file)) {
+            int b0 = fis.read();
+            int b1 = fis.read();
+            return b0 == 0x50 && b1 == 0x4B; // ZIP/APK magic header "PK"
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    private static void cleanupStaleFiles(Context ctx, long maxAgeMs) {
+        if (DOWNLOADING.get()) return;
+        long now = System.currentTimeMillis();
+        File[] roots = new File[] { ctx.getExternalCacheDir(), ctx.getCacheDir() };
+        for (File root : roots) {
+            if (root == null) continue;
+            File dir = new File(root, UPDATES_SUBDIR);
+            if (!dir.exists() || !dir.isDirectory()) continue;
+            File[] children = dir.listFiles();
+            if (children == null) continue;
+            for (File child : children) {
+                if (child == null || !child.isFile()) continue;
+                boolean isTmp = child.getName().endsWith(".tmp");
+                boolean isExpired = maxAgeMs <= 0L || (now - child.lastModified() > maxAgeMs);
+                if (isTmp || isExpired) {
+                    //noinspection ResultOfMethodCallIgnored
+                    child.delete();
+                }
+            }
+        }
+    }
+
+    private static boolean canInstallPackagesCompat(Context ctx) {
+        if (ctx == null) return false;
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                return ctx.getPackageManager().canRequestPackageInstalls();
+            }
+            return true;
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    private static void emitProgress(
+        final String status,
+        final int progress,
+        final long downloadedBytes,
+        final long totalBytes,
+        final String message
+    ) {
+        final AppUpdaterPlugin plugin = activeInstance;
+        if (plugin == null) return;
+        JSObject payload = new JSObject();
+        payload.put("status", status);
+        payload.put("progress", Math.max(0, Math.min(100, progress)));
+        payload.put("downloadedBytes", Math.max(0L, downloadedBytes));
+        payload.put("totalBytes", Math.max(0L, totalBytes));
+        if (message != null && !message.isEmpty()) {
+            payload.put("message", message);
+        }
+        try {
+            plugin.notifyListeners("updateProgress", payload);
+        } catch (Throwable ignored) {
+            // ignore transient bridge detach
+        }
+    }
+
+    private static boolean launchNativeInstaller(Context appCtx, Activity activity, File apkFile) {
+        if (appCtx == null || apkFile == null || !apkFile.exists()) {
+            return false;
+        }
+        String authority = appCtx.getPackageName() + ".fileprovider";
+        Uri apkUri = FileProvider.getUriForFile(appCtx, authority, apkFile);
+
+        Intent viewIntent = new Intent(Intent.ACTION_VIEW);
+        viewIntent.setDataAndType(apkUri, APK_MIME_TYPE);
+        viewIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+        viewIntent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+        viewIntent.addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP);
+
+        try {
+            if (activity != null && !activity.isFinishing()) {
+                activity.startActivity(viewIntent);
+            } else {
+                appCtx.startActivity(viewIntent);
+            }
+            return true;
+        } catch (Throwable primaryErr) {
+            try {
+                @SuppressWarnings("deprecation")
+                Intent legacyIntent = new Intent(Intent.ACTION_INSTALL_PACKAGE);
+                legacyIntent.setData(apkUri);
+                legacyIntent.setFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
+                if (activity != null && !activity.isFinishing()) {
+                    activity.startActivity(legacyIntent);
+                } else {
+                    appCtx.startActivity(legacyIntent);
+                }
+                return true;
+            } catch (Throwable ignored) {
+                return false;
+            }
+        }
+    }
+
+    private static HttpURLConnection openFollowingAllowedRedirects(String initialUrl) throws IOException {
+        URL currentUrl = new URL(initialUrl);
+        for (int hop = 0; hop <= MAX_REDIRECTS; hop++) {
+            if (CANCEL_REQUESTED.get()) {
+                throw new IOException("CANCELLED");
+            }
+            if (!isAllowedDownloadHost(currentUrl)) {
+                throw new IOException("Untrusted update host blocked");
+            }
+
+            HttpURLConnection conn = (HttpURLConnection) currentUrl.openConnection();
+            conn.setInstanceFollowRedirects(false);
+            conn.setConnectTimeout(CONNECT_TIMEOUT_MS);
+            conn.setReadTimeout(READ_TIMEOUT_MS);
+            conn.setRequestMethod("GET");
+            conn.setRequestProperty("Accept", "application/vnd.android.package-archive, application/octet-stream, */*");
+            conn.setRequestProperty("User-Agent", "FamilyDeenChat-AndroidUpdater/1.0");
+            activeConnection = conn;
+
+            int code = conn.getResponseCode();
+            if (code == HttpURLConnection.HTTP_MOVED_PERM
+                || code == HttpURLConnection.HTTP_MOVED_TEMP
+                || code == HttpURLConnection.HTTP_SEE_OTHER
+                || code == 307
+                || code == 308) {
+                String location = conn.getHeaderField("Location");
+                conn.disconnect();
+                activeConnection = null;
+                if (location == null || location.trim().isEmpty()) {
+                    throw new IOException("Empty redirect location");
+                }
+                currentUrl = new URL(currentUrl, location.trim());
+                continue;
+            }
+
+            if (code < 200 || code >= 300) {
+                conn.disconnect();
+                activeConnection = null;
+                throw new IOException("Server returned HTTP " + code);
+            }
+            return conn;
+        }
+        throw new IOException("Too many redirects while fetching update");
+    }
+
+    @PluginMethod
+    public void isSupported(PluginCall call) {
+        JSObject res = new JSObject();
+        res.put("supported", true);
+        res.put("sdkInt", Build.VERSION.SDK_INT);
+        call.resolve(res);
+    }
+
+    @PluginMethod
+    public void canRequestPackageInstalls(PluginCall call) {
+        Context ctx = getContext();
+        JSObject res = new JSObject();
+        res.put("allowed", canInstallPackagesCompat(ctx));
+        call.resolve(res);
+    }
+
+    @PluginMethod
+    public void openInstallPermissionSettings(PluginCall call) {
+        Activity activity = getActivity();
+        Context ctx = activity != null ? activity : getContext();
+        if (ctx == null) {
+            call.reject("Context unavailable");
+            return;
+        }
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                Intent intent = new Intent(
+                    Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                    Uri.parse("package:" + ctx.getPackageName())
+                );
+                if (activity == null) {
+                    intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                }
+                ctx.startActivity(intent);
+            }
+            JSObject res = new JSObject();
+            res.put("opened", true);
+            call.resolve(res);
+        } catch (Throwable err) {
+            try {
+                Intent fallback = new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS);
+                fallback.setData(Uri.parse("package:" + ctx.getPackageName()));
+                if (activity == null) {
+                    fallback.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                }
+                ctx.startActivity(fallback);
+                JSObject res = new JSObject();
+                res.put("opened", true);
+                call.resolve(res);
+            } catch (Throwable innerErr) {
+                JSObject res = new JSObject();
+                res.put("opened", false);
+                call.resolve(res);
+            }
+        }
+    }
+
+    @PluginMethod
+    public void installDownloadedApk(PluginCall call) {
+        Context ctx = getContext() != null ? getContext().getApplicationContext() : null;
+        if (ctx == null) {
+            call.reject("Context unavailable");
+            return;
+        }
+
+        File apkFile = resolveFinalApkFile(ctx);
+        if (apkFile == null) {
+            JSObject res = new JSObject();
+            res.put("launched", false);
+            res.put("needsPermission", false);
+            res.put("missingFile", true);
+            res.put("error", "Downloaded update file not found. Please download again.");
+            call.resolve(res);
+            return;
+        }
+
+        if (!canInstallPackagesCompat(ctx)) {
+            JSObject res = new JSObject();
+            res.put("launched", false);
+            res.put("needsPermission", true);
+            call.resolve(res);
+            return;
+        }
+
+        final Activity activity = getActivity();
+        final File targetFile = apkFile;
+        MAIN_HANDLER.post(() -> {
+            boolean launched = launchNativeInstaller(ctx, activity, targetFile);
+            JSObject res = new JSObject();
+            res.put("launched", launched);
+            res.put("needsPermission", false);
+            if (!launched) {
+                res.put("error", "Could not open Android package installer.");
+            }
+            call.resolve(res);
+        });
+    }
+
+    @PluginMethod
+    public void cancelDownload(PluginCall call) {
+        CANCEL_REQUESTED.set(true);
+        HttpURLConnection conn = activeConnection;
+        if (conn != null) {
+            try {
+                conn.disconnect();
+            } catch (Throwable ignored) {
+            }
+        }
+        JSObject res = new JSObject();
+        res.put("cancelled", true);
+        call.resolve(res);
+    }
+
+    @PluginMethod
+    public void cleanupCachedApk(PluginCall call) {
+        Context ctx = getContext() != null ? getContext().getApplicationContext() : null;
+        if (ctx != null && !DOWNLOADING.get()) {
+            lastDownloadedApkPath = null;
+            EXECUTOR.execute(() -> cleanupStaleFiles(ctx, 0L));
+        }
+        JSObject res = new JSObject();
+        res.put("cleaned", true);
+        call.resolve(res);
+    }
+
+    @PluginMethod
+    public void downloadAndInstall(PluginCall call) {
+        final String rawUrl = call.getString("url", "");
+        if (rawUrl == null || rawUrl.trim().isEmpty()) {
+            call.reject("Update download URL is missing.");
+            return;
+        }
+        final String safeUrl = rawUrl.trim();
+        try {
+            URL parsed = new URL(safeUrl);
+            if (!isAllowedDownloadHost(parsed)) {
+                call.reject("Update URL is not from an allowed source.");
+                return;
+            }
+        } catch (Throwable err) {
+            call.reject("Invalid update URL.");
+            return;
+        }
+
+        Long expectedObj = call.getLong("expectedBytes", 0L);
+        final long expectedBytes = expectedObj != null && expectedObj > 0L ? expectedObj : 0L;
+
+        final Context appCtx = getContext() != null ? getContext().getApplicationContext() : null;
+        if (appCtx == null) {
+            call.reject("Application context unavailable.");
+            return;
+        }
+
+        if (!DOWNLOADING.compareAndSet(false, true)) {
+            JSObject busy = new JSObject();
+            busy.put("started", true);
+            busy.put("alreadyRunning", true);
+            call.resolve(busy);
+            return;
+        }
+
+        CANCEL_REQUESTED.set(false);
+        JSObject ack = new JSObject();
+        ack.put("started", true);
+        call.resolve(ack);
+
+        EXECUTOR.execute(() -> runDownloadJob(appCtx, safeUrl, expectedBytes));
+    }
+
+    private static void runDownloadJob(Context appCtx, String downloadUrl, long expectedBytes) {
+        File updatesDir = resolveUpdatesDir(appCtx);
+        File tmpFile = new File(updatesDir, APK_TMP_NAME);
+        File finalFile = new File(updatesDir, APK_FILE_NAME);
+        HttpURLConnection conn = null;
+
+        try {
+            if (tmpFile.exists()) {
+                //noinspection ResultOfMethodCallIgnored
+                tmpFile.delete();
+            }
+            emitProgress("downloading", 0, 0L, expectedBytes, "Connecting...");
+
+            conn = openFollowingAllowedRedirects(downloadUrl);
+            long contentLength = conn.getContentLengthLong();
+            long totalBytes = contentLength > 0L ? contentLength : expectedBytes;
+
+            long downloaded = 0L;
+            int lastPercent = -1;
+            long lastEmitAt = 0L;
+            byte[] buffer = new byte[BUFFER_SIZE];
+
+            try (
+                InputStream rawIn = conn.getInputStream();
+                BufferedInputStream in = new BufferedInputStream(rawIn, BUFFER_SIZE);
+                FileOutputStream out = new FileOutputStream(tmpFile)
+            ) {
+                int read;
+                while ((read = in.read(buffer)) != -1) {
+                    if (CANCEL_REQUESTED.get()) {
+                        throw new IOException("CANCELLED");
+                    }
+                    out.write(buffer, 0, read);
+                    downloaded += read;
+
+                    long now = SystemClock.elapsedRealtime();
+                    int pct = totalBytes > 0L
+                        ? (int) Math.min(99L, (downloaded * 100L) / totalBytes)
+                        : 0;
+                    if (pct != lastPercent && (now - lastEmitAt >= PROGRESS_THROTTLE_MS || pct == 99)
+                        || (now - lastEmitAt >= 260L)) {
+                        lastPercent = pct;
+                        lastEmitAt = now;
+                        emitProgress("downloading", pct, downloaded, totalBytes, null);
+                    }
+                }
+                out.flush();
+            }
+
+            if (CANCEL_REQUESTED.get()) {
+                throw new IOException("CANCELLED");
+            }
+
+            long finalTotal = totalBytes > 0L ? Math.max(totalBytes, downloaded) : downloaded;
+            emitProgress("verifying", 100, downloaded, finalTotal, "Verifying update...");
+
+            if (!isValidApkFile(tmpFile)) {
+                throw new IOException("Downloaded package was incomplete or corrupted.");
+            }
+
+            if (finalFile.exists()) {
+                //noinspection ResultOfMethodCallIgnored
+                finalFile.delete();
+            }
+            if (!tmpFile.renameTo(finalFile)) {
+                throw new IOException("Could not prepare update package in app cache.");
+            }
+            lastDownloadedApkPath = finalFile.getAbsolutePath();
+
+            if (!canInstallPackagesCompat(appCtx)) {
+                emitProgress(
+                    "permission_required",
+                    100,
+                    downloaded,
+                    finalTotal,
+                    "Allow app installs permission to finish updating."
+                );
+                return;
+            }
+
+            emitProgress("installing", 100, downloaded, finalTotal, "Installing...");
+            final File apkReady = finalFile;
+            final long doneBytes = downloaded;
+            final long doneTotal = finalTotal;
+            MAIN_HANDLER.post(() -> {
+                AppUpdaterPlugin plugin = activeInstance;
+                Activity act = plugin != null ? plugin.getActivity() : null;
+                boolean launched = launchNativeInstaller(appCtx, act, apkReady);
+                if (!launched) {
+                    emitProgress(
+                        "error",
+                        100,
+                        doneBytes,
+                        doneTotal,
+                        "Could not open Android package installer."
+                    );
+                }
+            });
+        } catch (Throwable err) {
+            if (tmpFile.exists()) {
+                //noinspection ResultOfMethodCallIgnored
+                tmpFile.delete();
+            }
+            if (CANCEL_REQUESTED.get() || "CANCELLED".equals(err.getMessage())) {
+                emitProgress("cancelled", 0, 0L, 0L, "Update cancelled.");
+            } else {
+                emitProgress(
+                    "error",
+                    0,
+                    0L,
+                    0L,
+                    "Unable to download update. Please check your internet and try again."
+                );
+            }
+        } finally {
+            activeConnection = null;
+            if (conn != null) {
+                try {
+                    conn.disconnect();
+                } catch (Throwable ignored) {
+                }
+            }
+            DOWNLOADING.set(false);
+        }
+    }
+}
+`;
+
 const MAIN_ACTIVITY_JAVA = `package ${APP_PACKAGE};
 
 import android.Manifest;
 import android.app.DownloadManager;
+import android.app.KeyguardManager;
+import android.app.NotificationManager;
 import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageManager;
@@ -2676,6 +6787,7 @@ import java.util.List;
 import java.util.Set;
 
 public class MainActivity extends BridgeActivity {
+    public static volatile boolean isInForeground = false;
     private volatile boolean keepWebViewAliveInBackground = false;
     private PermissionRequest pendingWebPermissionRequest = null;
     private String[] pendingWebPermissionResources = null;
@@ -2844,6 +6956,8 @@ public class MainActivity extends BridgeActivity {
         registerPlugin(ScreenSecurityPlugin.class);
         registerPlugin(NativeAudioPlayerPlugin.class);
         registerPlugin(NativeTTSPlugin.class);
+        registerPlugin(NativeScreenSharePlugin.class);
+        registerPlugin(AppUpdaterPlugin.class);
         webPermissionLauncher = registerForActivityResult(
             new ActivityResultContracts.RequestMultiplePermissions(),
             this::handlePendingWebPermissionResult
@@ -2889,6 +7003,124 @@ public class MainActivity extends BridgeActivity {
             }
         } catch (Throwable ignored) {
         }
+        handleIncomingCallIntent(getIntent(), false);
+    }
+
+    @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+        handleIncomingCallIntent(intent, true);
+    }
+
+    private void handleIncomingCallIntent(Intent intent, boolean isWarmResume) {
+        if (intent == null) return;
+        String callId = intent.getStringExtra("incomingCallId");
+        if (callId == null || callId.trim().isEmpty()) {
+            callId = intent.getStringExtra("callId");
+        }
+        String senderId = intent.getStringExtra("senderId");
+        if (senderId == null || senderId.trim().isEmpty()) {
+            senderId = intent.getStringExtra("callerId");
+        }
+        String callerName = intent.getStringExtra("callerName");
+        if (callerName == null || callerName.trim().isEmpty()) {
+            callerName = intent.getStringExtra("senderName");
+        }
+        String callerAvatar = intent.getStringExtra("callerAvatar");
+        if (callerAvatar == null || callerAvatar.trim().isEmpty()) {
+            callerAvatar = intent.getStringExtra("senderAvatar");
+        }
+        String callType = intent.getStringExtra("callType");
+        String callAction = intent.getStringExtra("callAction");
+
+        Uri dataUri = intent.getData();
+        if (dataUri != null) {
+            if (callId == null || callId.trim().isEmpty()) {
+                callId = dataUri.getQueryParameter("incomingCallId");
+            }
+            if (senderId == null || senderId.trim().isEmpty()) {
+                senderId = dataUri.getQueryParameter("chat");
+            }
+            if (callType == null || callType.trim().isEmpty()) {
+                callType = dataUri.getQueryParameter("callType");
+            }
+            if (callAction == null || callAction.trim().isEmpty()) {
+                callAction = dataUri.getQueryParameter("callAction");
+            }
+        }
+
+        if (callId == null || callId.trim().isEmpty()) return;
+
+        final String safeCallId = callId.trim();
+        final String safeSenderId = senderId != null ? senderId.trim() : "";
+        final String safeName = callerName != null ? callerName.trim() : "";
+        final String safeAvatar = callerAvatar != null ? callerAvatar.trim() : "";
+        final String safeType = "voice".equalsIgnoreCase(callType) ? "voice" : "video";
+        final String safeAction = "accept".equals(callAction)
+            ? "accept"
+            : ("reject".equals(callAction) ? "reject" : "ring");
+
+        // Prevent re-processing the same intent on configuration change
+        intent.removeExtra("incomingCallId");
+        intent.removeExtra("callId");
+        intent.removeExtra("callAction");
+
+        setKeepWebViewAliveState(true, true);
+
+        // Close native IncomingCallActivity & notification banner now that MainActivity is taking over
+        try {
+            NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
+            if (nm != null) {
+                nm.cancel(KeepAliveForegroundService.INCOMING_CALL_NOTIFICATION_ID);
+            }
+            Intent closeUi = new Intent(KeepAliveForegroundService.ACTION_CLOSE_INCOMING_CALL_UI);
+            closeUi.setPackage(getPackageName());
+            closeUi.putExtra(KeepAliveForegroundService.EXTRA_CALL_ID, safeCallId);
+            sendBroadcast(closeUi);
+        } catch (Throwable ignored) {
+        }
+
+        if ("accept".equals(safeAction)) {
+            try {
+                Intent stopRing = new Intent(this, KeepAliveForegroundService.class);
+                stopRing.setAction(KeepAliveForegroundService.ACTION_CANCEL_NATIVE_INCOMING_CALL);
+                stopRing.putExtra(KeepAliveForegroundService.EXTRA_CALL_ID, "");
+                startService(stopRing);
+            } catch (Throwable ignored) {
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                try {
+                    KeyguardManager km = (KeyguardManager) getSystemService(Context.KEYGUARD_SERVICE);
+                    if (km != null && km.isKeyguardLocked()) {
+                        km.requestDismissKeyguard(this, null);
+                    }
+                } catch (Throwable ignored) {
+                }
+            }
+        }
+
+        CallSessionPrefs.markCallDismissed(getApplicationContext(), safeCallId);
+        CallSessionPrefs.setPendingLaunchCall(
+            getApplicationContext(),
+            safeCallId,
+            safeSenderId,
+            safeName,
+            safeAvatar,
+            safeType,
+            safeAction
+        );
+
+        if (isWarmResume) {
+            ScreenSecurityPlugin.emitIncomingCallToJs(
+                safeCallId,
+                safeSenderId,
+                safeName,
+                safeAvatar,
+                safeType,
+                safeAction
+            );
+        }
     }
 
     public void setKeepWebViewAliveState(final boolean active, final boolean isCall) {
@@ -2922,6 +7154,7 @@ public class MainActivity extends BridgeActivity {
 
     @Override
     public void onPause() {
+        isInForeground = false;
         super.onPause();
         if (keepWebViewAliveInBackground && this.bridge != null && this.bridge.getWebView() != null) {
             try {
@@ -2935,6 +7168,7 @@ public class MainActivity extends BridgeActivity {
 
     @Override
     public void onStop() {
+        isInForeground = false;
         super.onStop();
         if (keepWebViewAliveInBackground && this.bridge != null && this.bridge.getWebView() != null) {
             try {
@@ -2948,6 +7182,7 @@ public class MainActivity extends BridgeActivity {
 
     @Override
     public void onResume() {
+        isInForeground = true;
         super.onResume();
         if (this.bridge != null && this.bridge.getWebView() != null) {
             try {
@@ -2965,6 +7200,8 @@ const MAIN_ACTIVITY_KT = `package ${APP_PACKAGE}
 
 import android.Manifest
 import android.app.DownloadManager
+import android.app.KeyguardManager
+import android.app.NotificationManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -2987,6 +7224,12 @@ import com.getcapacitor.BridgeActivity
 import com.getcapacitor.BridgeWebChromeClient
 
 class MainActivity : BridgeActivity() {
+    companion object {
+        @JvmField
+        @Volatile
+        var isInForeground: Boolean = false
+    }
+
     @Volatile
     private var keepWebViewAliveInBackground: Boolean = false
     private var pendingWebPermissionRequest: PermissionRequest? = null
@@ -3137,6 +7380,8 @@ class MainActivity : BridgeActivity() {
         registerPlugin(ScreenSecurityPlugin::class.java)
         registerPlugin(NativeAudioPlayerPlugin::class.java)
         registerPlugin(NativeTTSPlugin::class.java)
+        registerPlugin(NativeScreenSharePlugin::class.java)
+        registerPlugin(AppUpdaterPlugin::class.java)
         webPermissionLauncher = registerForActivityResult(
             ActivityResultContracts.RequestMultiplePermissions()
         ) { grants ->
@@ -3182,6 +7427,105 @@ class MainActivity : BridgeActivity() {
             }
         } catch (_: Throwable) {
         }
+        handleIncomingCallIntent(intent, false)
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleIncomingCallIntent(intent, true)
+    }
+
+    private fun handleIncomingCallIntent(intent: Intent?, isWarmResume: Boolean) {
+        if (intent == null) return
+        var callId = intent.getStringExtra("incomingCallId")
+        if (callId.isNullOrBlank()) callId = intent.getStringExtra("callId")
+        var senderId = intent.getStringExtra("senderId")
+        if (senderId.isNullOrBlank()) senderId = intent.getStringExtra("callerId")
+        var callerName = intent.getStringExtra("callerName")
+        if (callerName.isNullOrBlank()) callerName = intent.getStringExtra("senderName")
+        var callerAvatar = intent.getStringExtra("callerAvatar")
+        if (callerAvatar.isNullOrBlank()) callerAvatar = intent.getStringExtra("senderAvatar")
+        var callType = intent.getStringExtra("callType")
+        var callAction = intent.getStringExtra("callAction")
+
+        val dataUri = intent.data
+        if (dataUri != null) {
+            if (callId.isNullOrBlank()) callId = dataUri.getQueryParameter("incomingCallId")
+            if (senderId.isNullOrBlank()) senderId = dataUri.getQueryParameter("chat")
+            if (callType.isNullOrBlank()) callType = dataUri.getQueryParameter("callType")
+            if (callAction.isNullOrBlank()) callAction = dataUri.getQueryParameter("callAction")
+        }
+
+        if (callId.isNullOrBlank()) return
+
+        val safeCallId = callId.trim()
+        val safeSenderId = senderId?.trim().orEmpty()
+        val safeName = callerName?.trim().orEmpty()
+        val safeAvatar = callerAvatar?.trim().orEmpty()
+        val safeType = if ("voice".equals(callType, ignoreCase = true)) "voice" else "video"
+        val safeAction = when (callAction) {
+            "accept" -> "accept"
+            "reject" -> "reject"
+            else -> "ring"
+        }
+
+        intent.removeExtra("incomingCallId")
+        intent.removeExtra("callId")
+        intent.removeExtra("callAction")
+
+        setKeepWebViewAliveState(true, true)
+
+        try {
+            val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+            nm?.cancel(KeepAliveForegroundService.INCOMING_CALL_NOTIFICATION_ID)
+            val closeUi = Intent(KeepAliveForegroundService.ACTION_CLOSE_INCOMING_CALL_UI)
+            closeUi.setPackage(packageName)
+            closeUi.putExtra(KeepAliveForegroundService.EXTRA_CALL_ID, safeCallId)
+            sendBroadcast(closeUi)
+        } catch (_: Throwable) {
+        }
+
+        if (safeAction == "accept") {
+            try {
+                val stopRing = Intent(this, KeepAliveForegroundService::class.java)
+                stopRing.action = KeepAliveForegroundService.ACTION_CANCEL_NATIVE_INCOMING_CALL
+                stopRing.putExtra(KeepAliveForegroundService.EXTRA_CALL_ID, "")
+                startService(stopRing)
+            } catch (_: Throwable) {
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                try {
+                    val km = getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
+                    if (km != null && km.isKeyguardLocked) {
+                        km.requestDismissKeyguard(this, null)
+                    }
+                } catch (_: Throwable) {
+                }
+            }
+        }
+
+        CallSessionPrefs.markCallDismissed(applicationContext, safeCallId)
+        CallSessionPrefs.setPendingLaunchCall(
+            applicationContext,
+            safeCallId,
+            safeSenderId,
+            safeName,
+            safeAvatar,
+            safeType,
+            safeAction
+        )
+
+        if (isWarmResume) {
+            ScreenSecurityPlugin.emitIncomingCallToJs(
+                safeCallId,
+                safeSenderId,
+                safeName,
+                safeAvatar,
+                safeType,
+                safeAction
+            )
+        }
     }
 
     fun setKeepWebViewAliveState(active: Boolean, isCall: Boolean) {
@@ -3216,6 +7560,7 @@ class MainActivity : BridgeActivity() {
     }
 
     override fun onPause() {
+        isInForeground = false
         super.onPause()
         if (keepWebViewAliveInBackground) {
             try {
@@ -3227,6 +7572,7 @@ class MainActivity : BridgeActivity() {
     }
 
     override fun onStop() {
+        isInForeground = false
         super.onStop()
         if (keepWebViewAliveInBackground) {
             try {
@@ -3238,6 +7584,7 @@ class MainActivity : BridgeActivity() {
     }
 
     override fun onResume() {
+        isInForeground = true
         super.onResume()
         try {
             this.bridge?.webView?.onResume()
@@ -3262,7 +7609,7 @@ function stripUnconfiguredFirebaseManifestEntries(xml) {
   let cleaned = xml;
 
   cleaned = cleaned.replace(
-    /\s*<service\b[^>]*>[\s\S]*?(?:MESSAGING_EVENT|FirebaseMessagingService)[\s\S]*?<\/service>/g,
+    /\s*<service\b[^>]*>(?:(?!<\/service>)[\s\S])*?(?:MESSAGING_EVENT|FirebaseMessagingService)(?:(?!<\/service>)[\s\S])*?<\/service>/g,
     ''
   );
   cleaned = cleaned.replace(
@@ -3308,15 +7655,63 @@ function patchAndroidManifest(manifestPath, hasGoogleServices) {
     }
   }
 
-  // Ensure KeepAliveForegroundService is declared inside <application>
+  // Ensure MainActivity can show over lock screen & wake screen for incoming calls
   xml = xml.replace(
-    /\s*<service[^>]*android:name="\.KeepAliveForegroundService"[^>]*\/>/g,
+    /<activity\b([^>]*android:name="\.MainActivity"[^>]*)>/,
+    (match, attrs) => {
+      let nextAttrs = attrs;
+      if (!nextAttrs.includes('android:showWhenLocked=')) {
+        nextAttrs += '\n            android:showWhenLocked="true"';
+      }
+      if (!nextAttrs.includes('android:turnScreenOn=')) {
+        nextAttrs += '\n            android:turnScreenOn="true"';
+      }
+      return `<activity${nextAttrs}>`;
+    }
+  );
+
+  // Strip previous declarations so manifest patching stays idempotent
+  xml = xml.replace(
+    /\s*<!-- Keep Quran\/Hadith audio, playlist queue, TTS & calls alive while screen is locked -->/g,
     ''
   );
+  xml = xml.replace(
+    /\s*<!-- Dedicated Android MediaProjection foreground service for 1-on-1 call screen sharing -->/g,
+    ''
+  );
+  xml = xml.replace(
+    /\s*<!-- WhatsApp-style full-screen incoming call wake-up & auto-restart receivers -->/g,
+    ''
+  );
+  xml = xml.replace(
+    /\s*<service\b[^>]*android:name="\.KeepAliveForegroundService"[^>]*?(?:\/>|>[\s\S]*?<\/service>)/g,
+    ''
+  );
+  xml = xml.replace(
+    /\s*<activity\b[^>]*android:name="\.IncomingCallActivity"[^>]*?(?:\/>|>[\s\S]*?<\/activity>)/g,
+    ''
+  );
+  xml = xml.replace(
+    /\s*<receiver\b[^>]*android:name="\.CallServiceRestartReceiver"[^>]*?(?:\/>|>[\s\S]*?<\/receiver>)/g,
+    ''
+  );
+  xml = xml.replace(
+    /\s*<receiver\b[^>]*android:name="\.IncomingCallActionReceiver"[^>]*?(?:\/>|>[\s\S]*?<\/receiver>)/g,
+    ''
+  );
+  xml = xml.replace(
+    /\s*<service\b[^>]*android:name="\.FamilyDeenMessagingService"[^>]*?(?:\/>|>[\s\S]*?<\/service>)/g,
+    ''
+  );
+  xml = xml.replace(
+    /\s*<service\b[^>]*android:name="\.ScreenCaptureForegroundService"[^>]*?(?:\/>|>[\s\S]*?<\/service>)/g,
+    ''
+  );
+
   if (xml.includes('</application>')) {
     xml = xml.replace(
       '</application>',
-      `\n        <!-- Keep Quran/Hadith audio, playlist queue, TTS & calls alive while screen is locked -->\n        ${KEEP_ALIVE_SERVICE_TAG}\n    </application>`
+      `\n        <!-- Keep Quran/Hadith audio, playlist queue, TTS & calls alive while screen is locked -->\n        ${KEEP_ALIVE_SERVICE_TAG}\n        <!-- Dedicated Android MediaProjection foreground service for 1-on-1 call screen sharing -->\n        ${SCREEN_CAPTURE_SERVICE_TAG}\n        <!-- WhatsApp-style full-screen incoming call wake-up & auto-restart receivers -->\n        ${INCOMING_CALL_ACTIVITY_TAG}\n        ${CALL_RESTART_RECEIVER_TAG}\n        ${CALL_ACTION_RECEIVER_TAG}\n    </application>`
     );
   } else {
     throw new Error(
@@ -3324,36 +7719,115 @@ function patchAndroidManifest(manifestPath, hasGoogleServices) {
     );
   }
 
+  xml = ensureToolsNamespace(xml);
+  xml = xml.replace(
+    /\s*<!-- Prevent unconfigured Firebase MessagingService crash when google-services\.json is absent -->/g,
+    ''
+  );
+  xml = xml.replace(
+    /\s*<!-- Delegate FCM events through FamilyDeenMessagingService for killed-state incoming calls -->/g,
+    ''
+  );
+  xml = xml.replace(
+    /\s*<service android:name="com\.capacitorjs\.plugins\.pushnotifications\.MessagingService" tools:node="remove" \/>/g,
+    ''
+  );
+
   if (!hasGoogleServices) {
     xml = stripUnconfiguredFirebaseManifestEntries(xml);
-    xml = ensureToolsNamespace(xml);
-    if (!xml.includes(MESSAGING_SERVICE_REMOVE_MARKER)) {
-      xml = xml.replace(
-        '</application>',
-        `\n        <!-- Prevent unconfigured Firebase MessagingService crash when google-services.json is absent -->\n        ${MESSAGING_SERVICE_REMOVE_MARKER}\n    </application>`
-      );
-    }
+    xml = xml.replace(
+      '</application>',
+      `\n        <!-- Prevent unconfigured Firebase MessagingService crash when google-services.json is absent -->\n        ${MESSAGING_SERVICE_REMOVE_MARKER}\n    </application>`
+    );
     console.log(
       '[configure-android-native] google-services.json not found — stripped Firebase metadata/services and added MessagingService tools:node="remove".'
     );
   } else {
+    // Route 100% of FCM messages & token refreshes through FamilyDeenMessagingService
+    // (which delegates onNewToken & non-call messages back to Capacitor PushNotificationsPlugin).
     xml = xml.replace(
-      /\s*<!-- Prevent unconfigured Firebase MessagingService crash when google-services\.json is absent -->/g,
-      ''
-    );
-    xml = xml.replace(
-      /\s*<service android:name="com\.capacitorjs\.plugins\.pushnotifications\.MessagingService" tools:node="remove" \/>/g,
-      ''
+      '</application>',
+      `\n        <!-- Delegate FCM events through FamilyDeenMessagingService for killed-state incoming calls -->\n        ${MESSAGING_SERVICE_REMOVE_MARKER}\n        ${FAMILY_DEEN_MESSAGING_SERVICE_TAG}\n    </application>`
     );
     console.log(
-      '[configure-android-native] google-services.json detected — Firebase MessagingService enabled.'
+      '[configure-android-native] google-services.json detected — FamilyDeenMessagingService enabled for high-priority incoming call wake-up.'
+    );
+  }
+
+  // Ensure androidx.core.content.FileProvider exists for in-app APK updates (no duplicate provider)
+  if (!xml.includes('androidx.core.content.FileProvider')) {
+    const fileProviderTag = `<provider
+            android:name="androidx.core.content.FileProvider"
+            android:authorities="\${applicationId}.fileprovider"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/file_paths" />
+        </provider>`;
+    xml = xml.replace(
+      '</application>',
+      `\n        <!-- FileProvider for secure in-app APK update installer URIs -->\n        ${fileProviderTag}\n    </application>`
     );
   }
 
   fs.writeFileSync(manifestPath, xml, 'utf8');
   console.log(
-    `[configure-android-native] Verified ${REQUIRED_ANDROID_PERMISSIONS.length + SCOPED_LEGACY_PERMISSIONS.length} permissions + KeepAliveForegroundService in AndroidManifest.xml (added ${permissionLines.length}).`
+    `[configure-android-native] Verified ${REQUIRED_ANDROID_PERMISSIONS.length + SCOPED_LEGACY_PERMISSIONS.length} permissions + FileProvider + KeepAliveForegroundService + ScreenCaptureForegroundService + IncomingCallActivity in AndroidManifest.xml (added ${permissionLines.length}).`
   );
+}
+
+function patchFileProviderPaths(filePathsXmlPath) {
+  fs.mkdirSync(path.dirname(filePathsXmlPath), { recursive: true });
+  let xml = fs.existsSync(filePathsXmlPath)
+    ? fs.readFileSync(filePathsXmlPath, 'utf8')
+    : `<?xml version="1.0" encoding="utf-8"?>\n<paths xmlns:android="http://schemas.android.com/apk/res/android">\n    <external-path name="my_images" path="." />\n    <cache-path name="my_cache_images" path="." />\n</paths>\n`;
+
+  const requiredEntries = [
+    {
+      check: '<cache-path',
+      tag: '    <cache-path name="app_cache" path="." />',
+    },
+    {
+      check: '<external-cache-path',
+      tag: '    <external-cache-path name="app_external_cache" path="." />',
+    },
+    {
+      check: '<files-path',
+      tag: '    <files-path name="app_files" path="." />',
+    },
+  ];
+
+  const missingTags = requiredEntries
+    .filter((entry) => !xml.includes(entry.check))
+    .map((entry) => entry.tag);
+
+  if (missingTags.length > 0 && xml.includes('</paths>')) {
+    xml = xml.replace('</paths>', `${missingTags.join('\n')}\n</paths>`);
+  }
+
+  fs.writeFileSync(filePathsXmlPath, xml, 'utf8');
+  console.log(
+    `[configure-android-native] Verified FileProvider paths in ${filePathsXmlPath} (added ${missingTags.length}).`
+  );
+}
+
+function patchAndroidAppBuildGradle(buildGradlePath, hasGoogleServices) {
+  if (!hasGoogleServices || !fs.existsSync(buildGradlePath)) {
+    return;
+  }
+  let gradle = fs.readFileSync(buildGradlePath, 'utf8');
+  if (gradle.includes('com.google.firebase:firebase-messaging')) {
+    return;
+  }
+  const depLine = `    implementation "com.google.firebase:firebase-messaging:25.0.1"`;
+  if (/dependencies\s*\{/.test(gradle)) {
+    gradle = gradle.replace(/dependencies\s*\{/, `dependencies {\n${depLine}`);
+    fs.writeFileSync(buildGradlePath, gradle, 'utf8');
+    console.log(
+      '[configure-android-native] Added com.google.firebase:firebase-messaging:25.0.1 to android/app/build.gradle dependencies.'
+    );
+  }
 }
 
 function findMainActivityFile(javaRootDir) {
@@ -3390,10 +7864,34 @@ function findMainActivityFile(javaRootDir) {
   return null;
 }
 
-function patchAndroidNativeClasses(androidAppDir) {
+function patchAndroidNativeClasses(androidAppDir, hasGoogleServices) {
   const javaRootDir = path.join(androidAppDir, 'src', 'main', 'java');
   const targetPkgDir = path.join(javaRootDir, ...PACKAGE_DIR_PARTS);
   fs.mkdirSync(targetPkgDir, { recursive: true });
+
+  const callPrefsPath = path.join(targetPkgDir, 'CallSessionPrefs.java');
+  fs.writeFileSync(callPrefsPath, CALL_SESSION_PREFS_JAVA, 'utf8');
+  console.log(`[configure-android-native] Wrote ${callPrefsPath}`);
+
+  const restartReceiverPath = path.join(targetPkgDir, 'CallServiceRestartReceiver.java');
+  fs.writeFileSync(restartReceiverPath, CALL_SERVICE_RESTART_RECEIVER_JAVA, 'utf8');
+  console.log(`[configure-android-native] Wrote ${restartReceiverPath}`);
+
+  const actionReceiverPath = path.join(targetPkgDir, 'IncomingCallActionReceiver.java');
+  fs.writeFileSync(actionReceiverPath, INCOMING_CALL_ACTION_RECEIVER_JAVA, 'utf8');
+  console.log(`[configure-android-native] Wrote ${actionReceiverPath}`);
+
+  const incomingActivityPath = path.join(targetPkgDir, 'IncomingCallActivity.java');
+  fs.writeFileSync(incomingActivityPath, INCOMING_CALL_ACTIVITY_JAVA, 'utf8');
+  console.log(`[configure-android-native] Wrote ${incomingActivityPath}`);
+
+  const fcmServicePath = path.join(targetPkgDir, 'FamilyDeenMessagingService.java');
+  if (hasGoogleServices) {
+    fs.writeFileSync(fcmServicePath, FAMILY_DEEN_MESSAGING_SERVICE_JAVA, 'utf8');
+    console.log(`[configure-android-native] Wrote ${fcmServicePath}`);
+  } else if (fs.existsSync(fcmServicePath)) {
+    fs.unlinkSync(fcmServicePath);
+  }
 
   const keepAlivePath = path.join(targetPkgDir, 'KeepAliveForegroundService.java');
   fs.writeFileSync(keepAlivePath, KEEP_ALIVE_FOREGROUND_SERVICE_JAVA, 'utf8');
@@ -3406,6 +7904,18 @@ function patchAndroidNativeClasses(androidAppDir) {
   const ttsPluginPath = path.join(targetPkgDir, 'NativeTTSPlugin.java');
   fs.writeFileSync(ttsPluginPath, NATIVE_TTS_PLUGIN_JAVA, 'utf8');
   console.log(`[configure-android-native] Wrote ${ttsPluginPath}`);
+
+  const screenCaptureServicePath = path.join(targetPkgDir, 'ScreenCaptureForegroundService.java');
+  fs.writeFileSync(screenCaptureServicePath, SCREEN_CAPTURE_FOREGROUND_SERVICE_JAVA, 'utf8');
+  console.log(`[configure-android-native] Wrote ${screenCaptureServicePath}`);
+
+  const screenSharePluginPath = path.join(targetPkgDir, 'NativeScreenSharePlugin.java');
+  fs.writeFileSync(screenSharePluginPath, NATIVE_SCREEN_SHARE_PLUGIN_JAVA, 'utf8');
+  console.log(`[configure-android-native] Wrote ${screenSharePluginPath}`);
+
+  const appUpdaterPluginPath = path.join(targetPkgDir, 'AppUpdaterPlugin.java');
+  fs.writeFileSync(appUpdaterPluginPath, APP_UPDATER_PLUGIN_JAVA, 'utf8');
+  console.log(`[configure-android-native] Wrote ${appUpdaterPluginPath}`);
 
   const pluginPath = path.join(targetPkgDir, 'ScreenSecurityPlugin.java');
   fs.writeFileSync(pluginPath, SCREEN_SECURITY_PLUGIN_JAVA, 'utf8');
@@ -3423,7 +7933,7 @@ function patchAndroidNativeClasses(androidAppDir) {
   }
 
   console.log(
-    `[configure-android-native] Patched ${mainActivityPath} with ScreenSecurityPlugin, NativeAudioPlayerPlugin, NativeTTSPlugin, FamilyDeenWebChromeClient, DownloadListener, and background WebView keep-alive.`
+    `[configure-android-native] Patched ${mainActivityPath} with ScreenSecurityPlugin, NativeAudioPlayerPlugin, NativeTTSPlugin, incoming call intent routing, and background WebView keep-alive.`
   );
 }
 
@@ -3463,7 +7973,14 @@ function main() {
     path.join(androidAppDir, 'src', 'main', 'AndroidManifest.xml'),
     hasGoogleServices
   );
-  patchAndroidNativeClasses(androidAppDir);
+  patchFileProviderPaths(
+    path.join(androidAppDir, 'src', 'main', 'res', 'xml', 'file_paths.xml')
+  );
+  patchAndroidAppBuildGradle(
+    path.join(androidAppDir, 'build.gradle'),
+    hasGoogleServices
+  );
+  patchAndroidNativeClasses(androidAppDir, hasGoogleServices);
 }
 
 main();

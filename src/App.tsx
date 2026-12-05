@@ -93,7 +93,9 @@ import {
   SosAlertRecord,
   SuperAdminDualSecretHashes,
   supabase,
+  SUPABASE_ANON_KEY,
   SUPABASE_RLS_FIX_SQL,
+  SUPABASE_URL,
   syncSupabaseRealtimeAuth,
   updateOwnProfileDiscoverability,
   UserDeviceRecord,
@@ -294,15 +296,20 @@ import {
 } from './lib/safeCheckIn';
 import {
   buildBackendApiUrl,
+  consumePendingNativeIncomingCall,
   disableNativeSecureScreen,
   exitCapacitorApp,
   getNativeAndroidPushPermissionStatus,
   hideNativeSplashScreen,
   isNativeAndroidApk,
   isNativeCapacitorPlatform,
+  markNativeCallDismissed,
+  type NativeIncomingCallPayload,
   registerCapacitorAppStateChange,
   registerCapacitorBackButton,
   subscribeNativeAndroidPushEvents,
+  subscribeNativeIncomingCall,
+  syncNativeCallWatcherSession,
 } from './lib/capacitorBridge';
 import { AppHeader } from './components/AppHeader';
 import { AuthScreen } from './components/AuthScreen';
@@ -345,6 +352,7 @@ import {
 import { QasasUlAmbiyaModal } from './components/QasasUlAmbiyaModal';
 import { AppGuideModal } from './components/AppGuideModal';
 import { AppUpdateBanner } from './components/AppUpdateBanner';
+import { AndroidCallPermissionBanner } from './components/AndroidCallPermissionBanner';
 import { AiAssistantModal } from './components/AiAssistantModal';
 import { KidsTouchCanvasModal } from './components/KidsTouchCanvasModal';
 import { KidsDressUpModal } from './components/KidsDressUpModal';
@@ -363,6 +371,35 @@ interface VideoTarget {
 }
 
 const NAV_UID_KEY = 'fdc_active_uid';
+
+function syncNativeWatcherFromAuthSession(
+  session:
+    | {
+        user?: { id?: string | null } | null;
+        access_token?: string | null;
+        refresh_token?: string | null;
+        expires_at?: number | null;
+      }
+    | null
+    | undefined
+): void {
+  if (!isNativeAndroidApk()) return;
+  const uid = session?.user?.id || '';
+  const accessToken = session?.access_token || '';
+  if (!uid || !accessToken) {
+    void syncNativeCallWatcherSession({ enabled: false });
+    return;
+  }
+  void syncNativeCallWatcherSession({
+    enabled: true,
+    supabaseUrl: SUPABASE_URL,
+    supabaseAnonKey: SUPABASE_ANON_KEY,
+    userId: uid,
+    accessToken,
+    refreshToken: session?.refresh_token || '',
+    expiresAtMs: session?.expires_at ? session.expires_at * 1000 : 0,
+  });
+}
 const NAV_TAB_KEY = 'fdc_active_tab';
 const NAV_CHAT_KEY = 'fdc_active_chat_peer_id';
 const SNAPSHOT_KEY = 'fdc_app_snapshot_v1';
@@ -1268,7 +1305,9 @@ export default function App() {
     callId: string;
     senderId: string | null;
     callType: CallKind;
-    action: 'accept' | 'reject';
+    action: 'ring' | 'accept' | 'reject';
+    callerName?: string | null;
+    callerAvatar?: string | null;
   } | null>(null);
 
   const currentUserRef = useRef<FamilyProfile | null>(currentUser);
@@ -1802,6 +1841,7 @@ export default function App() {
     }
 
     if (!session?.user) {
+      syncNativeWatcherFromAuthSession(null);
       clearUserLocalCaches(currentUserRef.current?.id);
       setSessionUserId(null);
       setCurrentUser(null);
@@ -1851,6 +1891,7 @@ export default function App() {
       isProtectedOwnerEmail;
 
     if (!isEmailConfirmed) {
+      syncNativeWatcherFromAuthSession(null);
       clearUserLocalCaches(session.user.id);
       setSessionUserId(null);
       setCurrentUser(null);
@@ -2942,16 +2983,19 @@ export default function App() {
       if (event === 'INITIAL_SESSION') {
         if (session?.access_token) {
           void syncSupabaseRealtimeAuth(session.access_token);
+          syncNativeWatcherFromAuthSession(session);
         }
         return;
       }
       if (event === 'SIGNED_OUT') {
         void syncSupabaseRealtimeAuth(null);
+        syncNativeWatcherFromAuthSession(null);
       } else if (event === 'SIGNED_IN' || event === 'TOKEN_REFRESHED') {
         void reconnectSupabaseRealtime({
           accessToken: session?.access_token ?? null,
           force: true,
         });
+        syncNativeWatcherFromAuthSession(session);
       }
       if (event === 'USER_UPDATED') return;
       if (event === 'SIGNED_IN') {
@@ -3872,6 +3916,8 @@ export default function App() {
     currentUser?.verification_status === 'verified' &&
     !(isSuperAdminMenuAuthorized(currentUser) && superAdminGateLocked) &&
     (isSuperAdminMenuAuthorized(currentUser) || !currentUser?.is_blocked);
+  const isVerifiedForPresenceRef = useRef<boolean>(isVerifiedForPresence);
+  isVerifiedForPresenceRef.current = isVerifiedForPresence;
 
   useEffect(() => {
     if (!currentUser || !isVerifiedForPresence || schemaMissing) {
@@ -5373,6 +5419,7 @@ export default function App() {
       const uid = currentUserRef.current?.id;
       if (!callId) return;
       rememberDismissedCallId(callId);
+      void markNativeCallDismissed(callId);
       polledCallIdsRef.current.delete(callId);
       void syncCallsTableRow('update', { callId, status: 'rejected' });
       void dismissCallNotificationInSw(callId);
@@ -5401,6 +5448,8 @@ export default function App() {
       senderId: string | null;
       callType: CallKind;
       autoAccept: boolean;
+      callerName?: string | null;
+      callerAvatar?: string | null;
     }) => {
       const uid = currentUserRef.current?.id;
       if (!uid || !params.callId) return;
@@ -5435,10 +5484,12 @@ export default function App() {
             matchedWaitCaller ||
             normalizeProfile({
               id: params.senderId,
-              full_name: 'Family Member',
+              full_name:
+                (params.callerName && params.callerName.trim()) ||
+                'Family Member',
               email: null,
               phone: null,
-              avatar_url: null,
+              avatar_url: params.callerAvatar || null,
               family_relation: 'Family Member',
               custom_title: null,
               role: 'member',
@@ -5477,10 +5528,11 @@ export default function App() {
         matchedCaller ||
         normalizeProfile({
           id: targetPeerId,
-          full_name: 'Family Member',
+          full_name:
+            (params.callerName && params.callerName.trim()) || 'Family Member',
           email: null,
           phone: null,
-          avatar_url: null,
+          avatar_url: params.callerAvatar || null,
           family_relation: 'Family Member',
           custom_title: null,
           role: 'member',
@@ -5585,22 +5637,30 @@ export default function App() {
       params.get('callType') === 'voice' ? 'voice' : 'video';
     const callActionParam = params.get('callAction');
 
-    if (
-      incomingCallIdParam &&
-      (callActionParam === 'accept' || callActionParam === 'reject')
-    ) {
+    if (incomingCallIdParam) {
+      const resolvedAction: 'ring' | 'accept' | 'reject' =
+        callActionParam === 'accept'
+          ? 'accept'
+          : callActionParam === 'reject'
+            ? 'reject'
+            : 'ring';
       pendingCallActionRef.current = {
         callId: incomingCallIdParam,
         senderId: chatParam,
         callType: callTypeParam,
-        action: callActionParam,
+        action: resolvedAction,
+        callerName: params.get('callerName'),
+        callerAvatar: params.get('callerAvatar'),
       };
+      window.dispatchEvent(new Event('fdc:dismiss-splash'));
       try {
         const cleanedUrl = new URL(window.location.href);
         cleanedUrl.searchParams.delete('incomingCallId');
         cleanedUrl.searchParams.delete('call');
         cleanedUrl.searchParams.delete('callType');
         cleanedUrl.searchParams.delete('callAction');
+        cleanedUrl.searchParams.delete('callerName');
+        cleanedUrl.searchParams.delete('callerAvatar');
         window.history.replaceState(
           {},
           '',
@@ -6113,25 +6173,144 @@ export default function App() {
     }
   }, [currentUser, isVerifiedForPresence, acceptedChats]);
 
-  // Execute cold-start call notification Accept/Reject actions once user & chats are ready
+  // Native Android IncomingCallActivity / CallStyle notification handoff (cold start + warm resume)
+  useEffect(() => {
+    if (!isNativeAndroidApk()) return;
+    let disposed = false;
+
+    const routeNativeCall = (payload: NativeIncomingCallPayload) => {
+      if (disposed || !payload.callId) return;
+      window.dispatchEvent(new Event('fdc:dismiss-splash'));
+
+      if (currentUserRef.current && isVerifiedForPresenceRef.current) {
+        if (payload.action === 'reject') {
+          sendImmediateCallRejectSignalRef.current(
+            payload.senderId || '',
+            payload.callId
+          );
+        } else {
+          activateIncomingCallFromNotificationRef.current({
+            callId: payload.callId,
+            senderId: payload.senderId,
+            callType: payload.callType,
+            autoAccept: payload.action === 'accept',
+            callerName: payload.callerName,
+            callerAvatar: payload.callerAvatar,
+          });
+        }
+        return;
+      }
+
+      pendingCallActionRef.current = {
+        callId: payload.callId,
+        senderId: payload.senderId,
+        callType: payload.callType,
+        action: payload.action,
+        callerName: payload.callerName,
+        callerAvatar: payload.callerAvatar,
+      };
+    };
+
+    const pullPendingNativeCall = () => {
+      void consumePendingNativeIncomingCall().then((payload) => {
+        if (payload) {
+          routeNativeCall(payload);
+        }
+      });
+    };
+
+    pullPendingNativeCall();
+
+    let unsubNativeEvent: () => void = () => undefined;
+    void subscribeNativeIncomingCall(routeNativeCall).then((fn) => {
+      if (disposed) {
+        fn();
+      } else {
+        unsubNativeEvent = fn;
+      }
+    });
+
+    let unsubAppState: () => void = () => undefined;
+    void registerCapacitorAppStateChange((isActive) => {
+      if (disposed || !isActive) return;
+      pullPendingNativeCall();
+    }).then((fn) => {
+      if (disposed) {
+        fn();
+      } else {
+        unsubAppState = fn;
+      }
+    });
+
+    return () => {
+      disposed = true;
+      unsubNativeEvent();
+      unsubAppState();
+    };
+  }, []);
+
+  // Keep native killed-state call watcher synced once user session is verified
+  useEffect(() => {
+    if (!isNativeAndroidApk()) return;
+    if (!currentUser || !isVerifiedForPresence) return;
+    let cancelled = false;
+    void supabase.auth.getSession().then(({ data }) => {
+      if (cancelled) return;
+      if (data.session?.access_token) {
+        syncNativeWatcherFromAuthSession(data.session);
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [currentUser?.id, isVerifiedForPresence]);
+
+  // Execute cold-start call notification Accept/Reject/Ring actions once user & chats are ready
   useEffect(() => {
     if (!currentUser || !isVerifiedForPresence) return;
-    const pendingCall = pendingCallActionRef.current;
-    if (!pendingCall) return;
-    pendingCallActionRef.current = null;
 
-    if (pendingCall.action === 'reject') {
-      sendImmediateCallRejectSignal(
-        pendingCall.senderId || '',
-        pendingCall.callId
-      );
-    } else {
-      activateIncomingCallFromNotification({
-        callId: pendingCall.callId,
-        senderId: pendingCall.senderId,
-        callType: pendingCall.callType,
-        autoAccept: true,
+    const dispatchPending = (pendingCall: {
+      callId: string;
+      senderId: string | null;
+      callType: CallKind;
+      action: 'ring' | 'accept' | 'reject';
+      callerName?: string | null;
+      callerAvatar?: string | null;
+    }) => {
+      if (pendingCall.action === 'reject') {
+        sendImmediateCallRejectSignal(
+          pendingCall.senderId || '',
+          pendingCall.callId
+        );
+      } else {
+        activateIncomingCallFromNotification({
+          callId: pendingCall.callId,
+          senderId: pendingCall.senderId,
+          callType: pendingCall.callType,
+          autoAccept: pendingCall.action === 'accept',
+          callerName: pendingCall.callerName,
+          callerAvatar: pendingCall.callerAvatar,
+        });
+      }
+    };
+
+    const pendingCall = pendingCallActionRef.current;
+    if (pendingCall) {
+      pendingCallActionRef.current = null;
+      dispatchPending(pendingCall);
+      return;
+    }
+
+    if (isNativeAndroidApk()) {
+      let cancelled = false;
+      void consumePendingNativeIncomingCall().then((payload) => {
+        if (cancelled || !payload) return;
+        window.dispatchEvent(new Event('fdc:dismiss-splash'));
+        dispatchPending(payload);
       });
+      return () => {
+        cancelled = true;
+      };
     }
   }, [
     currentUser,
@@ -15624,6 +15803,7 @@ export default function App() {
           onClose={() => {
             const closingCallId = activeCallSession.callId;
             rememberDismissedCallId(closingCallId);
+            void markNativeCallDismissed(closingCallId);
             polledCallIdsRef.current.delete(closingCallId);
             void syncCallsTableRow('update', {
               callId: closingCallId,
@@ -16231,6 +16411,10 @@ export default function App() {
       )}
 
       <AppUpdateBanner paused={Boolean(activeCallSession)} />
+      <AndroidCallPermissionBanner
+        enabled={Boolean(currentUser && isVerifiedForPresence)}
+        paused={Boolean(activeCallSession)}
+      />
       <OfflineIndicator />
     </div>
     </BackNavigationProvider>
