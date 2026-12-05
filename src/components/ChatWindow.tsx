@@ -55,8 +55,8 @@ import {
   buildBackendApiUrl,
   isNativeAndroidApk,
   openExternalUrlSafely,
-  saveNativeMediaToDevice,
 } from '../lib/capacitorBridge';
+import { saveAndNotifyDownload } from '../lib/unifiedDownload';
 import {
   CompressedImageResult,
   downloadImageWithBrandWatermark,
@@ -1594,38 +1594,24 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
       if (!isAudio && !isPdf && !isVideo) {
         if (cachedEntry?.blob && cachedEntry.isWatermarked) {
           const cachedName = `family-deen-photo-${msg.id.slice(0, 8)}.jpg`;
-          if (isNativeAndroidApk()) {
-            const nativeRes = await saveNativeMediaToDevice(
-              cachedEntry.blob,
-              cachedName,
-              cachedEntry.blob.type || 'image/jpeg'
-            );
-            if (nativeRes.saved) {
-              notifyUser('Photo saved to Pictures/FamilyDeenChat.');
-              return;
-            }
+          const res = await saveAndNotifyDownload({
+            blob: cachedEntry.blob,
+            fileName: cachedName,
+            mimeType: cachedEntry.blob.type || 'image/jpeg',
+            category: 'photo',
+          });
+          if (!res.ok) {
+            notifyUser(res.error || 'Could not save photo cleanly.');
           }
-          const objectUrl = URL.createObjectURL(cachedEntry.blob);
-          const tempLink = document.createElement('a');
-          tempLink.href = objectUrl;
-          tempLink.download = cachedName;
-          tempLink.rel = 'noopener';
-          document.body.appendChild(tempLink);
-          tempLink.click();
-          document.body.removeChild(tempLink);
-          window.setTimeout(() => URL.revokeObjectURL(objectUrl), 1500);
-          notifyUser('Watermarked photo saved from offline cache.');
           return;
         }
-        await downloadImageWithBrandWatermark(
+        const handledByBar = await downloadImageWithBrandWatermark(
           effectiveMediaUrl,
           `family-deen-photo-${msg.id.slice(0, 8)}.jpg`
         );
-        notifyUser(
-          isNativeAndroidApk()
-            ? 'Photo saved to Pictures/FamilyDeenChat.'
-            : 'Photo saved.'
-        );
+        if (!handledByBar) {
+          notifyUser('Photo saved.');
+        }
         return;
       }
 
@@ -1666,43 +1652,25 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
           ? `family-deen-video-${msg.id.slice(0, 8)}.${ext}`
           : `family-deen-voice-${msg.id.slice(0, 8)}.${ext}`;
 
-      if (isNativeAndroidApk()) {
-        const resolvedMime =
-          mime ||
-          (isPdf
-            ? 'application/pdf'
-            : isVideo
-              ? `video/${ext}`
-              : `audio/${ext}`);
-        const nativeRes = await saveNativeMediaToDevice(
-          blob,
-          fileName,
-          resolvedMime
-        );
-        if (nativeRes.saved) {
-          notifyUser(
-            isPdf
-              ? 'PDF saved to Downloads/FamilyDeenChat.'
-              : isVideo
-                ? 'Video saved to Movies/FamilyDeenChat.'
-                : 'Voice note saved to Music/FamilyDeenChat.'
-          );
-          return;
-        }
-      }
+      const resolvedMime =
+        mime ||
+        (isPdf
+          ? 'application/pdf'
+          : isVideo
+            ? `video/${ext}`
+            : `audio/${ext}`);
 
-      const objectUrl = URL.createObjectURL(blob);
-      const tempLink = document.createElement('a');
-      tempLink.href = objectUrl;
-      tempLink.download = fileName;
-      tempLink.rel = 'noopener';
-      document.body.appendChild(tempLink);
-      tempLink.click();
-      document.body.removeChild(tempLink);
-      window.setTimeout(() => URL.revokeObjectURL(objectUrl), 1500);
-      notifyUser(
-        isPdf ? 'PDF saved.' : isVideo ? 'Video saved.' : 'Voice note saved.'
-      );
+      const res = await saveAndNotifyDownload({
+        blob,
+        fileName,
+        mimeType: resolvedMime,
+        category: isPdf ? 'pdf' : isVideo ? 'video' : 'audio',
+      });
+      if (!res.ok) {
+        notifyUser(
+          res.error || 'Could not save media cleanly. Try again when online.'
+        );
+      }
     } catch {
       notifyUser('Could not save media cleanly. Try again when online.');
     } finally {

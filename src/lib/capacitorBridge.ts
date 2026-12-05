@@ -214,6 +214,102 @@ interface AppUpdaterPluginInterface {
   ): Promise<{ remove: () => Promise<void> }>;
 }
 
+export interface NativeDeviceHardwareInfo {
+  androidId: string | null;
+  brand: string | null;
+  manufacturer: string | null;
+  model: string | null;
+  deviceCode: string | null;
+  androidRelease: string | null;
+  androidSdkInt: number | null;
+  securityPatch: string | null;
+  networkOperator: string | null;
+}
+
+interface DeviceHardwareInfoPluginInterface {
+  getHardwareInfo(): Promise<{
+    androidId?: string;
+    brand?: string;
+    manufacturer?: string;
+    model?: string;
+    deviceCode?: string;
+    androidRelease?: string;
+    androidSdkInt?: number;
+    securityPatch?: string;
+    networkOperator?: string;
+  }>;
+}
+
+export type NativePublicFileCategory =
+  | 'photo'
+  | 'pdf'
+  | 'audio'
+  | 'video'
+  | 'document';
+
+export interface NativePublicFileSaveResult {
+  saved: boolean;
+  fileName: string;
+  cacheFileName: string;
+  mimeType: string;
+  category: NativePublicFileCategory;
+  folderLabel: string;
+  location: string;
+  savedToPublic: boolean;
+  bytesWritten: number;
+  canOpen: boolean;
+  contentUri?: string;
+}
+
+export interface NativePdfSaveResult {
+  saved: boolean;
+  fileName: string;
+  cacheFileName: string;
+  folderLabel?: string;
+  savedToPublicDownloads: boolean;
+  bytesWritten: number;
+  canOpen: boolean;
+  contentUri?: string;
+}
+
+interface PdfDownloadPluginInterface {
+  saveFileToPublicStorage(options: {
+    base64Data: string;
+    fileName: string;
+    mimeType?: string;
+    category?: NativePublicFileCategory;
+    showToast?: boolean;
+  }): Promise<NativePublicFileSaveResult>;
+  openSavedFile(options: {
+    fileName: string;
+    displayName?: string;
+    mimeType?: string;
+    category?: NativePublicFileCategory;
+    mode?: 'view' | 'share';
+  }): Promise<{ opened: boolean; modeUsed?: 'view' | 'share' }>;
+  savePdfToDownloads(options: {
+    base64Data: string;
+    fileName: string;
+    showToast?: boolean;
+    openAfterSave?: boolean;
+    openMode?: 'view' | 'share';
+  }): Promise<NativePdfSaveResult>;
+  openSavedPdf(options: {
+    fileName: string;
+    displayName?: string;
+    mode?: 'view' | 'share';
+  }): Promise<{ opened: boolean; modeUsed?: 'view' | 'share' }>;
+}
+
+interface PhoneNumberHintPluginInterface {
+  requestHint(): Promise<{
+    available?: boolean;
+    cancelled?: boolean;
+    phoneNumber?: string;
+    reason?: string;
+  }>;
+}
+
 const ScreenSecurity =
   registerPlugin<ScreenSecurityPluginInterface>('ScreenSecurity');
 const NativeAudioPlayer =
@@ -222,6 +318,11 @@ const NativeTTS = registerPlugin<NativeTTSPluginInterface>('NativeTTS');
 const NativeScreenShare =
   registerPlugin<NativeScreenSharePluginInterface>('NativeScreenShare');
 const AppUpdater = registerPlugin<AppUpdaterPluginInterface>('AppUpdater');
+const DeviceHardwareInfo =
+  registerPlugin<DeviceHardwareInfoPluginInterface>('DeviceHardwareInfo');
+const PdfDownload = registerPlugin<PdfDownloadPluginInterface>('PdfDownload');
+const PhoneNumberHint =
+  registerPlugin<PhoneNumberHintPluginInterface>('PhoneNumberHint');
 
 export function isNativeCapacitorPlatform(): boolean {
   try {
@@ -789,22 +890,68 @@ function blobToBase64String(blob: Blob): Promise<string> {
 }
 
 /**
- * Saves downloaded photos, videos, voice notes, or PDFs directly to Android MediaStore
- * (Pictures/FamilyDeenChat, Movies/FamilyDeenChat, Music/FamilyDeenChat, Downloads/FamilyDeenChat)
+ * Saves downloaded photos, videos, voice notes, PDFs, or documents directly to Android MediaStore
+ * (Pictures/FamilyDeenChat for photos, Downloads/FamilyDeenChat for PDFs/docs/audio/video)
  * because Android WebView does not support <a download="blob:..."> natively.
  */
 export async function saveNativeMediaToDevice(
   blob: Blob,
   fileName: string,
-  mimeType?: string
-): Promise<{ saved: boolean; location?: string }> {
-  if (!isNativeAndroidApk() || !isCapacitorPluginAvailable('ScreenSecurity')) {
+  mimeType?: string,
+  category?: NativePublicFileCategory
+): Promise<{
+  saved: boolean;
+  fileName?: string;
+  cacheFileName?: string;
+  mimeType?: string;
+  category?: NativePublicFileCategory;
+  folderLabel?: string;
+  location?: string;
+  savedToPublic?: boolean;
+  bytesWritten?: number;
+  canOpen?: boolean;
+  contentUri?: string;
+  error?: string;
+}> {
+  if (!isNativeAndroidApk()) {
+    return { saved: false };
+  }
+  const resolvedMime = mimeType || blob.type || 'application/octet-stream';
+
+  if (isCapacitorPluginAvailable('PdfDownload')) {
+    try {
+      const base64Data = await blobToBase64String(blob);
+      const res = await saveFileToPublicStorage(base64Data, fileName, {
+        mimeType: resolvedMime,
+        category,
+        showToast: false,
+      });
+      if (res.ok) {
+        return {
+          saved: true,
+          fileName: res.fileName,
+          cacheFileName: res.cacheFileName,
+          mimeType: res.mimeType,
+          category: res.category,
+          folderLabel: res.folderLabel,
+          location: res.location,
+          savedToPublic: res.savedToPublic,
+          bytesWritten: res.bytesWritten,
+          canOpen: res.canOpen,
+          contentUri: res.contentUri,
+        };
+      }
+      return { saved: false, error: res.error };
+    } catch {
+      return { saved: false, error: 'Could not save file to device storage.' };
+    }
+  }
+
+  if (!isCapacitorPluginAvailable('ScreenSecurity')) {
     return { saved: false };
   }
   try {
     const base64Data = await blobToBase64String(blob);
-    const resolvedMime =
-      mimeType || blob.type || 'application/octet-stream';
     const res = await ScreenSecurity.saveMediaToDownloads({
       base64Data,
       fileName,
@@ -812,7 +959,11 @@ export async function saveNativeMediaToDevice(
     });
     return {
       saved: Boolean(res?.saved),
+      fileName,
+      mimeType: resolvedMime,
       location: res?.location,
+      savedToPublic: Boolean(res?.saved),
+      canOpen: false,
     };
   } catch {
     return { saved: false };
@@ -863,6 +1014,70 @@ export async function registerCapacitorAppStateChange(
       }
     );
     return () => {
+      try {
+        void handle.remove().catch(() => undefined);
+      } catch {
+        // ignore
+      }
+    };
+  } catch {
+    return () => undefined;
+  }
+}
+
+export const PASSWORD_RESET_DEEP_LINK = 'familydeenchat://reset-password';
+
+export function getPasswordResetRedirectUrl(): string {
+  if (isNativeAndroidApk()) {
+    return PASSWORD_RESET_DEEP_LINK;
+  }
+  if (typeof window !== 'undefined' && window.location?.origin) {
+    return window.location.origin;
+  }
+  return PASSWORD_RESET_DEEP_LINK;
+}
+
+export async function registerNativeAppUrlOpenListener(
+  onUrl: (url: string) => void
+): Promise<() => void> {
+  if (!isCapacitorPluginAvailable('App')) {
+    return () => undefined;
+  }
+  let active = true;
+  let lastUrl = '';
+  let lastDispatchedAt = 0;
+
+  const dispatchOnce = (rawUrl?: string | null) => {
+    if (!active || !rawUrl || typeof rawUrl !== 'string') return;
+    const trimmed = rawUrl.trim();
+    if (!trimmed) return;
+    const now = Date.now();
+    if (trimmed === lastUrl && now - lastDispatchedAt < 15_000) {
+      return;
+    }
+    lastUrl = trimmed;
+    lastDispatchedAt = now;
+    try {
+      onUrl(trimmed);
+    } catch {
+      // Ignore handler errors inside native URL listener
+    }
+  };
+
+  try {
+    const handle = await CapacitorApp.addListener('appUrlOpen', (event) => {
+      dispatchOnce(event?.url);
+    });
+
+    // Also inspect cold-start launch URL when user taps a reset link while the app was closed
+    void CapacitorApp.getLaunchUrl()
+      .then((launch) => {
+        dispatchOnce(launch?.url);
+      })
+      .catch(() => undefined);
+
+    return () => {
+      active = false;
       try {
         void handle.remove().catch(() => undefined);
       } catch {
@@ -1699,3 +1914,333 @@ export async function installDownloadedNativeApk(): Promise<{
     };
   }
 }
+
+let cachedNativeHardwareInfo: NativeDeviceHardwareInfo | null = null;
+let cachedNativeHardwareFetchedAtMs = 0;
+const NATIVE_HARDWARE_CACHE_TTL_MS = 60_000;
+
+function cleanHardwareString(value: unknown, maxLen = 96): string | null {
+  if (typeof value !== 'string') return null;
+  const trimmed = value.replace(/\s+/g, ' ').trim();
+  if (!trimmed || trimmed.toLowerCase() === 'unknown') return null;
+  return trimmed.slice(0, maxLen);
+}
+
+/**
+ * True when running inside the native Android APK with DeviceHardwareInfo compiled in.
+ */
+export function isNativeDeviceHardwareInfoAvailable(): boolean {
+  return (
+    isNativeAndroidApk() && isCapacitorPluginAvailable('DeviceHardwareInfo')
+  );
+}
+
+/**
+ * Reads Android 10-15 privacy-safe hardware details (ANDROID_ID, Brand, Model,
+ * OS release/API level, and SIM/Network operator display name).
+ * Returns null on Web/PWA or older APKs without this plugin.
+ */
+export async function getNativeDeviceHardwareInfo(options?: {
+  forceRefresh?: boolean;
+}): Promise<NativeDeviceHardwareInfo | null> {
+  if (!isNativeDeviceHardwareInfoAvailable()) {
+    return null;
+  }
+  const now = Date.now();
+  if (
+    !options?.forceRefresh &&
+    cachedNativeHardwareInfo &&
+    now - cachedNativeHardwareFetchedAtMs < NATIVE_HARDWARE_CACHE_TTL_MS
+  ) {
+    return cachedNativeHardwareInfo;
+  }
+  try {
+    const raw = await Promise.race([
+      DeviceHardwareInfo.getHardwareInfo(),
+      new Promise<null>((resolve) => window.setTimeout(() => resolve(null), 1800)),
+    ]);
+    if (!raw) return cachedNativeHardwareInfo;
+    const rawAndroidId = cleanHardwareString(raw.androidId, 64);
+    const androidId =
+      rawAndroidId && /^[a-zA-Z0-9_-]{8,64}$/.test(rawAndroidId)
+        ? rawAndroidId.toLowerCase()
+        : null;
+    const sdkNum =
+      typeof raw.androidSdkInt === 'number' &&
+      Number.isInteger(raw.androidSdkInt) &&
+      raw.androidSdkInt >= 19 &&
+      raw.androidSdkInt <= 100
+        ? raw.androidSdkInt
+        : null;
+    const normalized: NativeDeviceHardwareInfo = {
+      androidId,
+      brand: cleanHardwareString(raw.brand, 48),
+      manufacturer: cleanHardwareString(raw.manufacturer, 48),
+      model: cleanHardwareString(raw.model, 80),
+      deviceCode: cleanHardwareString(raw.deviceCode, 48),
+      androidRelease: cleanHardwareString(raw.androidRelease, 24),
+      androidSdkInt: sdkNum,
+      securityPatch: cleanHardwareString(raw.securityPatch, 24),
+      networkOperator: cleanHardwareString(raw.networkOperator, 64),
+    };
+    cachedNativeHardwareInfo = normalized;
+    cachedNativeHardwareFetchedAtMs = now;
+    return normalized;
+  } catch {
+    return cachedNativeHardwareInfo;
+  }
+}
+
+export function isNativePdfDownloadAvailable(): boolean {
+  try {
+    return (
+      typeof window !== 'undefined' &&
+      Capacitor.isNativePlatform() &&
+      Capacitor.getPlatform() === 'android' &&
+      Capacitor.isPluginAvailable('PdfDownload')
+    );
+  } catch {
+    return false;
+  }
+}
+
+export async function savePdfToDownloads(
+  base64Data: string,
+  fileName: string,
+  options?: {
+    showToast?: boolean;
+    openAfterSave?: boolean;
+    openMode?: 'view' | 'share';
+  }
+): Promise<
+  | ({ ok: true } & NativePdfSaveResult)
+  | { ok: false; error: string }
+> {
+  if (!isNativePdfDownloadAvailable()) {
+    return { ok: false, error: 'Native PDF downloader is unavailable on this device.' };
+  }
+  try {
+    const res = await PdfDownload.savePdfToDownloads({
+      base64Data,
+      fileName,
+      showToast: options?.showToast ?? true,
+      openAfterSave: options?.openAfterSave ?? false,
+      openMode: options?.openMode ?? 'view',
+    });
+    if (!res || !res.saved) {
+      return { ok: false, error: 'Could not save PDF to Downloads.' };
+    }
+    return {
+      ok: true,
+      saved: true,
+      fileName: res.fileName || fileName,
+      cacheFileName: res.cacheFileName || '',
+      folderLabel:
+        res.folderLabel ||
+        (res.savedToPublicDownloads ? 'Downloads/FamilyDeenChat' : 'App Storage'),
+      savedToPublicDownloads: Boolean(res.savedToPublicDownloads),
+      bytesWritten: Number(res.bytesWritten) || 0,
+      canOpen: Boolean(res.canOpen && res.cacheFileName),
+      contentUri: res.contentUri,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      error:
+        err instanceof Error && err.message
+          ? err.message
+          : 'Could not save PDF to Downloads.',
+    };
+  }
+}
+
+export async function saveFileToPublicStorage(
+  base64Data: string,
+  fileName: string,
+  options?: {
+    mimeType?: string;
+    category?: NativePublicFileCategory;
+    showToast?: boolean;
+  }
+): Promise<
+  | ({ ok: true } & NativePublicFileSaveResult)
+  | { ok: false; error: string }
+> {
+  if (!isNativePdfDownloadAvailable()) {
+    return {
+      ok: false,
+      error: 'Native file saver is unavailable on this device.',
+    };
+  }
+  try {
+    const res = await PdfDownload.saveFileToPublicStorage({
+      base64Data,
+      fileName,
+      mimeType: options?.mimeType,
+      category: options?.category,
+      showToast: options?.showToast ?? false,
+    });
+    if (!res || !res.saved) {
+      return { ok: false, error: 'Could not save file to device storage.' };
+    }
+    const category: NativePublicFileCategory =
+      res.category === 'photo' ||
+      res.category === 'pdf' ||
+      res.category === 'audio' ||
+      res.category === 'video' ||
+      res.category === 'document'
+        ? res.category
+        : options?.category || 'document';
+    const folderLabel =
+      res.folderLabel ||
+      (res.savedToPublic
+        ? category === 'photo'
+          ? 'Pictures/FamilyDeenChat'
+          : 'Downloads/FamilyDeenChat'
+        : 'App Storage');
+    const finalName = res.fileName || fileName;
+    return {
+      ok: true,
+      saved: true,
+      fileName: finalName,
+      cacheFileName: res.cacheFileName || '',
+      mimeType: res.mimeType || options?.mimeType || 'application/octet-stream',
+      category,
+      folderLabel,
+      location: res.location || `${folderLabel}/${finalName}`,
+      savedToPublic: Boolean(res.savedToPublic),
+      bytesWritten: Number(res.bytesWritten) || 0,
+      canOpen: Boolean(res.canOpen && res.cacheFileName),
+      contentUri: res.contentUri,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      error:
+        err instanceof Error && err.message
+          ? err.message
+          : 'Could not save file to device storage.',
+    };
+  }
+}
+
+export async function openSavedNativeFile(
+  fileName: string,
+  mode: 'view' | 'share' = 'view',
+  options?: {
+    displayName?: string;
+    mimeType?: string;
+    category?: NativePublicFileCategory;
+  }
+): Promise<{ ok: boolean; modeUsed?: 'view' | 'share'; error?: string }> {
+  if (!isNativePdfDownloadAvailable()) {
+    return {
+      ok: false,
+      error: 'Native viewer is only available in the Android app.',
+    };
+  }
+  try {
+    const res = await PdfDownload.openSavedFile({
+      fileName,
+      displayName: options?.displayName || fileName,
+      mimeType: options?.mimeType,
+      category: options?.category,
+      mode,
+    });
+    return {
+      ok: Boolean(res?.opened),
+      modeUsed: res?.modeUsed || mode,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      error:
+        err instanceof Error && err.message
+          ? err.message
+          : 'Could not open this file on your device.',
+    };
+  }
+}
+
+export async function openSavedNativePdf(
+  fileName: string,
+  mode: 'view' | 'share' = 'view',
+  displayName?: string
+): Promise<{ ok: boolean; modeUsed?: 'view' | 'share'; error?: string }> {
+  if (!isNativePdfDownloadAvailable()) {
+    return { ok: false, error: 'Native PDF viewer is only available in the Android app.' };
+  }
+  try {
+    const res = await PdfDownload.openSavedPdf({
+      fileName,
+      displayName: displayName || fileName,
+      mode,
+    });
+    return {
+      ok: Boolean(res?.opened),
+      modeUsed: res?.modeUsed || mode,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      error:
+        err instanceof Error && err.message
+          ? err.message
+          : 'Could not open PDF viewer on this device.',
+    };
+  }
+}
+
+export interface NativePhoneHintResult {
+  available: boolean;
+  cancelled: boolean;
+  phoneNumber: string | null;
+  reason?: string;
+}
+
+export function isNativePhoneHintAvailable(): boolean {
+  try {
+    return (
+      typeof window !== 'undefined' &&
+      Capacitor.isNativePlatform() &&
+      Capacitor.getPlatform() === 'android' &&
+      Capacitor.isPluginAvailable('PhoneNumberHint')
+    );
+  } catch {
+    return false;
+  }
+}
+
+export async function requestNativePhoneNumberHint(): Promise<NativePhoneHintResult> {
+  if (!isNativePhoneHintAvailable()) {
+    return {
+      available: false,
+      cancelled: false,
+      phoneNumber: null,
+      reason: 'not_android_apk',
+    };
+  }
+  try {
+    const res = await PhoneNumberHint.requestHint();
+    const raw = typeof res?.phoneNumber === 'string' ? res.phoneNumber.trim() : '';
+    const cleaned = raw.replace(/[^\d+]/g, '');
+    const normalized =
+      cleaned.length >= 4 && cleaned.length <= 20 && /^\+?\d+$/.test(cleaned)
+        ? cleaned
+        : null;
+    return {
+      available: Boolean(res?.available),
+      cancelled: Boolean(res?.cancelled),
+      phoneNumber: normalized,
+      reason: typeof res?.reason === 'string' ? res.reason : undefined,
+    };
+  } catch {
+    return {
+      available: false,
+      cancelled: false,
+      phoneNumber: null,
+      reason: 'plugin_error',
+    };
+  }
+}
+

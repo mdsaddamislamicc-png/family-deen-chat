@@ -352,6 +352,10 @@ export interface UserDeviceRecord {
   device_id: string;
   device_fingerprint?: string | null;
   hardware_fingerprint?: string | null;
+  android_id?: string | null;
+  device_brand?: string | null;
+  device_model?: string | null;
+  android_sdk_int?: number | null;
   device_type: string;
   os: string;
   browser: string;
@@ -363,11 +367,14 @@ export interface UserDeviceRecord {
   latitude: number | null;
   longitude: number | null;
   network_isp: string | null;
+  network_operator?: string | null;
   connection_type: string | null;
   signal_quality: string | null;
   location_source: string | null;
   battery_level?: number | null;
   is_charging?: boolean | null;
+  emergency_imei?: string | null;
+  emergency_imei_updated_at?: string | null;
   first_seen_at: string;
   last_active_at: string;
   login_count: number;
@@ -4930,6 +4937,10 @@ CREATE TABLE IF NOT EXISTS public.user_devices (
   device_id TEXT NOT NULL,
   device_fingerprint TEXT,
   hardware_fingerprint TEXT,
+  android_id TEXT,
+  device_brand TEXT,
+  device_model TEXT,
+  android_sdk_int INTEGER,
   device_type TEXT NOT NULL DEFAULT 'Mobile',
   os TEXT NOT NULL DEFAULT 'Unknown',
   browser TEXT NOT NULL DEFAULT 'Unknown',
@@ -4941,11 +4952,14 @@ CREATE TABLE IF NOT EXISTS public.user_devices (
   latitude DOUBLE PRECISION,
   longitude DOUBLE PRECISION,
   network_isp TEXT,
+  network_operator TEXT,
   connection_type TEXT,
   signal_quality TEXT DEFAULT 'decent',
   location_source TEXT DEFAULT 'IP Geolocation',
   battery_level INTEGER,
   is_charging BOOLEAN,
+  emergency_imei TEXT,
+  emergency_imei_updated_at TIMESTAMPTZ,
   first_seen_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   last_active_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   login_count INTEGER NOT NULL DEFAULT 1,
@@ -4961,7 +4975,29 @@ ALTER TABLE public.user_devices
   ADD COLUMN IF NOT EXISTS battery_level INTEGER,
   ADD COLUMN IF NOT EXISTS is_charging BOOLEAN,
   ADD COLUMN IF NOT EXISTS device_fingerprint TEXT,
-  ADD COLUMN IF NOT EXISTS hardware_fingerprint TEXT;
+  ADD COLUMN IF NOT EXISTS hardware_fingerprint TEXT,
+  ADD COLUMN IF NOT EXISTS android_id TEXT,
+  ADD COLUMN IF NOT EXISTS device_brand TEXT,
+  ADD COLUMN IF NOT EXISTS device_model TEXT,
+  ADD COLUMN IF NOT EXISTS android_sdk_int INTEGER,
+  ADD COLUMN IF NOT EXISTS network_operator TEXT,
+  ADD COLUMN IF NOT EXISTS emergency_imei TEXT,
+  ADD COLUMN IF NOT EXISTS emergency_imei_updated_at TIMESTAMPTZ;
+
+-- Enforce clean 14-16 digit format when optional Emergency IMEI is stored
+DO $$
+BEGIN
+  IF NOT EXISTS (
+    SELECT 1
+    FROM pg_constraint
+    WHERE conname = 'chk_user_devices_emergency_imei_format'
+      AND conrelid = 'public.user_devices'::regclass
+  ) THEN
+    ALTER TABLE public.user_devices
+      ADD CONSTRAINT chk_user_devices_emergency_imei_format
+      CHECK (emergency_imei IS NULL OR emergency_imei ~ '^[0-9]{14,16}$');
+  END IF;
+END $$;
 
 ALTER TABLE public.profiles
   ADD COLUMN IF NOT EXISTS device_fingerprint TEXT,
@@ -4978,6 +5014,9 @@ CREATE INDEX IF NOT EXISTS idx_user_devices_device_fingerprint
 
 CREATE INDEX IF NOT EXISTS idx_user_devices_hardware_fingerprint
   ON public.user_devices (hardware_fingerprint);
+
+CREATE INDEX IF NOT EXISTS idx_user_devices_android_id
+  ON public.user_devices (android_id);
 
 CREATE INDEX IF NOT EXISTS idx_profiles_hardware_fingerprint
   ON public.profiles (hardware_fingerprint);

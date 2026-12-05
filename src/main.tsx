@@ -1,6 +1,7 @@
 import React from 'react';
 import { createRoot } from 'react-dom/client';
 import App from './App.tsx';
+import { UnifiedDownloadActionBar } from './components/UnifiedDownloadActionBar';
 import {
   hideNativeSplashScreen,
   isNativeCapacitorPlatform,
@@ -362,6 +363,7 @@ try {
   createRoot(rootEl).render(
     <RootErrorBoundary>
       <App />
+      <UnifiedDownloadActionBar />
     </RootErrorBoundary>
   );
 } catch (mountErr) {

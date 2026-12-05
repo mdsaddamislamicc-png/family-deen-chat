@@ -37,6 +37,7 @@ import {
   ScanSearch,
   Search,
   Send,
+  Share2,
   ShieldAlert,
   ShieldCheck,
   Smartphone,
@@ -100,6 +101,7 @@ import {
   getArchiveMasterPasswordStatus,
   getDefaultArchiveMonthKey,
   listStagedMonthlyArchives,
+  openNativeArchivePdf,
   purgeStagedArchiveFromBucket,
   setArchiveMasterPassword,
   StagedArchiveItem,
@@ -135,6 +137,7 @@ import {
 } from '../lib/mediaOptimization';
 import {
   formatDeviceBatteryDisplay,
+  formatMaskedImei,
   formatRelativeDeviceTime,
   getIspBadgeVisual,
   isDeviceLiveOnline,
@@ -345,6 +348,12 @@ export const SuperAdminDashboardModal: React.FC<
   const [memberFilter, setMemberFilter] = useState<'all' | 'blocked'>('all');
   const [deviceSearch, setDeviceSearch] = useState('');
   const [selectedDeviceId, setSelectedDeviceId] = useState<string | null>(null);
+  const [revealedImeiDeviceId, setRevealedImeiDeviceId] = useState<string | null>(
+    null
+  );
+  const [copiedDeviceField, setCopiedDeviceField] = useState<
+    'android_id' | 'imei' | null
+  >(null);
   const [busyDeviceAction, setBusyDeviceAction] = useState<string | null>(null);
   const [refreshingDevices, setRefreshingDevices] = useState(false);
   const [activityFilter, setActivityFilter] = useState<ActivityFilter>('all');
@@ -522,6 +531,11 @@ export const SuperAdminDashboardModal: React.FC<
     useState<ArchiveGenerationProgress | null>(null);
   const [lastGeneratedArchive, setLastGeneratedArchive] =
     useState<GeneratedMonthlyArchiveResult | null>(null);
+  const [lastSavedNativePdf, setLastSavedNativePdf] = useState<{
+    cacheFileName: string;
+    displayName: string;
+  } | null>(null);
+  const [savingLocalPdf, setSavingLocalPdf] = useState(false);
   const [stagedArchives, setStagedArchives] = useState<StagedArchiveItem[]>([]);
   const [stagedTotalBytes, setStagedTotalBytes] = useState(0);
   const [stagedBucketMissing, setStagedBucketMissing] = useState(false);
@@ -976,6 +990,11 @@ export const SuperAdminDashboardModal: React.FC<
       document.removeEventListener('keydown', handleKey);
     };
   }, [openMenuMemberId]);
+
+  useEffect(() => {
+    setRevealedImeiDeviceId(null);
+    setCopiedDeviceField(null);
+  }, [selectedDeviceId, isOpen]);
 
   useBackHandler(
     isOpen && isSuperAdminMode && Boolean(selectedDeviceId) && !busyDeviceAction,
@@ -1828,6 +1847,11 @@ export const SuperAdminDashboardModal: React.FC<
         (d.country && d.country.toLowerCase().includes(q)) ||
         ispLabel.toLowerCase().includes(q) ||
         (d.network_isp && d.network_isp.toLowerCase().includes(q)) ||
+        (d.network_operator && d.network_operator.toLowerCase().includes(q)) ||
+        (d.device_brand && d.device_brand.toLowerCase().includes(q)) ||
+        (d.device_model && d.device_model.toLowerCase().includes(q)) ||
+        (d.android_id && d.android_id.toLowerCase().includes(q)) ||
+        (d.emergency_imei && d.emergency_imei.toLowerCase().includes(q)) ||
         (d.connection_type && d.connection_type.toLowerCase().includes(q))
       );
     });
@@ -5667,7 +5691,7 @@ export const SuperAdminDashboardModal: React.FC<
                     type="search"
                     value={deviceSearch}
                     onChange={(e) => setDeviceSearch(e.target.value)}
-                    placeholder="Search by name, device, browser, city, network..."
+                    placeholder="Search by name, brand, model, operator, Android ID, IMEI..."
                     className="w-full min-h-[44px] pl-10 pr-4 rounded-xl border border-[#E2EBE4] bg-[#FAFBF9] text-sm focus:outline-none focus:ring-2 focus:ring-[#15803D]"
                   />
                 </div>
@@ -5876,6 +5900,37 @@ export const SuperAdminDashboardModal: React.FC<
                                 )}
                                 <span>{batteryInfo.label}</span>
                               </span>
+
+                              {device.network_operator &&
+                                device.network_operator.trim().toLowerCase() !==
+                                  isp.label.trim().toLowerCase() && (
+                                  <span
+                                    title="Mobile Network Operator"
+                                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full border border-sky-200 bg-sky-50 text-sky-800 text-[11px] font-semibold"
+                                  >
+                                    <span>SIM: {device.network_operator}</span>
+                                  </span>
+                                )}
+
+                              {device.android_id && (
+                                <span
+                                  title="Android Unique Device ID"
+                                  className="inline-flex items-center px-2 py-0.5 rounded-md border border-[#E2EBE4] bg-[#FAFBF9] text-[#355042] font-mono text-[10px] tabular-nums"
+                                >
+                                  ID: {device.android_id.slice(0, 6)}…
+                                  {device.android_id.slice(-4)}
+                                </span>
+                              )}
+
+                              {device.emergency_imei && (
+                                <span
+                                  title="Member saved optional emergency IMEI in vault"
+                                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full border border-emerald-200 bg-emerald-50 text-emerald-800 text-[10.5px] font-semibold"
+                                >
+                                  <Lock className="w-3 h-3 shrink-0" />
+                                  <span>IMEI Saved</span>
+                                </span>
+                              )}
                             </div>
                           </div>
                         </div>
@@ -6498,18 +6553,47 @@ export const SuperAdminDashboardModal: React.FC<
                               onProgress: (p) => setArchiveProgress(p),
                             });
                           setLastGeneratedArchive(result);
-                          triggerLocalPdfDownload(result.blob, result.fileName);
+                          const dl = await triggerLocalPdfDownload(
+                            result.blob,
+                            result.fileName
+                          );
+                          const savedNative =
+                            dl.ok &&
+                            dl.mode === 'native_downloads' &&
+                            Boolean(dl.canOpen && dl.cacheFileName);
+                          if (savedNative && dl.cacheFileName) {
+                            setLastSavedNativePdf({
+                              cacheFileName: dl.cacheFileName,
+                              displayName: dl.fileName,
+                            });
+                          }
                           if (result.stagedPath) {
                             await refreshArchiveVaultState(currentUser.id);
                           }
-                          if (result.rpcMissing) {
+                          if (!dl.ok) {
                             setArchiveNotice(
-                              'Archive RPC not found in Supabase yet — exported local cached threads only. Copy and run "Monthly Archive Vault SQL" below to export all family threads and enable private staging.'
+                              `Encrypted ${result.fileName} (${formatArchiveBytes(result.blob.size)}) was compiled, but saving failed: ${dl.error || 'Unknown error'}. Tap Re-Download PDF below to retry.`
+                            );
+                          } else if (result.rpcMissing) {
+                            const prefix =
+                              dl.mode === 'native_downloads'
+                                ? `${dl.savedToPublicDownloads ? 'Saved to Downloads' : 'Saved PDF'}: ${dl.fileName}. `
+                                : '';
+                            setArchiveNotice(
+                              `${prefix}Archive RPC not found in Supabase yet — exported local cached threads only. Copy and run "Monthly Archive Vault SQL" below to export all family threads and enable private staging.`
                             );
                             setSqlType('archive_vault');
                           } else if (result.stagedError) {
+                            const saveLabel =
+                              dl.mode === 'native_downloads'
+                                ? `${dl.savedToPublicDownloads ? 'Saved to Downloads' : 'Saved PDF'}: ${dl.fileName}`
+                                : 'Encrypted PDF downloaded locally';
                             setArchiveNotice(
-                              `Encrypted PDF downloaded locally (${formatArchiveBytes(result.blob.size)}). Staging note: ${result.stagedError}`
+                              `${saveLabel} (${formatArchiveBytes(result.blob.size)}). Staging note: ${result.stagedError}`
+                            );
+                          } else if (dl.mode === 'native_downloads') {
+                            setArchiveNotice(
+                              `${dl.savedToPublicDownloads ? 'Saved to Downloads' : 'Saved PDF'}: ${dl.fileName} (${formatArchiveBytes(result.blob.size)}).`
                             );
                           } else {
                             setArchiveNotice(
@@ -6561,9 +6645,47 @@ export const SuperAdminDashboardModal: React.FC<
                   )}
 
                   {archiveNotice && (
-                    <p className="text-[11px] text-[#0F2419] bg-white border border-[#D4E2D7] rounded-xl px-3 py-2 leading-relaxed">
-                      {archiveNotice}
-                    </p>
+                    <div className="text-[11px] text-[#0F2419] bg-white border border-[#D4E2D7] rounded-xl px-3 py-2 space-y-2 leading-relaxed">
+                      <p>{archiveNotice}</p>
+                      {lastSavedNativePdf && (
+                        <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
+                          <button
+                            type="button"
+                            onClick={async () => {
+                              const openRes = await openNativeArchivePdf(
+                                lastSavedNativePdf.cacheFileName,
+                                'view',
+                                lastSavedNativePdf.displayName
+                              );
+                              if (!openRes.ok && openRes.error) {
+                                setArchiveNotice(openRes.error);
+                              }
+                            }}
+                            className="px-2.5 py-1 rounded-lg bg-[#15803D] hover:bg-[#14532D] text-white text-[11px] font-semibold flex items-center gap-1"
+                          >
+                            <ExternalLink className="w-3 h-3" />
+                            Open PDF
+                          </button>
+                          <button
+                            type="button"
+                            onClick={async () => {
+                              const shareRes = await openNativeArchivePdf(
+                                lastSavedNativePdf.cacheFileName,
+                                'share',
+                                lastSavedNativePdf.displayName
+                              );
+                              if (!shareRes.ok && shareRes.error) {
+                                setArchiveNotice(shareRes.error);
+                              }
+                            }}
+                            className="px-2.5 py-1 rounded-lg bg-[#F2F6F3] hover:bg-[#E2EBE4] text-[#14532D] border border-[#D4E2D7] text-[11px] font-semibold flex items-center gap-1"
+                          >
+                            <Share2 className="w-3 h-3" />
+                            Share
+                          </button>
+                        </div>
+                      )}
+                    </div>
                   )}
 
                   {lastGeneratedArchive && (
@@ -6573,19 +6695,84 @@ export const SuperAdminDashboardModal: React.FC<
                           Latest Export: {lastGeneratedArchive.fileName} (
                           {formatArchiveBytes(lastGeneratedArchive.blob.size)})
                         </span>
-                        <button
-                          type="button"
-                          onClick={() =>
-                            triggerLocalPdfDownload(
-                              lastGeneratedArchive.blob,
-                              lastGeneratedArchive.fileName
-                            )
-                          }
-                          className="px-2.5 py-1 rounded-lg bg-[#F2F6F3] hover:bg-[#E2EBE4] text-[#14532D] font-semibold flex items-center gap-1"
-                        >
-                          <Download className="w-3 h-3" />
-                          Re-Download PDF
-                        </button>
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <button
+                            type="button"
+                            disabled={savingLocalPdf}
+                            onClick={async () => {
+                              setSavingLocalPdf(true);
+                              try {
+                                const dl = await triggerLocalPdfDownload(
+                                  lastGeneratedArchive.blob,
+                                  lastGeneratedArchive.fileName
+                                );
+                                if (!dl.ok) {
+                                  setArchiveNotice(
+                                    dl.error || 'Could not save PDF to Downloads.'
+                                  );
+                                } else if (dl.mode === 'native_downloads') {
+                                  if (dl.canOpen && dl.cacheFileName) {
+                                    setLastSavedNativePdf({
+                                      cacheFileName: dl.cacheFileName,
+                                      displayName: dl.fileName,
+                                    });
+                                  }
+                                  setArchiveNotice(
+                                    `${dl.savedToPublicDownloads ? 'Saved to Downloads' : 'Saved PDF'}: ${dl.fileName} (${formatArchiveBytes(lastGeneratedArchive.blob.size)}).`
+                                  );
+                                }
+                              } finally {
+                                setSavingLocalPdf(false);
+                              }
+                            }}
+                            className="px-2.5 py-1 rounded-lg bg-[#F2F6F3] hover:bg-[#E2EBE4] text-[#14532D] font-semibold flex items-center gap-1 disabled:opacity-55"
+                          >
+                            {savingLocalPdf ? (
+                              <Loader2 className="w-3 h-3 animate-spin" />
+                            ) : (
+                              <Download className="w-3 h-3" />
+                            )}
+                            {savingLocalPdf ? 'Saving...' : 'Re-Download PDF'}
+                          </button>
+                          {lastSavedNativePdf && (
+                            <>
+                              <button
+                                type="button"
+                                onClick={async () => {
+                                  const openRes = await openNativeArchivePdf(
+                                    lastSavedNativePdf.cacheFileName,
+                                    'view',
+                                    lastSavedNativePdf.displayName
+                                  );
+                                  if (!openRes.ok && openRes.error) {
+                                    setArchiveNotice(openRes.error);
+                                  }
+                                }}
+                                className="px-2 py-1 rounded-lg bg-[#15803D] hover:bg-[#14532D] text-white font-semibold flex items-center gap-1"
+                              >
+                                <ExternalLink className="w-3 h-3" />
+                                Open
+                              </button>
+                              <button
+                                type="button"
+                                onClick={async () => {
+                                  const shareRes = await openNativeArchivePdf(
+                                    lastSavedNativePdf.cacheFileName,
+                                    'share',
+                                    lastSavedNativePdf.displayName
+                                  );
+                                  if (!shareRes.ok && shareRes.error) {
+                                    setArchiveNotice(shareRes.error);
+                                  }
+                                }}
+                                className="px-2 py-1 rounded-lg border border-[#D4E2D7] bg-white hover:bg-[#F2F6F3] text-[#14532D] font-semibold flex items-center gap-1"
+                              >
+                                <Share2 className="w-3 h-3" />
+                                Share
+                              </button>
+                            </>
+                          )}
+                        </div>
                       </div>
                       <p className="text-[#4A6355] font-mono">
                         {lastGeneratedArchive.threadCount} threads ·{' '}
@@ -6674,7 +6861,25 @@ export const SuperAdminDashboardModal: React.FC<
                                     item.path
                                   );
                                   if (res.blob) {
-                                    triggerLocalPdfDownload(res.blob, item.name);
+                                    const dl = await triggerLocalPdfDownload(
+                                      res.blob,
+                                      item.name
+                                    );
+                                    if (!dl.ok) {
+                                      setArchiveNotice(
+                                        dl.error || 'Could not save staged PDF.'
+                                      );
+                                    } else if (dl.mode === 'native_downloads') {
+                                      if (dl.canOpen && dl.cacheFileName) {
+                                        setLastSavedNativePdf({
+                                          cacheFileName: dl.cacheFileName,
+                                          displayName: dl.fileName,
+                                        });
+                                      }
+                                      setArchiveNotice(
+                                        `${dl.savedToPublicDownloads ? 'Saved to Downloads' : 'Saved PDF'}: ${dl.fileName} (${formatArchiveBytes(res.blob.size)}).`
+                                      );
+                                    }
                                   } else {
                                     setArchiveNotice(
                                       res.error || 'Could not download staged PDF.'
@@ -7663,12 +7868,69 @@ export const SuperAdminDashboardModal: React.FC<
                 .filter(Boolean)
                 .join(', ') || 'Unavailable';
 
-            const detailRows: Array<{ label: string; value: string; mono?: boolean }> = [
+            const detailRows: Array<{
+              label: string;
+              value: string;
+              mono?: boolean;
+              kind?: 'android_id' | 'imei';
+              subtext?: string;
+            }> = [
               { label: 'Status', value: selectedIsOnline ? 'Online' : 'Offline' },
               { label: 'Device', value: selectedDeviceInfo.detailValue },
+              ...(selectedDevice.device_brand
+                ? [{ label: 'Brand', value: selectedDevice.device_brand }]
+                : []),
+              ...(selectedDevice.device_model
+                ? [
+                    {
+                      label: 'Exact Model',
+                      value: selectedDevice.device_model,
+                      mono: true,
+                    },
+                  ]
+                : []),
+              { label: 'OS Version', value: selectedDevice.os || 'Unknown' },
+              ...(selectedDevice.android_id ||
+              selectedDevice.browser === 'Android APK'
+                ? [
+                    {
+                      label: 'Android ID',
+                      value:
+                        selectedDevice.android_id ||
+                        'Pending next Android APK open',
+                      mono: Boolean(selectedDevice.android_id),
+                      kind: selectedDevice.android_id
+                        ? ('android_id' as const)
+                        : undefined,
+                    },
+                  ]
+                : []),
+              {
+                label: 'Emergency IMEI',
+                value: selectedDevice.emergency_imei || 'Not entered by member',
+                mono: Boolean(selectedDevice.emergency_imei),
+                kind: 'imei',
+                subtext: selectedDevice.emergency_imei_updated_at
+                  ? `Updated ${new Date(
+                      selectedDevice.emergency_imei_updated_at
+                    ).toLocaleDateString()}`
+                  : undefined,
+              },
               { label: 'Battery', value: selectedBatteryInfo.label },
-              { label: 'OS', value: selectedDevice.os || 'Unknown' },
               { label: 'Browser', value: selectedDevice.browser || 'Unknown' },
+              ...(selectedDevice.network_operator
+                ? [
+                    {
+                      label: 'Network Operator',
+                      value: selectedDevice.network_operator,
+                    },
+                  ]
+                : []),
+              { label: 'IP Network', value: isp.label },
+              {
+                label: 'Connection',
+                value: selectedDevice.connection_type || 'Unknown',
+              },
               {
                 label: 'IP Address',
                 value: selectedDevice.ip_address || 'Unavailable',
@@ -7676,11 +7938,6 @@ export const SuperAdminDashboardModal: React.FC<
               },
               { label: 'Location', value: locationFull },
               { label: 'Coordinates', value: coordsText, mono: true },
-              { label: 'Network', value: isp.label },
-              {
-                label: 'Connection',
-                value: selectedDevice.connection_type || 'Unknown',
-              },
               {
                 label: 'Location Source',
                 value: selectedDevice.location_source || 'IP Geolocation',
@@ -7826,6 +8083,113 @@ export const SuperAdminDashboardModal: React.FC<
                           )}
                           <span>{row.value}</span>
                         </span>
+                      ) : row.kind === 'android_id' &&
+                        selectedDevice.android_id ? (
+                        <div className="flex items-center justify-end gap-1.5 min-w-0">
+                          <span className="text-right text-[#0F2419] font-semibold font-mono tabular-nums break-all">
+                            {selectedDevice.android_id}
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              if (!selectedDevice.android_id) return;
+                              void navigator.clipboard
+                                ?.writeText(selectedDevice.android_id)
+                                .then(() => {
+                                  setCopiedDeviceField('android_id');
+                                  window.setTimeout(
+                                    () => setCopiedDeviceField(null),
+                                    1800
+                                  );
+                                })
+                                .catch(() => undefined);
+                            }}
+                            aria-label="Copy Android ID"
+                            title="Copy Android ID"
+                            className="p-1.5 rounded-lg border border-[#E2EBE4] bg-[#FAFBF9] hover:bg-[#F2F6F3] text-[#14532D] shrink-0"
+                          >
+                            {copiedDeviceField === 'android_id' ? (
+                              <Check className="w-3.5 h-3.5 text-emerald-600" />
+                            ) : (
+                              <Copy className="w-3.5 h-3.5" />
+                            )}
+                          </button>
+                        </div>
+                      ) : row.kind === 'imei' ? (
+                        selectedDevice.emergency_imei ? (
+                          <div className="flex flex-col items-end gap-0.5 min-w-0">
+                            <div className="flex items-center justify-end gap-1.5">
+                              <span className="text-right text-emerald-950 font-semibold font-mono tabular-nums break-all">
+                                {revealedImeiDeviceId === selectedDevice.id
+                                  ? selectedDevice.emergency_imei
+                                  : formatMaskedImei(
+                                      selectedDevice.emergency_imei
+                                    )}
+                              </span>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setRevealedImeiDeviceId((prev) =>
+                                    prev === selectedDevice.id
+                                      ? null
+                                      : selectedDevice.id
+                                  )
+                                }
+                                aria-label={
+                                  revealedImeiDeviceId === selectedDevice.id
+                                    ? 'Hide IMEI'
+                                    : 'Reveal IMEI'
+                                }
+                                title={
+                                  revealedImeiDeviceId === selectedDevice.id
+                                    ? 'Hide IMEI'
+                                    : 'Reveal IMEI'
+                                }
+                                className="p-1.5 rounded-lg border border-emerald-200 bg-emerald-50 hover:bg-emerald-100 text-emerald-800 shrink-0"
+                              >
+                                {revealedImeiDeviceId === selectedDevice.id ? (
+                                  <EyeOff className="w-3.5 h-3.5" />
+                                ) : (
+                                  <Eye className="w-3.5 h-3.5" />
+                                )}
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  if (!selectedDevice.emergency_imei) return;
+                                  void navigator.clipboard
+                                    ?.writeText(selectedDevice.emergency_imei)
+                                    .then(() => {
+                                      setCopiedDeviceField('imei');
+                                      window.setTimeout(
+                                        () => setCopiedDeviceField(null),
+                                        1800
+                                      );
+                                    })
+                                    .catch(() => undefined);
+                                }}
+                                aria-label="Copy Emergency IMEI"
+                                title="Copy Emergency IMEI"
+                                className="p-1.5 rounded-lg border border-[#E2EBE4] bg-[#FAFBF9] hover:bg-[#F2F6F3] text-[#14532D] shrink-0"
+                              >
+                                {copiedDeviceField === 'imei' ? (
+                                  <Check className="w-3.5 h-3.5 text-emerald-600" />
+                                ) : (
+                                  <Copy className="w-3.5 h-3.5" />
+                                )}
+                              </button>
+                            </div>
+                            {row.subtext && (
+                              <span className="text-[10px] text-[#4A6355]">
+                                {row.subtext}
+                              </span>
+                            )}
+                          </div>
+                        ) : (
+                          <span className="text-right text-[#4A6355] italic">
+                            Not entered by member
+                          </span>
+                        )
                       ) : (
                         <span
                           className={`text-right text-[#0F2419] font-semibold break-all ${

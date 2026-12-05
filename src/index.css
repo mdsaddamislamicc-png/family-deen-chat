@@ -222,13 +222,46 @@
   will-change: transform;
 }
 
+@keyframes fdcDownloadBarEnter {
+  0% {
+    opacity: 0;
+    transform: translateY(16px) scale(0.98);
+  }
+  100% {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes fdcDownloadBarTimer {
+  0% {
+    transform: scaleX(1);
+  }
+  100% {
+    transform: scaleX(0);
+  }
+}
+
+.fdc-download-bar-enter {
+  animation: fdcDownloadBarEnter 220ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+  will-change: transform, opacity;
+}
+
+.fdc-download-bar-timer {
+  transform-origin: left center;
+  animation: fdcDownloadBarTimer 6000ms linear forwards;
+  will-change: transform;
+}
+
 @media (prefers-reduced-motion: reduce) {
   .fdc-lantern-sway,
   .fdc-star-shimmer,
   .fdc-star-shimmer-delayed,
   .fdc-update-dot-a,
   .fdc-update-dot-b,
-  .fdc-progress-shimmer {
+  .fdc-progress-shimmer,
+  .fdc-download-bar-enter,
+  .fdc-download-bar-timer {
     animation: none;
   }
 }

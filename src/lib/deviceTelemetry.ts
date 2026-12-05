@@ -1,4 +1,5 @@
 import {
+  getNativeDeviceHardwareInfo,
   isNativeAndroidApk,
   isNativeCapacitorPlatform,
   isWebPwaStandalone,
@@ -26,6 +27,11 @@ export interface DetectedDeviceEnv {
   deviceType: string;
   baseType: 'Mobile' | 'Desktop';
   model: string | null;
+  brand?: string | null;
+  exactModel?: string | null;
+  androidId?: string | null;
+  androidSdkInt?: number | null;
+  networkOperator?: string | null;
   os: string;
   browser: string;
   userAgent: string;
@@ -715,27 +721,47 @@ export function detectDeviceEnvironment(): DetectedDeviceEnv {
   };
 }
 
+function combineBrandAndModel(
+  brand: string | null | undefined,
+  model: string | null | undefined
+): string | null {
+  const cleanBrand = (brand || '').replace(/\s+/g, ' ').trim();
+  const cleanModel = (model || '').replace(/\s+/g, ' ').trim();
+  if (cleanBrand && cleanModel) {
+    if (cleanModel.toLowerCase().startsWith(cleanBrand.toLowerCase())) {
+      return cleanModel;
+    }
+    return `${cleanBrand} ${cleanModel}`;
+  }
+  return cleanModel || cleanBrand || null;
+}
+
 export async function detectDeviceEnvironmentAsync(): Promise<DetectedDeviceEnv> {
   const baseline = detectDeviceEnvironment();
   if (typeof navigator === 'undefined') {
     return baseline;
   }
 
+  // Prefer privacy-safe native Android Build/Settings.Secure/TelephonyManager fields on APK
+  const nativeInfoPromise = getNativeDeviceHardwareInfo().catch(() => null);
+
   const nav = navigator as Navigator & {
     userAgentData?: NavigatorUADataLike;
   };
   const uaData = nav.userAgentData;
-  if (!uaData || typeof uaData.getHighEntropyValues !== 'function') {
-    return baseline;
-  }
+  const uaHintsPromise: Promise<NavigatorHighEntropyValues | null> =
+    uaData && typeof uaData.getHighEntropyValues === 'function'
+      ? Promise.race<NavigatorHighEntropyValues | null>([
+          uaData.getHighEntropyValues(['model', 'platformVersion']),
+          new Promise<null>((resolve) => window.setTimeout(() => resolve(null), 1500)),
+        ]).catch(() => null)
+      : Promise.resolve(null);
 
   try {
-    const hints = await Promise.race<NavigatorHighEntropyValues | null>([
-      uaData.getHighEntropyValues(['model', 'platformVersion']),
-      new Promise<null>((resolve) => window.setTimeout(() => resolve(null), 1500)),
+    const [nativeInfo, hints] = await Promise.all([
+      nativeInfoPromise,
+      uaHintsPromise,
     ]);
-
-    if (!hints) return baseline;
 
     const ua = navigator.userAgent || '';
     const isIpadDesktopMode =
@@ -744,33 +770,57 @@ export async function detectDeviceEnvironmentAsync(): Promise<DetectedDeviceEnv>
       navigator.maxTouchPoints > 1;
 
     let refinedOs = baseline.os;
-    const platformVer = (hints.platformVersion || '').trim();
-    const majorMatch = platformVer.match(/^(\d+)/);
-    const majorNum = majorMatch ? Number(majorMatch[1]) : NaN;
+    if (nativeInfo?.androidRelease) {
+      refinedOs = nativeInfo.androidSdkInt
+        ? `Android ${nativeInfo.androidRelease} (API ${nativeInfo.androidSdkInt})`
+        : `Android ${nativeInfo.androidRelease}`;
+    } else if (hints) {
+      const platformVer = (hints.platformVersion || '').trim();
+      const majorMatch = platformVer.match(/^(\d+)/);
+      const majorNum = majorMatch ? Number(majorMatch[1]) : NaN;
 
-    if (baseline.os.startsWith('Android') && Number.isFinite(majorNum) && majorNum > 0) {
-      refinedOs = `Android ${majorNum}`;
-    } else if (baseline.os === 'Windows' && Number.isFinite(majorNum)) {
-      if (majorNum >= 13) {
-        refinedOs = 'Windows 11';
-      } else if (majorNum >= 1) {
-        refinedOs = 'Windows 10';
+      if (baseline.os.startsWith('Android') && Number.isFinite(majorNum) && majorNum > 0) {
+        refinedOs = `Android ${majorNum}`;
+      } else if (baseline.os === 'Windows' && Number.isFinite(majorNum)) {
+        if (majorNum >= 13) {
+          refinedOs = 'Windows 11';
+        } else if (majorNum >= 1) {
+          refinedOs = 'Windows 10';
+        }
       }
     }
 
     const baseType: 'Mobile' | 'Desktop' =
-      uaData.mobile === true || baseline.baseType === 'Mobile'
+      nativeInfo || uaData?.mobile === true || baseline.baseType === 'Mobile'
         ? 'Mobile'
         : 'Desktop';
 
+    const nativeBrand = nativeInfo?.brand || nativeInfo?.manufacturer || null;
+    const nativeExactModel = nativeInfo?.model || null;
+    const nativeCombined = combineBrandAndModel(nativeBrand, nativeExactModel);
+    const nativeNormalized = nativeExactModel
+      ? normalizePhoneBrandAndModel(nativeCombined || nativeExactModel, '', false)
+      : null;
+
+    const hintNormalized = hints?.model
+      ? normalizePhoneBrandAndModel(hints.model, ua, isIpadDesktopMode)
+      : null;
+
     const resolvedModel =
-      normalizePhoneBrandAndModel(hints.model, ua, isIpadDesktopMode) ||
+      nativeCombined ||
+      nativeNormalized ||
+      hintNormalized ||
       baseline.model;
 
     return {
       deviceType: resolvedModel ? `${baseType} (${resolvedModel})` : baseType,
       baseType,
       model: resolvedModel,
+      brand: nativeBrand,
+      exactModel: nativeExactModel,
+      androidId: nativeInfo?.androidId || null,
+      androidSdkInt: nativeInfo?.androidSdkInt ?? null,
+      networkOperator: nativeInfo?.networkOperator || null,
       os: refinedOs,
       browser: baseline.browser,
       userAgent: baseline.userAgent,
@@ -781,11 +831,20 @@ export async function detectDeviceEnvironmentAsync(): Promise<DetectedDeviceEnv>
 }
 
 export function resolveDeviceDisplayInfo(
-  device: Pick<UserDeviceRecord, 'device_type' | 'user_agent'>
+  device: Pick<UserDeviceRecord, 'device_type' | 'user_agent'> & {
+    device_brand?: string | null;
+    device_model?: string | null;
+  }
 ): DeviceDisplayInfo {
   const rawType = (device.device_type || '').trim();
   const isDesktop = rawType.toLowerCase().startsWith('desktop');
   const baseType: 'Mobile' | 'Desktop' = isDesktop ? 'Desktop' : 'Mobile';
+
+  // Prefer native hardware Brand + Exact Model when recorded
+  const nativeCombined = combineBrandAndModel(
+    device.device_brand,
+    device.device_model
+  );
 
   // Extract explicit model saved inside device_type e.g. "Mobile (OnePlus CPH2447)"
   const parenModelMatch = rawType.match(/^(?:Mobile|Desktop)\s*\(([^)]+)\)$/i);
@@ -793,7 +852,7 @@ export function resolveDeviceDisplayInfo(
 
   // Normalize storedModel or fallback-parse from saved user_agent for mobile rows
   const normalizedModel =
-    !isDesktop || storedModel
+    !nativeCombined && (!isDesktop || storedModel)
       ? normalizePhoneBrandAndModel(
           storedModel,
           isDesktop ? '' : device.user_agent || '',
@@ -801,7 +860,7 @@ export function resolveDeviceDisplayInfo(
         )
       : null;
 
-  const modelName = normalizedModel || storedModel || null;
+  const modelName = nativeCombined || normalizedModel || storedModel || null;
   const listLabel = modelName || baseType;
   const detailValue = modelName ? `${baseType} (${modelName})` : baseType;
 
@@ -1388,6 +1447,23 @@ function isMissingDeviceFingerprintColumnError(
   );
 }
 
+function isMissingHardwareMetadataColumnError(
+  err: { code?: string; message?: string } | null | undefined
+): boolean {
+  if (!err) return false;
+  const msg = (err.message || '').toLowerCase();
+  return (
+    err.code === '42703' ||
+    err.code === 'PGRST204' ||
+    msg.includes('android_id') ||
+    msg.includes('device_brand') ||
+    msg.includes('device_model') ||
+    msg.includes('android_sdk_int') ||
+    msg.includes('network_operator') ||
+    msg.includes('emergency_imei')
+  );
+}
+
 export interface DeviceSessionSyncResult {
   terminated: boolean;
   reason: 'blocked' | 'force_logout' | null;
@@ -1663,6 +1739,13 @@ export async function syncCurrentUserDeviceSession(params: {
 
     const matchesSamePhysicalPhone = (candidate: UserDeviceRecord): boolean => {
       if (
+        env.androidId &&
+        candidate.android_id &&
+        candidate.android_id.toLowerCase() === env.androidId.toLowerCase()
+      ) {
+        return true;
+      }
+      if (
         hardwareFingerprint &&
         candidate.hardware_fingerprint &&
         candidate.hardware_fingerprint === hardwareFingerprint
@@ -1674,6 +1757,13 @@ export async function syncCurrentUserDeviceSession(params: {
       }
       return false;
     };
+
+    const resolvedNetworkIsp =
+      geo.networkIsp && geo.networkIsp !== 'Unknown Network'
+        ? geo.networkIsp
+        : env.networkOperator
+          ? normalizeTelecomIsp(env.networkOperator)
+          : geo.networkIsp;
 
     // If running on Web/PWA and a newer Android APK session is active on the same phone, cleanly terminate stale Web session
     if (!isNativeCapacitorPlatform() && !isNewSignIn) {
@@ -1724,7 +1814,7 @@ export async function syncCurrentUserDeviceSession(params: {
         country: geo.country,
         latitude: geo.latitude,
         longitude: geo.longitude,
-        network_isp: geo.networkIsp,
+        network_isp: resolvedNetworkIsp,
         connection_type: geo.connectionType,
         signal_quality: geo.signalQuality,
         location_source: geo.locationSource,
@@ -1736,21 +1826,42 @@ export async function syncCurrentUserDeviceSession(params: {
         force_logout_at: null,
         updated_at: nowIso,
       };
+      const extendedInsertPayload = {
+        ...baseInsertPayload,
+        device_fingerprint: deviceFingerprint,
+        hardware_fingerprint: hardwareFingerprint,
+        battery_level: battery.batteryLevel,
+        is_charging: battery.isCharging,
+      };
+      const hardwareInsertFields = {
+        android_id: env.androidId ?? null,
+        device_brand: env.brand ?? null,
+        device_model: env.exactModel ?? null,
+        android_sdk_int: env.androidSdkInt ?? null,
+        network_operator: env.networkOperator ?? null,
+      };
 
       let insertedData: UserDeviceRecord | null = null;
       let { data: fullInsData, error: insertErr } = await supabase
         .from('user_devices')
         .insert({
-          ...baseInsertPayload,
-          device_fingerprint: deviceFingerprint,
-          hardware_fingerprint: hardwareFingerprint,
-          battery_level: battery.batteryLevel,
-          is_charging: battery.isCharging,
+          ...extendedInsertPayload,
+          ...hardwareInsertFields,
         })
         .select('*')
         .maybeSingle();
 
       insertedData = (fullInsData as UserDeviceRecord | null) || null;
+
+      if (insertErr && isMissingHardwareMetadataColumnError(insertErr)) {
+        const midRetry = await supabase
+          .from('user_devices')
+          .insert(extendedInsertPayload)
+          .select('*')
+          .maybeSingle();
+        insertErr = midRetry.error;
+        insertedData = (midRetry.data as UserDeviceRecord | null) || null;
+      }
 
       if (
         insertErr &&
@@ -1780,11 +1891,8 @@ export async function syncCurrentUserDeviceSession(params: {
         insertedData ||
         ({
           id: `temp-${deviceId}`,
-          ...baseInsertPayload,
-          device_fingerprint: deviceFingerprint,
-          hardware_fingerprint: hardwareFingerprint,
-          battery_level: battery.batteryLevel,
-          is_charging: battery.isCharging,
+          ...extendedInsertPayload,
+          ...hardwareInsertFields,
           created_at: nowIso,
         } as UserDeviceRecord);
     } else {
@@ -1804,7 +1912,7 @@ export async function syncCurrentUserDeviceSession(params: {
         country: geo.country ?? current.country,
         latitude: geo.latitude ?? current.latitude,
         longitude: geo.longitude ?? current.longitude,
-        network_isp: geo.networkIsp ?? current.network_isp,
+        network_isp: resolvedNetworkIsp ?? current.network_isp,
         connection_type: geo.connectionType ?? current.connection_type,
         signal_quality: geo.signalQuality ?? current.signal_quality,
         location_source: geo.locationSource,
@@ -1812,18 +1920,39 @@ export async function syncCurrentUserDeviceSession(params: {
         login_count: nextLoginCount,
         updated_at: nowIso,
       };
+      const extendedUpdatePayload = {
+        ...baseUpdatePayload,
+        device_fingerprint: deviceFingerprint,
+        hardware_fingerprint: hardwareFingerprint,
+        battery_level: battery.batteryLevel,
+        is_charging: battery.isCharging,
+      };
+      // Never overwrite user-entered emergency_imei during automatic session sync
+      const hardwareUpdateFields = {
+        android_id: env.androidId ?? current.android_id ?? null,
+        device_brand: env.brand ?? current.device_brand ?? null,
+        device_model: env.exactModel ?? current.device_model ?? null,
+        android_sdk_int: env.androidSdkInt ?? current.android_sdk_int ?? null,
+        network_operator: env.networkOperator ?? current.network_operator ?? null,
+      };
 
       let { error: updateErr } = await supabase
         .from('user_devices')
         .update({
-          ...baseUpdatePayload,
-          device_fingerprint: deviceFingerprint,
-          hardware_fingerprint: hardwareFingerprint,
-          battery_level: battery.batteryLevel,
-          is_charging: battery.isCharging,
+          ...extendedUpdatePayload,
+          ...hardwareUpdateFields,
         })
         .eq('id', current.id)
         .eq('user_id', userId);
+
+      if (updateErr && isMissingHardwareMetadataColumnError(updateErr)) {
+        const midRetry = await supabase
+          .from('user_devices')
+          .update(extendedUpdatePayload)
+          .eq('id', current.id)
+          .eq('user_id', userId);
+        updateErr = midRetry.error;
+      }
 
       if (
         updateErr &&
@@ -1850,11 +1979,8 @@ export async function syncCurrentUserDeviceSession(params: {
 
       syncedCurrentRecord = {
         ...current,
-        ...baseUpdatePayload,
-        device_fingerprint: deviceFingerprint,
-        hardware_fingerprint: hardwareFingerprint,
-        battery_level: battery.batteryLevel,
-        is_charging: battery.isCharging,
+        ...extendedUpdatePayload,
+        ...hardwareUpdateFields,
       };
     }
 
@@ -2050,3 +2176,358 @@ export function formatRelativeDeviceTime(iso: string | null | undefined): string
   if (diffDays < 30) return `${diffDays}d ago`;
   return new Date(ms).toLocaleDateString();
 }
+
+function isValidLuhnDigits(digits: string): boolean {
+  let sum = 0;
+  let shouldDouble = false;
+  for (let i = digits.length - 1; i >= 0; i -= 1) {
+    let digit = digits.charCodeAt(i) - 48;
+    if (digit < 0 || digit > 9) return false;
+    if (shouldDouble) {
+      digit *= 2;
+      if (digit > 9) digit -= 9;
+    }
+    sum += digit;
+    shouldDouble = !shouldDouble;
+  }
+  return sum % 10 === 0;
+}
+
+export interface EmergencyImeiValidationResult {
+  valid: boolean;
+  normalized: string | null;
+  error?: string;
+  luhnHint?: string;
+}
+
+/**
+ * Validates an optional user-entered IMEI / IMEISV (dial *#06#).
+ * Empty string clears the saved IMEI (`normalized: null`).
+ * Strips spaces, hyphens, and slashes; requires strictly 14-16 digits.
+ */
+export function normalizeAndValidateEmergencyImei(
+  raw: string
+): EmergencyImeiValidationResult {
+  const trimmed = (raw || '').trim();
+  if (!trimmed) {
+    return { valid: true, normalized: null };
+  }
+  const cleaned = trimmed.replace(/[\s\-/]/g, '');
+  if (!/^\d+$/.test(cleaned)) {
+    return {
+      valid: false,
+      normalized: null,
+      error: 'IMEI should contain digits only (dial *#06# to check).',
+    };
+  }
+  if (cleaned.length < 14 || cleaned.length > 16) {
+    return {
+      valid: false,
+      normalized: null,
+      error: 'Please enter a valid 14 to 16 digit IMEI (usually 15 digits).',
+    };
+  }
+  if (/^(\d)\1+$/.test(cleaned)) {
+    return {
+      valid: false,
+      normalized: null,
+      error: 'Please enter a real device IMEI number (dial *#06#).',
+    };
+  }
+  const luhnHint =
+    cleaned.length === 15 && !isValidLuhnDigits(cleaned)
+      ? 'Saved, though please double-check the digits via *#06#.'
+      : undefined;
+  return { valid: true, normalized: cleaned, luhnHint };
+}
+
+/**
+ * Masks an IMEI for shoulder-surfing safety, keeping only the last 4 digits visible.
+ */
+export function formatMaskedImei(imei: string | null | undefined): string {
+  const clean = (imei || '').replace(/\D/g, '');
+  if (!clean) return 'Not entered';
+  if (clean.length <= 4) return clean;
+  return `${'•'.repeat(clean.length - 4)}${clean.slice(-4)}`;
+}
+
+export interface CurrentDeviceVaultSnapshot {
+  deviceRowId: string | null;
+  brand: string | null;
+  model: string | null;
+  displayLabel: string;
+  os: string;
+  browser: string;
+  androidId: string | null;
+  networkOperator: string | null;
+  emergencyImei: string | null;
+  emergencyImeiUpdatedAt: string | null;
+  needsSqlMigration: boolean;
+}
+
+/**
+ * Loads the current member's own hardware summary and optional saved Emergency IMEI.
+ * Strictly queries `auth.uid() = user_id` under `public.user_devices` RLS.
+ */
+export async function loadCurrentDeviceEmergencyImei(
+  userId: string
+): Promise<CurrentDeviceVaultSnapshot> {
+  const env = await detectDeviceEnvironmentAsync();
+  const fallbackLabel =
+    combineBrandAndModel(env.brand, env.exactModel) ||
+    env.model ||
+    env.baseType;
+
+  const baseSnapshot: CurrentDeviceVaultSnapshot = {
+    deviceRowId: null,
+    brand: env.brand ?? null,
+    model: env.exactModel ?? env.model ?? null,
+    displayLabel: fallbackLabel,
+    os: env.os,
+    browser: env.browser,
+    androidId: env.androidId ?? null,
+    networkOperator: env.networkOperator ?? null,
+    emergencyImei: null,
+    emergencyImeiUpdatedAt: null,
+    needsSqlMigration: false,
+  };
+
+  if (!userId) return baseSnapshot;
+
+  try {
+    const deviceId = getOrCreateBrowserDeviceId();
+    const { data, error } = await supabase
+      .from('user_devices')
+      .select(
+        'id, device_id, device_type, os, browser, user_agent, android_id, device_brand, device_model, network_operator, emergency_imei, emergency_imei_updated_at'
+      )
+      .eq('user_id', userId)
+      .order('last_active_at', { ascending: false })
+      .limit(10);
+
+    if (error) {
+      if (isMissingHardwareMetadataColumnError(error)) {
+        return { ...baseSnapshot, needsSqlMigration: true };
+      }
+      return baseSnapshot;
+    }
+
+    const rows = (data || []) as Partial<UserDeviceRecord>[];
+    const currentRow =
+      rows.find((r) => r.device_id === deviceId) ||
+      (env.androidId
+        ? rows.find(
+            (r) =>
+              r.android_id &&
+              r.android_id.toLowerCase() === env.androidId!.toLowerCase()
+          )
+        : undefined) ||
+      rows[0] ||
+      null;
+
+    if (!currentRow) return baseSnapshot;
+
+    const brand = env.brand || currentRow.device_brand || null;
+    const model = env.exactModel || currentRow.device_model || env.model || null;
+    const displayLabel =
+      combineBrandAndModel(brand, model) ||
+      resolveDeviceDisplayInfo({
+        device_type: currentRow.device_type || env.deviceType,
+        user_agent: currentRow.user_agent ?? env.userAgent,
+        device_brand: brand,
+        device_model: model,
+      }).listLabel;
+
+    return {
+      deviceRowId: currentRow.id || null,
+      brand,
+      model,
+      displayLabel,
+      os: env.os || currentRow.os || 'Unknown',
+      browser: env.browser || currentRow.browser || 'Unknown',
+      androidId: env.androidId || currentRow.android_id || null,
+      networkOperator:
+        env.networkOperator || currentRow.network_operator || null,
+      emergencyImei: currentRow.emergency_imei || null,
+      emergencyImeiUpdatedAt: currentRow.emergency_imei_updated_at || null,
+      needsSqlMigration: false,
+    };
+  } catch {
+    return baseSnapshot;
+  }
+}
+
+/**
+ * Saves or clears the optional Emergency IMEI on the current user's own device row.
+ * Never caches raw IMEI in localStorage or writes it to public.profiles.
+ */
+export async function saveCurrentDeviceEmergencyImei(
+  userId: string,
+  rawImei: string
+): Promise<{
+  ok: boolean;
+  savedImei: string | null;
+  updatedAt: string | null;
+  luhnHint?: string;
+  needsSql?: boolean;
+  error?: string;
+}> {
+  if (!userId) {
+    return {
+      ok: false,
+      savedImei: null,
+      updatedAt: null,
+      error: 'Please sign in first to save your device IMEI.',
+    };
+  }
+
+  const validation = normalizeAndValidateEmergencyImei(rawImei);
+  if (!validation.valid) {
+    return {
+      ok: false,
+      savedImei: null,
+      updatedAt: null,
+      error: validation.error,
+    };
+  }
+
+  const deviceId = getOrCreateBrowserDeviceId();
+  const nowIso = new Date().toISOString();
+  const nextUpdatedAt = validation.normalized ? nowIso : null;
+
+  try {
+    const { data: existingRows, error: fetchErr } = await supabase
+      .from('user_devices')
+      .select('id, device_id')
+      .eq('user_id', userId)
+      .eq('device_id', deviceId)
+      .limit(1);
+
+    if (fetchErr) {
+      if (isSchemaMissingError(fetchErr) || fetchErr.code === '42P01') {
+        return {
+          ok: false,
+          savedImei: null,
+          updatedAt: null,
+          needsSql: true,
+          error:
+            'Device audit table is not set up yet. Please ask the Super Admin to run the updated Device Audit SQL.',
+        };
+      }
+      return {
+        ok: false,
+        savedImei: null,
+        updatedAt: null,
+        error: 'Could not reach server. Please try again.',
+      };
+    }
+
+    const env = await detectDeviceEnvironmentAsync();
+    const existingId = (existingRows?.[0] as { id?: string } | undefined)?.id;
+
+    if (existingId) {
+      const { error: updateErr } = await supabase
+        .from('user_devices')
+        .update({
+          emergency_imei: validation.normalized,
+          emergency_imei_updated_at: nextUpdatedAt,
+          ...(env.androidId ? { android_id: env.androidId } : {}),
+          ...(env.brand ? { device_brand: env.brand } : {}),
+          ...(env.exactModel ? { device_model: env.exactModel } : {}),
+          ...(env.androidSdkInt ? { android_sdk_int: env.androidSdkInt } : {}),
+          ...(env.networkOperator
+            ? { network_operator: env.networkOperator }
+            : {}),
+          updated_at: nowIso,
+        })
+        .eq('id', existingId)
+        .eq('user_id', userId);
+
+      if (updateErr) {
+        if (isMissingHardwareMetadataColumnError(updateErr)) {
+          return {
+            ok: false,
+            savedImei: null,
+            updatedAt: null,
+            needsSql: true,
+            error:
+              'Database update required. Ask the Super Admin to run the latest Device Audit SQL in the Admin Dashboard.',
+          };
+        }
+        return {
+          ok: false,
+          savedImei: null,
+          updatedAt: null,
+          error: 'Could not save IMEI right now. Please try again.',
+        };
+      }
+
+      return {
+        ok: true,
+        savedImei: validation.normalized,
+        updatedAt: nextUpdatedAt,
+        luhnHint: validation.luhnHint,
+      };
+    }
+
+    // Create current device row if it has not been synced yet
+    const { error: insertErr } = await supabase.from('user_devices').insert({
+      user_id: userId,
+      device_id: deviceId,
+      device_type: env.deviceType,
+      os: env.os,
+      browser: env.browser,
+      user_agent: env.userAgent,
+      android_id: env.androidId ?? null,
+      device_brand: env.brand ?? null,
+      device_model: env.exactModel ?? null,
+      android_sdk_int: env.androidSdkInt ?? null,
+      network_operator: env.networkOperator ?? null,
+      emergency_imei: validation.normalized,
+      emergency_imei_updated_at: nextUpdatedAt,
+      first_seen_at: nowIso,
+      last_active_at: nowIso,
+      login_count: 1,
+      is_trusted: false,
+      is_blocked: false,
+      updated_at: nowIso,
+    });
+
+    if (insertErr) {
+      if (
+        isMissingHardwareMetadataColumnError(insertErr) ||
+        isSchemaMissingError(insertErr)
+      ) {
+        return {
+          ok: false,
+          savedImei: null,
+          updatedAt: null,
+          needsSql: true,
+          error:
+            'Database update required. Ask the Super Admin to run the latest Device Audit SQL in the Admin Dashboard.',
+        };
+      }
+      return {
+        ok: false,
+        savedImei: null,
+        updatedAt: null,
+        error: 'Could not save IMEI right now. Please try again.',
+      };
+    }
+
+    return {
+      ok: true,
+      savedImei: validation.normalized,
+      updatedAt: nextUpdatedAt,
+      luhnHint: validation.luhnHint,
+    };
+  } catch {
+    return {
+      ok: false,
+      savedImei: null,
+      updatedAt: null,
+      error: 'Could not save IMEI right now. Please try again.',
+    };
+  }
+}
+

@@ -168,14 +168,18 @@ export async function consumeAndUploadPendingSignupAvatar(
 
 export const CHAT_MEDIA_TTL_DAYS = 30;
 
+export const AVATAR_MAX_DIMENSION_PX = 256;
+export const AVATAR_MAX_BYTES = 80 * 1024;
+
 export async function compressAvatarFile(
   file: File
 ): Promise<CompressedImageResult> {
   return compressImageForUpload(file, {
-    maxDimension: 1080,
-    targetMaxBytes: 150 * 1024,
-    minQuality: 0.52,
+    maxDimension: AVATAR_MAX_DIMENSION_PX,
+    targetMaxBytes: AVATAR_MAX_BYTES,
+    minQuality: 0.34,
     squareCrop: true,
+    strictMaxBytes: true,
   });
 }
 
@@ -265,7 +269,35 @@ export async function uploadAvatarToSupabase(
   fileOrBlob: File | Blob,
   options?: UploadAvatarOptions
 ): Promise<string> {
-  const isWebp = fileOrBlob.type === 'image/webp';
+  if (!fileOrBlob || fileOrBlob.size <= 0) {
+    throw new Error('Please choose a valid profile photo before uploading.');
+  }
+  if (fileOrBlob.type && !fileOrBlob.type.toLowerCase().startsWith('image/')) {
+    throw new Error('Only JPEG, PNG, or WebP images are allowed for profile photos.');
+  }
+
+  let uploadBlob: Blob = fileOrBlob;
+  const isPreferredFormat =
+    uploadBlob.type === 'image/webp' || uploadBlob.type === 'image/jpeg';
+
+  if (uploadBlob.size > AVATAR_MAX_BYTES || !isPreferredFormat) {
+    const fileForCompression =
+      uploadBlob instanceof File
+        ? uploadBlob
+        : new File([uploadBlob], 'avatar.jpg', {
+            type: uploadBlob.type || 'image/jpeg',
+          });
+    const recompressed = await compressAvatarFile(fileForCompression);
+    uploadBlob = recompressed.blob;
+  }
+
+  if (uploadBlob.size > AVATAR_MAX_BYTES) {
+    throw new Error(
+      `Profile photo must be ${Math.round(AVATAR_MAX_BYTES / 1024)} KB or smaller (max ${AVATAR_MAX_DIMENSION_PX}×${AVATAR_MAX_DIMENSION_PX}px).`
+    );
+  }
+
+  const isWebp = uploadBlob.type === 'image/webp';
   const ext = isWebp ? 'webp' : 'jpg';
   const contentType = isWebp ? 'image/webp' : 'image/jpeg';
   const fileName = `avatar-${Date.now()}.${ext}`;
@@ -273,7 +305,7 @@ export async function uploadAvatarToSupabase(
 
   const { error: uploadErr } = await supabase.storage
     .from('avatars')
-    .upload(path, fileOrBlob, {
+    .upload(path, uploadBlob, {
       contentType,
       cacheControl: '86400',
     });

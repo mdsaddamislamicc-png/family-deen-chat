@@ -5,10 +5,14 @@ import {
   searchSurahCatalog,
 } from './quranCatalog';
 import {
+  fetchSurahWithHindi,
   searchOfflineQuranKeyword,
   searchQuranHindiKeyword,
 } from './quranService';
-import { buildBackendApiUrl } from './capacitorBridge';
+import {
+  buildBackendApiUrl,
+  isNativeCapacitorPlatform,
+} from './capacitorBridge';
 import { supabase } from './supabase';
 
 export type AiAssistantMode = 'deen' | 'general';
@@ -247,6 +251,75 @@ function extractSearchKeywords(query: string): string[] {
   return unique;
 }
 
+const HINGLISH_TO_DEVANAGARI_TERMS: Record<string, string> = {
+  namaz: 'नमाज़',
+  salah: 'नमाज़',
+  salat: 'नमाज़',
+  roza: 'रोज़ा',
+  ramzan: 'रमज़ान',
+  ramadan: 'रमज़ान',
+  zakat: 'ज़कात',
+  zakaat: 'ज़कात',
+  sabr: 'सब्र',
+  patience: 'धैर्य',
+  shukr: 'शुक्र',
+  dua: 'दुआ',
+  duayein: 'दुआ',
+  wazu: 'वज़ू',
+  wudu: 'वज़ू',
+  ghusl: 'ग़ुस्ल',
+  jannat: 'जन्नत',
+  jahannam: 'जहन्नम',
+  tauba: 'तौबा',
+  tawbah: 'तौबा',
+  sadqa: 'सदक़ा',
+  sadaqah: 'सदक़ा',
+  khairat: 'दान',
+  niyat: 'नियत',
+  ikhlas: 'इख्लास',
+  jummah: 'जुम्मा',
+  jumma: 'जुम्मा',
+  hajj: 'हज',
+  umrah: 'उमरा',
+  walidain: 'माता-पिता',
+  parents: 'माता-पिता',
+  rehmat: 'दया',
+  rahmat: 'दया',
+  maghfirat: 'क्षमा',
+  rizq: 'रोज़ी',
+  barkat: 'बरकत',
+  iman: 'ईमान',
+  imaan: 'ईमान',
+  taqwa: 'तक़वा',
+  nikah: 'निकाह',
+  tahajjud: 'तहज्जुद',
+  kursi: 'कुर्सी',
+  allah: 'अल्लाह',
+  rasool: 'रसूल',
+  nabi: 'नबी',
+  quran: 'क़ुरआन',
+};
+
+function expandDeenSearchTerms(keywords: string[], fallbackQuery: string): string[] {
+  const base = keywords.length > 0 ? keywords : [fallbackQuery];
+  const expanded: string[] = [];
+  const seen = new Set<string>();
+  const add = (term: string) => {
+    const clean = term.trim();
+    if (!clean) return;
+    const key = clean.toLowerCase();
+    if (seen.has(key)) return;
+    seen.add(key);
+    expanded.push(clean);
+  };
+  for (const term of base) {
+    add(term);
+    const mapped = HINGLISH_TO_DEVANAGARI_TERMS[term.toLowerCase()];
+    if (mapped) add(mapped);
+  }
+  return expanded.slice(0, 6);
+}
+
 export async function gatherDeenContextSnippets(
   query: string
 ): Promise<AiContextSnippet[]> {
@@ -262,6 +335,8 @@ export async function gatherDeenContextSnippets(
     snippets.push(item);
   };
 
+  let explicitSurahAyah: { surahNumber: number; ayahNumber: number } | null = null;
+
   // 1. Check explicit Surah:Ayah or Surah/QuickJump catalog matches
   const colonMatch = trimmed.match(/\b(\d{1,3})\s*[:./]\s*(\d{1,3})\b/);
   if (colonMatch) {
@@ -269,6 +344,7 @@ export async function gatherDeenContextSnippets(
     const ayahNum = Number(colonMatch[2]);
     const meta = getSurahMetaByNumber(surahNum);
     if (meta && ayahNum >= 1 && ayahNum <= meta.numberOfAyahs) {
+      explicitSurahAyah = { surahNumber: meta.number, ayahNumber: ayahNum };
       pushUnique({
         sourceType: 'catalog',
         reference: `Surah ${meta.englishName} (${meta.hindiName}) ${meta.number}:${ayahNum}`,
@@ -278,7 +354,14 @@ export async function gatherDeenContextSnippets(
     }
   }
 
-  for (const jump of searchQuickJumps(trimmed).slice(0, 3)) {
+  const matchedJumps = searchQuickJumps(trimmed).slice(0, 3);
+  for (const jump of matchedJumps) {
+    if (!explicitSurahAyah && jump.surahNumber && jump.ayahNumber) {
+      explicitSurahAyah = {
+        surahNumber: jump.surahNumber,
+        ayahNumber: jump.ayahNumber,
+      };
+    }
     pushUnique({
       sourceType: 'catalog',
       reference: `Surah ${jump.surahNumber}:${jump.ayahNumber}`,
@@ -300,20 +383,57 @@ export async function gatherDeenContextSnippets(
     if (snippets.length >= 4) break;
   }
 
-  // 2. Search locally cached IndexedDB Hadiths + offline Quran Surahs in parallel
-  const searchTerms = keywords.length > 0 ? keywords : [trimmed];
-  const [hadithResultLists, offlineQuranLists] = await Promise.all([
+  // 1b. If an exact Surah:Ayah or QuickJump matched (e.g. 2:255 / Ayatul Kursi), pull real Ayah text from cache/alquran.cloud
+  const exactAyahPromise = explicitSurahAyah
+    ? Promise.race([
+        fetchSurahWithHindi(explicitSurahAyah.surahNumber)
+          .then((surah) => {
+            const target = surah.ayahs.find(
+              (a) => a.numberInSurah === explicitSurahAyah!.ayahNumber
+            );
+            if (!target) return null;
+            return {
+              surah,
+              ayah: target,
+            };
+          })
+          .catch(() => null),
+        new Promise<null>((resolve) =>
+          globalThis.setTimeout(() => resolve(null), 3500)
+        ),
+      ])
+    : Promise.resolve(null);
+
+  // 2. Search locally cached IndexedDB Hadiths + offline Quran Surahs (including Hinglish->Devanagari terms) in parallel
+  const searchTerms = expandDeenSearchTerms(keywords, trimmed);
+  const [exactAyahMatch, hadithResultLists, offlineQuranLists] = await Promise.all([
+    exactAyahPromise,
     Promise.all(
-      searchTerms.slice(0, 3).map((term) =>
+      searchTerms.slice(0, 4).map((term) =>
         searchOfflineHadithKeyword(term).catch(() => [])
       )
     ),
     Promise.all(
-      searchTerms.slice(0, 3).map((term) =>
+      searchTerms.slice(0, 4).map((term) =>
         searchOfflineQuranKeyword(term).catch(() => [])
       )
     ),
   ]);
+
+  if (exactAyahMatch) {
+    const combinedText = [
+      exactAyahMatch.ayah.arabicText,
+      exactAyahMatch.ayah.hindiText,
+    ]
+      .filter(Boolean)
+      .join(' — ');
+    pushUnique({
+      sourceType: 'quran',
+      reference: `Surah ${exactAyahMatch.surah.meta.englishName} ${exactAyahMatch.surah.meta.number}:${exactAyahMatch.ayah.numberInSurah}`,
+      title: `${exactAyahMatch.surah.meta.hindiName} · Exact Ayah`,
+      text: combinedText.slice(0, 520),
+    });
+  }
 
   for (const hitList of offlineQuranLists) {
     for (const hit of hitList.slice(0, 4)) {
@@ -337,14 +457,17 @@ export async function gatherDeenContextSnippets(
     }
   }
 
-  // 3. Optional online Quran Hindi keyword fallback if local Quran matches are scarce
+  // 3. Direct public HTTPS Quran Hindi keyword search (alquran.cloud — works directly on native APK)
   const quranCount = snippets.filter((s) => s.sourceType === 'quran').length;
   const isOnline =
     typeof navigator === 'undefined' ? true : navigator.onLine !== false;
-  if (quranCount < 2 && isOnline && searchTerms[0] && searchTerms[0].length >= 3) {
+  const preferredHindiTerm =
+    searchTerms.find((t) => /[\u0900-\u097F]/.test(t) && t.length >= 2) ||
+    searchTerms.find((t) => t.length >= 3);
+  if (quranCount < 2 && isOnline && preferredHindiTerm) {
     try {
       const onlineHits = await searchQuranHindiKeyword(
-        searchTerms[0],
+        preferredHindiTerm,
         AbortSignal.timeout(4500)
       );
       for (const hit of onlineHits.slice(0, 3)) {
@@ -534,6 +657,429 @@ export async function detectQrOrBarcodesLocally(file: File): Promise<string[]> {
   }
 }
 
+type AiTransportAttemptResult =
+  | { ok: true; data: Partial<SendAiAssistantResult> }
+  | {
+      ok: false;
+      kind: 'not_deployed' | 'network' | 'missing_key' | 'quota' | 'auth' | 'http';
+      status?: number;
+      error: string;
+    };
+
+const AI_EDGE_FN_NAME = 'ai-assistant';
+const AI_EDGE_NOT_FOUND_COOLDOWN_MS = 60_000;
+let aiEdgeUnavailableUntilMs = 0;
+
+function isAbortError(err: unknown, signal?: AbortSignal): boolean {
+  if (signal?.aborted) return true;
+  if (err instanceof DOMException && err.name === 'AbortError') return true;
+  if (err instanceof Error && err.name === 'AbortError') return true;
+  return false;
+}
+
+function isRawNetworkErrorMessage(msg: string): boolean {
+  return /failed to fetch|load failed|networkerror|network request failed|unable to send a request to the edge function/i.test(
+    msg
+  );
+}
+
+async function callHostedAiAssistantApi(params: {
+  url: string;
+  accessToken: string;
+  body: Record<string, unknown>;
+  timeoutMs: number;
+  signal?: AbortSignal;
+}): Promise<AiTransportAttemptResult> {
+  const controller = new AbortController();
+  const onExternalAbort = () => controller.abort();
+  params.signal?.addEventListener('abort', onExternalAbort, { once: true });
+  const timer = globalThis.setTimeout(() => controller.abort(), params.timeoutMs);
+
+  try {
+    const resp = await fetch(params.url, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${params.accessToken}`,
+      },
+      body: JSON.stringify(params.body),
+      signal: controller.signal,
+    });
+
+    const contentType = (resp.headers.get('content-type') || '').toLowerCase();
+    if (!contentType.includes('application/json')) {
+      return {
+        ok: false,
+        kind: 'network',
+        status: resp.status,
+        error: 'Hosted AI endpoint returned a non-JSON response.',
+      };
+    }
+
+    const json = (await resp.json().catch(() => ({}))) as Partial<SendAiAssistantResult> & {
+      error?: string;
+    };
+
+    if (!resp.ok) {
+      if (resp.status === 401) {
+        return {
+          ok: false,
+          kind: 'auth',
+          status: 401,
+          error: json.error || 'Session expired. Please sign in again.',
+        };
+      }
+      if (resp.status === 429 || json.fallbackReason === 'quota_exhausted') {
+        return {
+          ok: false,
+          kind: 'quota',
+          status: 429,
+          error:
+            json.error ||
+            'Abhi AI service par temporary quota limit hai. Thodi der baad dubara koshish karein.',
+        };
+      }
+      if (json.fallbackReason === 'missing_api_key') {
+        return {
+          ok: false,
+          kind: 'missing_key',
+          status: resp.status,
+          error: json.error || 'AI service API key is not configured on the server.',
+        };
+      }
+      if (resp.status === 404) {
+        return {
+          ok: false,
+          kind: 'not_deployed',
+          status: 404,
+          error: json.error || 'AI backend route not found.',
+        };
+      }
+      return {
+        ok: false,
+        kind: 'http',
+        status: resp.status,
+        error: json.error || `AI request failed (${resp.status}).`,
+      };
+    }
+
+    return { ok: true, data: json };
+  } catch (err) {
+    if (params.signal?.aborted) {
+      throw err;
+    }
+    const msg = err instanceof Error ? err.message : 'Network request failed.';
+    return {
+      ok: false,
+      kind: 'network',
+      error: isAbortError(err) ? 'AI request timed out.' : msg,
+    };
+  } finally {
+    globalThis.clearTimeout(timer);
+    params.signal?.removeEventListener('abort', onExternalAbort);
+  }
+}
+
+async function callSupabaseAiAssistantEdgeFunction(params: {
+  accessToken: string;
+  body: Record<string, unknown>;
+  timeoutMs: number;
+  signal?: AbortSignal;
+  bypassCooldown?: boolean;
+}): Promise<AiTransportAttemptResult> {
+  if (!params.bypassCooldown && Date.now() < aiEdgeUnavailableUntilMs) {
+    return {
+      ok: false,
+      kind: 'not_deployed',
+      status: 404,
+      error: 'Supabase Edge Function "ai-assistant" is not deployed yet.',
+    };
+  }
+
+  let abortReject: ((reason?: unknown) => void) | null = null;
+  const abortPromise = new Promise<never>((_, reject) => {
+    abortReject = reject;
+    if (params.signal?.aborted) {
+      reject(new DOMException('Aborted', 'AbortError'));
+    }
+  });
+  const onExternalAbort = () =>
+    abortReject?.(new DOMException('Aborted', 'AbortError'));
+  params.signal?.addEventListener('abort', onExternalAbort, { once: true });
+
+  let timer: ReturnType<typeof globalThis.setTimeout> | undefined;
+  const timeoutPromise = new Promise<{
+    data: null;
+    error: { message: string; isTimeout: true };
+  }>((resolve) => {
+    timer = globalThis.setTimeout(
+      () =>
+        resolve({
+          data: null,
+          error: {
+            message: 'Supabase Edge Function timed out.',
+            isTimeout: true,
+          },
+        }),
+      params.timeoutMs
+    );
+  });
+
+  try {
+    const invokePromise = supabase.functions.invoke(AI_EDGE_FN_NAME, {
+      body: params.body,
+      headers: {
+        Authorization: `Bearer ${params.accessToken}`,
+      },
+    });
+
+    const raced = await Promise.race([
+      invokePromise,
+      timeoutPromise,
+      abortPromise,
+    ]);
+
+    if (raced.error) {
+      const errObj = raced.error as {
+        message?: string;
+        status?: number;
+        isTimeout?: boolean;
+        context?: Response | { status?: number };
+      };
+      let status = errObj.status;
+      let serverMsg = '';
+      let fallbackReason = '';
+
+      if (errObj.context && typeof (errObj.context as Response).status === 'number') {
+        status = (errObj.context as Response).status;
+        if (typeof (errObj.context as Response).clone === 'function') {
+          try {
+            const parsed = (await (errObj.context as Response)
+              .clone()
+              .json()) as { error?: string; fallbackReason?: string };
+            if (typeof parsed?.error === 'string') serverMsg = parsed.error;
+            if (typeof parsed?.fallbackReason === 'string') {
+              fallbackReason = parsed.fallbackReason;
+            }
+          } catch {
+            // ignore non-JSON error body
+          }
+        }
+      }
+
+      const combinedMsg = serverMsg || String(errObj.message || '');
+      if (status === 401) {
+        return {
+          ok: false,
+          kind: 'auth',
+          status: 401,
+          error: serverMsg || 'Session expired. Please sign in again.',
+        };
+      }
+      if (
+        status === 404 ||
+        /requested function was not found|function not found|\b404\b/i.test(
+          combinedMsg
+        )
+      ) {
+        aiEdgeUnavailableUntilMs = Date.now() + AI_EDGE_NOT_FOUND_COOLDOWN_MS;
+        return {
+          ok: false,
+          kind: 'not_deployed',
+          status: 404,
+          error: 'Supabase Edge Function "ai-assistant" is not deployed yet.',
+        };
+      }
+      if (
+        fallbackReason === 'missing_api_key' ||
+        /GEMINI_API_KEY/i.test(combinedMsg)
+      ) {
+        return {
+          ok: false,
+          kind: 'missing_key',
+          status: status || 503,
+          error:
+            'GEMINI_API_KEY secret is not configured in Supabase Edge Functions.',
+        };
+      }
+      if (status === 429 || fallbackReason === 'quota_exhausted') {
+        return {
+          ok: false,
+          kind: 'quota',
+          status: 429,
+          error:
+            serverMsg ||
+            'Abhi AI service par temporary quota limit hai. Thodi der baad dubara koshish karein.',
+        };
+      }
+      if (errObj.isTimeout || isRawNetworkErrorMessage(combinedMsg)) {
+        return {
+          ok: false,
+          kind: 'network',
+          status,
+          error: errObj.isTimeout
+            ? 'AI Edge Function timed out.'
+            : 'Could not reach Supabase Edge Function.',
+        };
+      }
+      return {
+        ok: false,
+        kind: 'http',
+        status,
+        error: serverMsg || 'AI Edge Function returned an error.',
+      };
+    }
+
+    const data = (raced.data || {}) as Partial<SendAiAssistantResult> & {
+      error?: string;
+    };
+    if (data.error && !data.reply) {
+      return {
+        ok: false,
+        kind:
+          data.fallbackReason === 'missing_api_key'
+            ? 'missing_key'
+            : data.fallbackReason === 'quota_exhausted'
+              ? 'quota'
+              : 'http',
+        error: data.error,
+      };
+    }
+
+    // Clear cooldown on successful call
+    aiEdgeUnavailableUntilMs = 0;
+    return { ok: true, data };
+  } catch (err) {
+    if (params.signal?.aborted || isAbortError(err, params.signal)) {
+      throw err;
+    }
+    return {
+      ok: false,
+      kind: 'network',
+      error: 'Could not reach Supabase Edge Function.',
+    };
+  } finally {
+    if (timer !== undefined) globalThis.clearTimeout(timer);
+    params.signal?.removeEventListener('abort', onExternalAbort);
+  }
+}
+
+async function dispatchAiAssistantPayload(params: {
+  accessToken: string;
+  body: Record<string, unknown>;
+  timeoutMs: number;
+  signal?: AbortSignal;
+}): Promise<AiTransportAttemptResult> {
+  const hostedUrl = buildBackendApiUrl('/api/ai-assistant');
+  const isNative = isNativeCapacitorPlatform();
+
+  if (isNative) {
+    // Native Android APK: call Supabase Edge Function directly first (zero localhost dependency)
+    const edgeRes = await callSupabaseAiAssistantEdgeFunction({
+      ...params,
+      // Always try again if no hosted fallback is configured
+      bypassCooldown: !hostedUrl,
+    });
+    if (edgeRes.ok || edgeRes.kind === 'auth') {
+      return edgeRes;
+    }
+
+    // Optional fallback to explicitly configured VITE_API_BASE_URL if Edge Function isn't ready
+    if (hostedUrl) {
+      const apiRes = await callHostedAiAssistantApi({
+        url: hostedUrl,
+        ...params,
+      });
+      if (apiRes.ok) {
+        return apiRes;
+      }
+      if (edgeRes.kind === 'missing_key' || edgeRes.kind === 'quota') {
+        return edgeRes;
+      }
+      return apiRes;
+    }
+
+    return edgeRes;
+  }
+
+  // Web / PWA: try Express /api/ai-assistant first, fall back to Supabase Edge Function if unreachable
+  if (hostedUrl) {
+    const apiRes = await callHostedAiAssistantApi({
+      url: hostedUrl,
+      ...params,
+    });
+    if (apiRes.ok || apiRes.kind === 'auth') {
+      return apiRes;
+    }
+    if (
+      apiRes.kind === 'network' ||
+      apiRes.kind === 'not_deployed' ||
+      apiRes.kind === 'missing_key' ||
+      (apiRes.status && apiRes.status >= 500)
+    ) {
+      const edgeRes = await callSupabaseAiAssistantEdgeFunction(params);
+      if (edgeRes.ok) {
+        return edgeRes;
+      }
+      if (apiRes.kind === 'missing_key') return apiRes;
+    }
+    return apiRes;
+  }
+
+  return callSupabaseAiAssistantEdgeFunction({
+    ...params,
+    bypassCooldown: true,
+  });
+}
+
+function buildFriendlyAiUnavailableError(
+  attempt: Extract<AiTransportAttemptResult, { ok: false }>
+): string {
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    return 'Internet connection offline hai. Network on karke dubara koshish karein.';
+  }
+  if (attempt.kind === 'auth') {
+    return 'Aapka session expire ho gaya hai. Kripya dubara sign in karein.';
+  }
+  if (attempt.kind === 'quota') {
+    return attempt.error;
+  }
+  if (attempt.kind === 'missing_key') {
+    return 'Live AI key abhi server / Supabase Edge Function secrets mein set nahi hai. Admin se GEMINI_API_KEY set karne ko kahein.';
+  }
+  if (attempt.kind === 'not_deployed') {
+    return 'Android APK ke liye Supabase Edge Function "ai-assistant" abhi deploy nahi hui hai. Admin ko "supabase functions deploy ai-assistant --no-verify-jwt" run karna hoga.';
+  }
+  if (attempt.kind === 'network') {
+    return 'AI service se abhi connect nahi ho paaya. Internet check karein ya thodi der baad dubara koshish karein.';
+  }
+  return attempt.error && !isRawNetworkErrorMessage(attempt.error)
+    ? attempt.error
+    : 'AI service abhi uplabdh nahi hai. Thodi der baad dubara koshish karein.';
+}
+
+/**
+ * Formats genuine verbatim local Quran / Hadith cache matches when Deen Ilm Assistant
+ * cannot reach live AI (e.g., offline phone or Edge Function not deployed yet).
+ * Never fabricates AI reasoning — shows only authentic matched entries with a clear status note.
+ */
+function buildVerbatimLocalDeenResults(
+  snippets: AiContextSnippet[],
+  reasonMessage: string
+): string | null {
+  const authenticEntries = snippets.filter(
+    (s) => s.sourceType === 'quran' || s.sourceType === 'hadith'
+  );
+  if (authenticEntries.length === 0) {
+    return null;
+  }
+  const lines = authenticEntries.slice(0, 5).map((item, idx) => {
+    const tag = item.sourceType === 'quran' ? 'Al-Quran' : 'Al-Hadith';
+    return `${idx + 1}. **[${tag}] ${item.reference}**\n${item.text}`;
+  });
+  return `**Offline / Direct Quran & Hadith Matches** *(Live AI abhi connect nahi hui)*\n\n${lines.join('\n\n')}\n\n---\n*Note: ${reasonMessage} Tafseeli fiqhi rehnumai ke liye apne qareebi Mufti ya Aalim se rabta karein.*`;
+}
+
 export async function sendAiAssistantMessage(params: {
   mode: AiAssistantMode;
   message: string;
@@ -565,55 +1111,56 @@ export async function sendAiAssistantMessage(params: {
     }));
 
   const hasImage = Boolean(params.imageBase64 && params.imageBase64.trim());
-  const aiApiUrl = buildBackendApiUrl('/api/ai-assistant');
-  if (!aiApiUrl) {
-    throw new Error(
-      'AI Assistant server URL is not configured for this offline APK build.'
-    );
-  }
+  const requestBody: Record<string, unknown> = {
+    mode: params.mode,
+    message: params.message,
+    history: compactHistory,
+    contextSnippets:
+      params.mode === 'deen' ? params.contextSnippets || [] : [],
+    ...(hasImage
+      ? {
+          imageBase64: params.imageBase64,
+          imageMimeType: params.imageMimeType || 'image/jpeg',
+        }
+      : {}),
+    ...(params.decodedQrTexts && params.decodedQrTexts.length > 0
+      ? { decodedQrTexts: params.decodedQrTexts }
+      : {}),
+  };
 
-  const resp = await fetch(aiApiUrl, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Authorization: `Bearer ${accessToken}`,
-    },
-    body: JSON.stringify({
-      mode: params.mode,
-      message: params.message,
-      history: compactHistory,
-      contextSnippets:
-        params.mode === 'deen' ? params.contextSnippets || [] : [],
-      ...(hasImage
-        ? {
-            imageBase64: params.imageBase64,
-            imageMimeType: params.imageMimeType || 'image/jpeg',
-          }
-        : {}),
-      ...(params.decodedQrTexts && params.decodedQrTexts.length > 0
-        ? { decodedQrTexts: params.decodedQrTexts }
-        : {}),
-    }),
-    signal: params.signal ?? AbortSignal.timeout(hasImage ? 35_000 : 25_000),
+  const attempt = await dispatchAiAssistantPayload({
+    accessToken,
+    body: requestBody,
+    timeoutMs: hasImage ? 35_000 : 25_000,
+    signal: params.signal,
   });
 
-  const contentType = resp.headers.get('content-type') || '';
-  if (!contentType.includes('application/json')) {
-    throw new Error(
-      'AI Assistant backend is unreachable right now. Please try again later.'
-    );
+  if (!attempt.ok) {
+    const friendlyReason = buildFriendlyAiUnavailableError(attempt);
+    if (
+      params.mode === 'deen' &&
+      !hasImage &&
+      attempt.kind !== 'auth' &&
+      params.contextSnippets &&
+      params.contextSnippets.length > 0
+    ) {
+      const localCard = buildVerbatimLocalDeenResults(
+        params.contextSnippets,
+        friendlyReason
+      );
+      if (localCard) {
+        return {
+          reply: localCard,
+          model: 'local-cache',
+          quotaFallback: true,
+          fallbackReason: attempt.kind,
+        };
+      }
+    }
+    throw new Error(friendlyReason);
   }
 
-  if (!resp.ok) {
-    const errPayload = (await resp.json().catch(() => ({}))) as {
-      error?: string;
-    };
-    throw new Error(
-      errPayload.error || `AI request failed (${resp.status}). Please try again.`
-    );
-  }
-
-  const json = (await resp.json()) as Partial<SendAiAssistantResult>;
+  const json = attempt.data;
   return {
     reply:
       typeof json.reply === 'string' && json.reply.trim()
@@ -669,43 +1216,21 @@ export async function translateAiReplyToHindiDevanagari(params: {
     throw new Error('Please sign in to translate AI replies.');
   }
 
-  const aiTranslateUrl = buildBackendApiUrl('/api/ai-assistant');
-  if (!aiTranslateUrl) {
-    throw new Error(
-      'Hindi translation server is not configured for this offline APK build.'
-    );
-  }
-
-  const resp = await fetch(aiTranslateUrl, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Authorization: `Bearer ${accessToken}`,
-    },
-    body: JSON.stringify({
+  const attempt = await dispatchAiAssistantPayload({
+    accessToken,
+    body: {
       action: 'translate_hi',
       textToTranslate: cleanText,
-    }),
-    signal: params.signal ?? AbortSignal.timeout(25_000),
+    },
+    timeoutMs: 25_000,
+    signal: params.signal,
   });
 
-  const contentType = resp.headers.get('content-type') || '';
-  if (!contentType.includes('application/json')) {
-    throw new Error(
-      'Hindi translation service is unreachable right now. Please try again later.'
-    );
+  if (!attempt.ok) {
+    throw new Error(buildFriendlyAiUnavailableError(attempt));
   }
 
-  if (!resp.ok) {
-    const errPayload = (await resp.json().catch(() => ({}))) as {
-      error?: string;
-    };
-    throw new Error(
-      errPayload.error || `Translation failed (${resp.status}). Please try again.`
-    );
-  }
-
-  const json = (await resp.json()) as Partial<SendAiAssistantResult>;
+  const json = attempt.data;
   const translated = typeof json.reply === 'string' ? json.reply.trim() : '';
 
   if (json.quotaFallback || !translated || !/[\u0900-\u097F]/.test(translated)) {

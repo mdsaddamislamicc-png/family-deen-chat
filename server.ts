@@ -19,7 +19,8 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const EXPLICIT_CONFIDENCE_THRESHOLD = 0.82;
-const PER_MODEL_MODERATION_TIMEOUT_MS = 8000;
+// Gemini API enforces a minimum server-side RPC deadline of 10s (10_000 ms).
+const PER_MODEL_MODERATION_TIMEOUT_MS = 12_000;
 
 const MODERATION_FEEDBACK_FILE = path.join(
   __dirname,
@@ -2552,7 +2553,7 @@ async function resolveAvailableFlashModerationModels(
     const pager = await ai.models.list({
       config: {
         httpOptions: {
-          timeout: MODEL_LIST_TIMEOUT_MS,
+          timeout: Math.max(10_000, MODEL_LIST_TIMEOUT_MS),
           retryOptions: { attempts: 1 },
         },
         abortSignal: listController.signal,

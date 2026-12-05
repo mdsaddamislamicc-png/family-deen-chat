@@ -8,7 +8,7 @@
 // keeping GEMINI_API_KEY strictly on the server (never inside the APK bundle).
 
 const EXPLICIT_CONFIDENCE_THRESHOLD = 0.82;
-const PER_MODEL_TIMEOUT_MS = 8000;
+const PER_MODEL_TIMEOUT_MS = 12_000;
 const MAX_BASE64_BYTES = 4 * 1024 * 1024;
 const MAX_REMOTE_IMAGE_BYTES = 4 * 1024 * 1024;
 

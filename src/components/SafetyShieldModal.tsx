@@ -78,6 +78,7 @@ import {
 } from '../lib/chatBackup';
 import { ChatWallpaperId, getChatTheme } from '../lib/chatThemes';
 import { useBackHandler } from '../lib/backNavigation';
+import { saveAndNotifyDownload } from '../lib/unifiedDownload';
 import {
   isNativeAndroidApk,
   isNativeTtsAvailable,
@@ -85,6 +86,12 @@ import {
   speakNativeTts,
   stopNativeTts,
 } from '../lib/capacitorBridge';
+import {
+  CurrentDeviceVaultSnapshot,
+  formatMaskedImei,
+  loadCurrentDeviceEmergencyImei,
+  saveCurrentDeviceEmergencyImei,
+} from '../lib/deviceTelemetry';
 import { Avatar } from './Avatar';
 import { VerificationVideoPlayer } from './VerificationVideoPlayer';
 
@@ -248,6 +255,16 @@ export const SafetyShieldModal: React.FC<SafetyShieldModalProps> = ({
   const [changePasswordSuccess, setChangePasswordSuccess] = useState<
     string | null
   >(null);
+  // Device Info & Optional Emergency IMEI Vault (member's own device only)
+  const [deviceVaultOpen, setDeviceVaultOpen] = useState(false);
+  const [deviceVaultLoading, setDeviceVaultLoading] = useState(false);
+  const [deviceVaultInfo, setDeviceVaultInfo] =
+    useState<CurrentDeviceVaultSnapshot | null>(null);
+  const [imeiDraft, setImeiDraft] = useState('');
+  const [showSavedImei, setShowSavedImei] = useState(false);
+  const [savingImei, setSavingImei] = useState(false);
+  const [imeiError, setImeiError] = useState<string | null>(null);
+  const [imeiFeedback, setImeiFeedback] = useState<string | null>(null);
   const [showDeleteAccountConfirm, setShowDeleteAccountConfirm] =
     useState(false);
   const [deleteConsentChecked, setDeleteConsentChecked] = useState(false);
@@ -391,6 +408,33 @@ export const SafetyShieldModal: React.FC<SafetyShieldModalProps> = ({
       setBackupProgressLabel(null);
     }
   }, [isOpen, currentUser, initialEditProfile, onUpdateProfile]);
+
+  useEffect(() => {
+    if (!isOpen || !currentUser?.id) return;
+    let cancelled = false;
+    setDeviceVaultLoading(true);
+    void loadCurrentDeviceEmergencyImei(currentUser.id)
+      .then((snapshot) => {
+        if (cancelled) return;
+        setDeviceVaultInfo(snapshot);
+        setImeiDraft('');
+      })
+      .finally(() => {
+        if (!cancelled) setDeviceVaultLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [isOpen, currentUser?.id]);
+
+  useEffect(() => {
+    if (!isOpen) {
+      setShowSavedImei(false);
+      setImeiDraft('');
+      setImeiError(null);
+      setImeiFeedback(null);
+    }
+  }, [isOpen]);
 
   useEffect(() => {
     if (!isOpen || !currentUser?.id) return;
@@ -638,16 +682,18 @@ export const SafetyShieldModal: React.FC<SafetyShieldModalProps> = ({
         : mime.includes('png')
           ? 'png'
           : 'jpg';
-      const objectUrl = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = objectUrl;
-      a.download = `family-deen-profile-photo.${ext}`;
-      a.rel = 'noopener noreferrer';
-      document.body.appendChild(a);
-      a.click();
-      document.body.removeChild(a);
-      window.setTimeout(() => URL.revokeObjectURL(objectUrl), 1500);
-      onNotifyToast?.('Profile photo downloaded.');
+      const res = await saveAndNotifyDownload({
+        blob,
+        fileName: `family-deen-profile-photo.${ext}`,
+        mimeType: blob.type || 'image/jpeg',
+        category: 'photo',
+        titleOverride: isNativeAndroidApk()
+          ? 'Photo saved to Gallery'
+          : 'Profile photo saved',
+      });
+      if (!res.ok) {
+        onNotifyToast?.(res.error || 'Could not save profile photo.');
+      }
     } catch {
       const a = document.createElement('a');
       a.href = photoUrl;
@@ -1307,7 +1353,7 @@ export const SafetyShieldModal: React.FC<SafetyShieldModalProps> = ({
                           ? editAvatarMeta
                           : editAvatarBlob
                             ? 'New compressed photo ready to save.'
-                            : 'Auto-compressed to crisp WebP/JPEG (≤1080px).'}
+                            : 'Auto-compressed to crisp WebP/JPEG (max 256×256px, ≤80 KB).'}
                       </p>
                       <input
                         ref={cameraInputRef}
@@ -1685,6 +1731,335 @@ export const SafetyShieldModal: React.FC<SafetyShieldModalProps> = ({
                       </button>
                     </div>
                   </form>
+                )}
+              </div>
+
+              {/* Collapsible Device Info & Optional Emergency IMEI Vault */}
+              <div
+                className={`rounded-2xl border ${activeTheme.floatingBorderClass} ${activeTheme.dropdownHeaderBgClass} p-3.5 space-y-3`}
+              >
+                <div className="flex items-center justify-between gap-2.5">
+                  <div className="flex items-center gap-2.5 min-w-0">
+                    <div
+                      className={`w-8 h-8 rounded-xl border ${activeTheme.accentPillClass} flex items-center justify-center shrink-0`}
+                    >
+                      <Smartphone className="w-4 h-4" />
+                    </div>
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-1.5 min-w-0">
+                        <h3
+                          className={`text-xs sm:text-sm font-semibold ${activeTheme.sidebarPrimaryTextClass} truncate`}
+                        >
+                          Device Info &amp; IMEI Vault
+                        </h3>
+                        {deviceVaultInfo?.emergencyImei && (
+                          <span className="px-1.5 py-0.5 rounded-md text-[10px] font-semibold bg-emerald-100 text-emerald-800 shrink-0">
+                            Saved
+                          </span>
+                        )}
+                      </div>
+                      <p
+                        className={`text-[11px] ${activeTheme.sidebarMutedTextClass} truncate`}
+                      >
+                        {deviceVaultInfo
+                          ? `${deviceVaultInfo.displayLabel} · ${deviceVaultInfo.os}`
+                          : 'Optional emergency IMEI backup'}
+                      </p>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    aria-expanded={deviceVaultOpen}
+                    onClick={() => {
+                      setDeviceVaultOpen((prev) => !prev);
+                      setImeiError(null);
+                      if (!deviceVaultOpen) {
+                        setImeiFeedback(null);
+                        setShowSavedImei(false);
+                      }
+                    }}
+                    className={`min-h-[38px] px-3 py-1.5 rounded-xl border ${activeTheme.floatingBorderClass} ${activeTheme.floatingSurfaceClass} ${activeTheme.floatingHoverClass} text-xs font-semibold ${activeTheme.headerAccentTextClass} shrink-0 transition-colors`}
+                  >
+                    {deviceVaultOpen ? 'Close' : 'Device Info'}
+                  </button>
+                </div>
+
+                {imeiFeedback && !deviceVaultOpen && (
+                  <div
+                    role="status"
+                    className={`rounded-xl border px-3 py-2 text-xs font-medium flex items-center gap-2 ${activeTheme.accentPillClass}`}
+                  >
+                    <CheckCircle2 className="w-4 h-4 shrink-0" />
+                    <span>{imeiFeedback}</span>
+                  </div>
+                )}
+
+                {deviceVaultOpen && (
+                  <div className="space-y-3 pt-1 border-t border-black/5">
+                    {/* Auto-detected hardware summary */}
+                    <div
+                      className={`rounded-xl border ${activeTheme.floatingBorderClass} ${activeTheme.floatingSurfaceClass} p-3 space-y-1.5 text-[11px]`}
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className={activeTheme.sidebarMutedTextClass}>
+                          Device
+                        </span>
+                        <span
+                          className={`font-semibold text-right truncate ${activeTheme.sidebarPrimaryTextClass}`}
+                        >
+                          {deviceVaultLoading
+                            ? 'Detecting...'
+                            : deviceVaultInfo?.displayLabel || 'Unknown'}
+                        </span>
+                      </div>
+                      <div className="flex items-center justify-between gap-2">
+                        <span className={activeTheme.sidebarMutedTextClass}>
+                          OS Version
+                        </span>
+                        <span
+                          className={`font-medium text-right ${activeTheme.sidebarPrimaryTextClass}`}
+                        >
+                          {deviceVaultInfo?.os || 'Unknown'}
+                        </span>
+                      </div>
+                      {deviceVaultInfo?.networkOperator && (
+                        <div className="flex items-center justify-between gap-2">
+                          <span className={activeTheme.sidebarMutedTextClass}>
+                            Network Operator
+                          </span>
+                          <span
+                            className={`font-medium text-right ${activeTheme.sidebarPrimaryTextClass}`}
+                          >
+                            {deviceVaultInfo.networkOperator}
+                          </span>
+                        </div>
+                      )}
+                      {deviceVaultInfo?.androidId && (
+                        <div className="flex items-center justify-between gap-2">
+                          <span className={activeTheme.sidebarMutedTextClass}>
+                            Android ID
+                          </span>
+                          <span
+                            className={`font-mono text-[10.5px] tabular-nums text-right ${activeTheme.sidebarPrimaryTextClass}`}
+                          >
+                            {deviceVaultInfo.androidId.slice(0, 6)}••••
+                            {deviceVaultInfo.androidId.slice(-4)}
+                          </span>
+                        </div>
+                      )}
+                    </div>
+
+                    {/* Saved IMEI preview (masked by default) */}
+                    {deviceVaultInfo?.emergencyImei && (
+                      <div
+                        className={`rounded-xl border border-emerald-200/80 bg-emerald-50/70 px-3 py-2 flex items-center justify-between gap-2`}
+                      >
+                        <div className="min-w-0">
+                          <p className="text-[10.5px] font-semibold text-emerald-900">
+                            Saved Emergency IMEI
+                          </p>
+                          <p className="font-mono text-xs font-semibold tabular-nums text-emerald-950 truncate">
+                            {showSavedImei
+                              ? deviceVaultInfo.emergencyImei
+                              : formatMaskedImei(deviceVaultInfo.emergencyImei)}
+                          </p>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => setShowSavedImei((v) => !v)}
+                          aria-label={
+                            showSavedImei
+                              ? 'Hide saved IMEI'
+                              : 'Show saved IMEI'
+                          }
+                          className="min-h-[34px] min-w-[34px] rounded-lg bg-white/80 hover:bg-white border border-emerald-200 text-emerald-800 flex items-center justify-center shrink-0"
+                        >
+                          {showSavedImei ? (
+                            <EyeOff className="w-3.5 h-3.5" />
+                          ) : (
+                            <Eye className="w-3.5 h-3.5" />
+                          )}
+                        </button>
+                      </div>
+                    )}
+
+                    {/* Optional Emergency IMEI Form */}
+                    <form
+                      onSubmit={async (e) => {
+                        e.preventDefault();
+                        if (!currentUser?.id || savingImei) return;
+                        setImeiError(null);
+                        setImeiFeedback(null);
+                        setSavingImei(true);
+                        try {
+                          const res = await saveCurrentDeviceEmergencyImei(
+                            currentUser.id,
+                            imeiDraft
+                          );
+                          if (!res.ok) {
+                            setImeiError(
+                              res.error || 'Could not save IMEI. Try again.'
+                            );
+                            return;
+                          }
+                          setDeviceVaultInfo((prev) =>
+                            prev
+                              ? {
+                                  ...prev,
+                                  emergencyImei: res.savedImei,
+                                  emergencyImeiUpdatedAt: res.updatedAt,
+                                  needsSqlMigration: false,
+                                }
+                              : prev
+                          );
+                          setImeiDraft('');
+                          setShowSavedImei(false);
+                          setImeiFeedback(
+                            res.savedImei
+                              ? res.luhnHint ||
+                                  'Emergency IMEI saved safely in vault.'
+                              : 'Emergency IMEI removed.'
+                          );
+                        } finally {
+                          setSavingImei(false);
+                        }
+                      }}
+                      className="space-y-2.5"
+                    >
+                      <div>
+                        <label
+                          htmlFor="member-emergency-imei-input"
+                          className={`block text-xs font-medium ${activeTheme.sidebarPrimaryTextClass} mb-1`}
+                        >
+                          Device IMEI (Optional - Dial *#06#)
+                        </label>
+                        <input
+                          id="member-emergency-imei-input"
+                          type="text"
+                          inputMode="numeric"
+                          autoComplete="off"
+                          spellCheck={false}
+                          maxLength={19}
+                          disabled={savingImei}
+                          value={imeiDraft}
+                          onChange={(e) => {
+                            const filtered = e.target.value.replace(
+                              /[^\d\s\-/]/g,
+                              ''
+                            );
+                            setImeiDraft(filtered);
+                            setImeiError(null);
+                            setImeiFeedback(null);
+                          }}
+                          placeholder={
+                            deviceVaultInfo?.emergencyImei
+                              ? 'Enter new 14-16 digit IMEI to replace'
+                              : 'e.g. 356938035643809'
+                          }
+                          className={`w-full min-h-[44px] px-3.5 rounded-xl border font-mono text-sm tabular-nums focus:outline-none ${activeTheme.sidebarSearchClass}`}
+                        />
+                        <p
+                          className={`text-[11px] mt-1 leading-relaxed ${activeTheme.sidebarMutedTextClass} flex items-start gap-1.5`}
+                        >
+                          <Lock className="w-3 h-3 shrink-0 mt-0.5 opacity-80" />
+                          <span>
+                            Private emergency backup in case your phone is lost.
+                            Visible only to you and the Super Admin — never
+                            shared with other members.
+                          </span>
+                        </p>
+                      </div>
+
+                      {imeiError && (
+                        <div
+                          role="alert"
+                          className="rounded-xl border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-700 flex items-start gap-2"
+                        >
+                          <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                          <span>{imeiError}</span>
+                        </div>
+                      )}
+
+                      {imeiFeedback && (
+                        <div
+                          role="status"
+                          className={`rounded-xl border px-3 py-2 text-xs font-medium flex items-center gap-2 ${activeTheme.accentPillClass}`}
+                        >
+                          <CheckCircle2 className="w-4 h-4 shrink-0" />
+                          <span>{imeiFeedback}</span>
+                        </div>
+                      )}
+
+                      <div className="flex items-center gap-2 pt-0.5">
+                        <button
+                          type="submit"
+                          disabled={savingImei || !imeiDraft.trim()}
+                          className={`flex-1 min-h-[42px] px-4 py-2 rounded-xl ${activeTheme.accentSolidBtnClass} text-xs sm:text-sm font-semibold flex items-center justify-center gap-2 disabled:opacity-55 transition-colors`}
+                        >
+                          {savingImei ? (
+                            <>
+                              <Loader2 className="w-4 h-4 animate-spin" />
+                              <span>Saving...</span>
+                            </>
+                          ) : (
+                            <>
+                              <Check className="w-4 h-4" />
+                              <span>
+                                {deviceVaultInfo?.emergencyImei
+                                  ? 'Update IMEI'
+                                  : 'Save IMEI'}
+                              </span>
+                            </>
+                          )}
+                        </button>
+
+                        {deviceVaultInfo?.emergencyImei && (
+                          <button
+                            type="button"
+                            disabled={savingImei}
+                            onClick={async () => {
+                              if (!currentUser?.id || savingImei) return;
+                              setImeiError(null);
+                              setImeiFeedback(null);
+                              setSavingImei(true);
+                              try {
+                                const res =
+                                  await saveCurrentDeviceEmergencyImei(
+                                    currentUser.id,
+                                    ''
+                                  );
+                                if (!res.ok) {
+                                  setImeiError(
+                                    res.error || 'Could not remove IMEI.'
+                                  );
+                                  return;
+                                }
+                                setDeviceVaultInfo((prev) =>
+                                  prev
+                                    ? {
+                                        ...prev,
+                                        emergencyImei: null,
+                                        emergencyImeiUpdatedAt: null,
+                                      }
+                                    : prev
+                                );
+                                setImeiDraft('');
+                                setShowSavedImei(false);
+                                setImeiFeedback('Emergency IMEI removed.');
+                              } finally {
+                                setSavingImei(false);
+                              }
+                            }}
+                            aria-label="Remove saved IMEI"
+                            className="min-h-[42px] px-3 py-2 rounded-xl border border-red-200 bg-red-50 hover:bg-red-100 text-red-700 text-xs font-semibold flex items-center justify-center gap-1.5 disabled:opacity-55 transition-colors"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                            <span>Remove</span>
+                          </button>
+                        )}
+                      </div>
+                    </form>
+                  </div>
                 )}
               </div>
 

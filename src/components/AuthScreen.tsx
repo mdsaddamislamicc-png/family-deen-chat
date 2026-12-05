@@ -5,13 +5,17 @@ import {
   Ban,
   Camera,
   CheckCircle2,
+  ChevronDown,
   Clock,
+  Eye,
+  EyeOff,
   Image as ImageIcon,
+  Loader2,
   Lock,
   Mail,
-  Phone,
   RefreshCw,
   ShieldCheck,
+  Smartphone,
   User,
   Users,
 } from 'lucide-react';
@@ -44,6 +48,18 @@ import {
   getPersistentDeviceFingerprints,
   recordDeviceOwnerLocally,
 } from '../lib/deviceTelemetry';
+import {
+  isNativePhoneHintAvailable,
+  requestNativePhoneNumberHint,
+} from '../lib/capacitorBridge';
+import {
+  CountryDialOption,
+  DEFAULT_COUNTRY_CODE,
+  formatCombinedPhoneForSave,
+  splitInternationalPhone,
+} from '../lib/countryCodes';
+import { CountryCodePickerModal } from './CountryCodePickerModal';
+import { ForgotPasswordModal } from './ForgotPasswordModal';
 import { SecurityAuditCard } from './SecurityAuditCard';
 
 interface AuthScreenProps {
@@ -64,21 +80,33 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
   const galleryInputRef = useRef<HTMLInputElement | null>(null);
   const cameraInputRef = useRef<HTMLInputElement | null>(null);
   const emailInputRef = useRef<HTMLInputElement | null>(null);
+  const phoneInputRef = useRef<HTMLInputElement | null>(null);
+  const simAutoPromptedRef = useRef(false);
 
   const [mode, setMode] = useState<AuthMode>('login');
 
   const [email, setEmail] = useState('');
+  const [selectedCountry, setSelectedCountry] = useState<CountryDialOption>(
+    DEFAULT_COUNTRY_CODE
+  );
+  const [countryPickerOpen, setCountryPickerOpen] = useState(false);
   const [phone, setPhone] = useState('');
+  const [nativeSimAvailable] = useState<boolean>(() =>
+    isNativePhoneHintAvailable()
+  );
+  const [pickingSimNumber, setPickingSimNumber] = useState(false);
+  const [simHintStatus, setSimHintStatus] = useState<string | null>(null);
   const [fullName, setFullName] = useState('');
   const [relation, setRelation] = useState('Family Member');
   const [customTitle, setCustomTitle] = useState('');
   const [password, setPassword] = useState('');
+  const [showPassword, setShowPassword] = useState(false);
   const [avatarPreview, setAvatarPreview] = useState<string | null>(null);
   const [avatarBlob, setAvatarBlob] = useState<Blob | null>(null);
   const [avatarSizeHint, setAvatarSizeHint] = useState<string | null>(null);
 
   const [loading, setLoading] = useState(false);
-  const [sendingReset, setSendingReset] = useState(false);
+  const [forgotPasswordOpen, setForgotPasswordOpen] = useState(false);
   const [resending, setResending] = useState(false);
   const [pendingConfirmEmail, setPendingConfirmEmail] = useState<string | null>(
     null
@@ -149,46 +177,70 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
       setAvatarPreview(compressed.dataUrl);
       setAvatarBlob(compressed.blob);
       setAvatarSizeHint(
-        `${formatBytesCompact(compressed.originalBytes)} → ${formatBytesCompact(compressed.compressedBytes)} ${compressed.extension.toUpperCase()}`
-      );
-    } catch {
-      setErrorMsg('Please choose a valid JPEG, PNG, or WebP profile photo.');
-    }
-  };
-
-  const handleForgotPassword = async () => {
-    setErrorMsg(null);
-    setNoticeMsg(null);
-    const trimmedEmail = email.trim();
-    if (!isValidEmail(trimmedEmail)) {
-      setErrorMsg(
-        'Enter your verified email address above first, then tap Forgot Password? to receive a reset link.'
-      );
-      emailInputRef.current?.focus();
-      return;
-    }
-
-    setSendingReset(true);
-    try {
-      const { error } = await supabase.auth.resetPasswordForEmail(
-        trimmedEmail,
-        {
-          redirectTo: window.location.origin,
-        }
-      );
-      if (error) throw error;
-      setNoticeMsg(
-        `Password reset link sent to ${trimmedEmail}. Open the link in your inbox (or spam folder) to set a new password.`
+        `${formatBytesCompact(compressed.originalBytes)} → ${formatBytesCompact(compressed.compressedBytes)} ${compressed.extension.toUpperCase()} (${compressed.width}×${compressed.height})`
       );
     } catch (err) {
       setErrorMsg(
-        err instanceof Error
+        err instanceof Error && err.message
           ? err.message
-          : 'Could not send password reset email right now.'
+          : 'Please choose a valid JPEG, PNG, or WebP profile photo (auto-compressed ≤80 KB).'
       );
-    } finally {
-      setSendingReset(false);
     }
+  };
+
+  const handlePhoneInputChange = (rawValue: string) => {
+    setSimHintStatus(null);
+    const trimmedStart = rawValue.trimStart();
+    if (
+      (trimmedStart.startsWith('+') || trimmedStart.startsWith('00')) &&
+      trimmedStart.replace(/\D/g, '').length >= 4
+    ) {
+      const split = splitInternationalPhone(trimmedStart, selectedCountry);
+      if (split.matchedCode && split.localNumber.length > 0) {
+        setSelectedCountry(split.country);
+        setPhone(split.localNumber);
+        return;
+      }
+    }
+    const sanitized = rawValue.replace(/[^\d\s-]/g, '').slice(0, 20);
+    setPhone(sanitized);
+  };
+
+  const handleRequestSimPhoneHint = async (isManualTap: boolean) => {
+    if (!nativeSimAvailable || pickingSimNumber) return;
+    setPickingSimNumber(true);
+    setSimHintStatus(null);
+    try {
+      const result = await requestNativePhoneNumberHint();
+      if (result.phoneNumber) {
+        const split = splitInternationalPhone(
+          result.phoneNumber,
+          selectedCountry
+        );
+        setSelectedCountry(split.country);
+        setPhone(split.localNumber);
+        window.setTimeout(() => {
+          phoneInputRef.current?.focus();
+        }, 60);
+      } else if (isManualTap && !result.cancelled && !result.available) {
+        setSimHintStatus(
+          'SIM autofill unavailable on this device — you can type your number manually.'
+        );
+      }
+    } finally {
+      setPickingSimNumber(false);
+    }
+  };
+
+  const formattedCombinedPhone = formatCombinedPhoneForSave(
+    selectedCountry,
+    phone
+  );
+
+  const handleOpenForgotPassword = () => {
+    setErrorMsg(null);
+    setNoticeMsg(null);
+    setForgotPasswordOpen(true);
   };
 
   const handleResendConfirmation = async () => {
@@ -240,7 +292,8 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
 
     const trimmedEmail = email.trim();
     const trimmedName = fullName.trim();
-    const cleanPhone = phone.trim();
+    const cleanPhone =
+      formatCombinedPhoneForSave(selectedCountry, phone) || '';
     const cleanCustomTitle = customTitle.trim() || null;
 
     // Detect suspicious script/SQL injection payloads
@@ -399,6 +452,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
           }
         }
         setPendingConfirmEmail(null);
+        setShowPassword(false);
         await onAuthSuccess();
       } else {
         // Strict 1-Device = 1-Account Anti-Clone Lock check BEFORE allowing signup
@@ -532,6 +586,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
               ? `Confirmation link sent to ${trimmedEmail}. Confirm your email, then sign back in on this same browser/app so your selected profile photo uploads automatically and opens your account.`
               : `Confirmation link sent to ${trimmedEmail}. Confirm your email first, then sign in directly to your family account.`
         );
+        setShowPassword(false);
         setMode('login');
       }
     } catch (err) {
@@ -628,6 +683,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
               type="button"
               onClick={() => {
                 setMode('login');
+                setShowPassword(false);
                 setErrorMsg(null);
               }}
               className={`min-h-[44px] rounded-lg text-sm font-semibold transition-colors ${
@@ -642,6 +698,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
               type="button"
               onClick={() => {
                 setMode('signup');
+                setShowPassword(false);
                 setErrorMsg(null);
               }}
               className={`min-h-[44px] rounded-lg text-sm font-semibold transition-colors ${
@@ -681,9 +738,14 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                     )}
                   </button>
 
-                  <span className="text-[11px] font-medium text-[#4A6355]">
-                    Photo (Recommended)
-                  </span>
+                  <div className="rounded-xl bg-[#F2F6F3] border border-[#15803D]/20 px-2.5 py-1 text-center max-w-[172px]">
+                    <p className="text-[10.5px] font-semibold text-[#14532D] leading-snug">
+                      Photo Recommended
+                    </p>
+                    <p className="text-[10px] text-[#4A6355] leading-tight">
+                      Helps family recognize you
+                    </p>
+                  </div>
 
                   <div className="flex items-center gap-1.5">
                     <button
@@ -738,7 +800,9 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                       <User className="w-4 h-4 text-[#4A6355] absolute left-3 top-1/2 -translate-y-1/2" />
                       <input
                         id="full-name"
+                        name="name"
                         type="text"
+                        autoComplete="name"
                         required
                         value={fullName}
                         onChange={(e) => setFullName(e.target.value)}
@@ -812,7 +876,13 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                 <input
                   ref={emailInputRef}
                   id="auth-email"
+                  name="email"
                   type="email"
+                  inputMode="email"
+                  autoComplete="email"
+                  autoCapitalize="none"
+                  autoCorrect="off"
+                  spellCheck={false}
                   required
                   value={email}
                   onChange={(e) => setEmail(e.target.value)}
@@ -822,30 +892,101 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
               </div>
             </div>
 
-            {/* Phone Number on Signup */}
+            {/* Phone Number on Signup with Searchable Country Code Picker + Android SIM Hint */}
             {mode === 'signup' && (
               <div>
-                <label
-                  htmlFor="optional-phone"
-                  className="block text-xs font-medium text-[#4A6355] mb-1"
-                >
-                  Phone Number (Recommended for family recognition)
-                </label>
-                <div className="relative">
-                  <Phone className="w-4 h-4 text-[#4A6355] absolute left-3.5 top-1/2 -translate-y-1/2" />
-                  <input
-                    id="optional-phone"
-                    type="tel"
-                    value={phone}
-                    onChange={(e) => setPhone(e.target.value)}
-                    placeholder="+1 555 019 2834"
-                    className="w-full min-h-[44px] pl-10 pr-3.5 rounded-xl border border-[#E2EBE4] bg-[#FAFBF9] text-sm text-[#0F2419] focus:outline-none focus:border-[#15803D] focus:bg-white"
-                  />
+                <div className="flex items-center justify-between gap-2 mb-1">
+                  <label
+                    htmlFor="optional-phone"
+                    className="block text-xs font-medium text-[#4A6355]"
+                  >
+                    Phone Number (Recommended for family recognition)
+                  </label>
                 </div>
+                <div className="flex items-stretch rounded-xl border border-[#E2EBE4] bg-[#FAFBF9] focus-within:border-[#15803D] focus-within:bg-white overflow-hidden transition-colors">
+                  <button
+                    type="button"
+                    onClick={() => setCountryPickerOpen(true)}
+                    aria-label={`Select country code. Current: ${selectedCountry.name} ${selectedCountry.dialCode}`}
+                    className="min-h-[44px] px-2.5 sm:px-3 bg-[#F2F6F3] hover:bg-[#E7F0E9] active:bg-[#DCE9DF] border-r border-[#E2EBE4] flex items-center gap-1.5 shrink-0 transition-colors"
+                  >
+                    <span className="text-base leading-none select-none" aria-hidden="true">
+                      {selectedCountry.flag}
+                    </span>
+                    <span className="text-xs sm:text-sm font-mono font-semibold tabular-nums text-[#0F2419]">
+                      {selectedCountry.dialCode}
+                    </span>
+                    <ChevronDown className="w-3.5 h-3.5 text-[#4A6355]" />
+                  </button>
+
+                  <input
+                    ref={phoneInputRef}
+                    id="optional-phone"
+                    name="tel"
+                    type="tel"
+                    inputMode="tel"
+                    autoComplete="tel-national"
+                    value={phone}
+                    onFocus={() => {
+                      if (
+                        nativeSimAvailable &&
+                        !simAutoPromptedRef.current &&
+                        !phone.trim()
+                      ) {
+                        simAutoPromptedRef.current = true;
+                        void handleRequestSimPhoneHint(false);
+                      }
+                    }}
+                    onChange={(e) => handlePhoneInputChange(e.target.value)}
+                    placeholder={selectedCountry.placeholder}
+                    className="flex-1 min-w-0 min-h-[44px] px-3 bg-transparent text-sm text-[#0F2419] placeholder:text-[#7A8F82] focus:outline-none"
+                  />
+
+                  {nativeSimAvailable && (
+                    <button
+                      type="button"
+                      disabled={pickingSimNumber}
+                      onClick={() => {
+                        simAutoPromptedRef.current = true;
+                        void handleRequestSimPhoneHint(true);
+                      }}
+                      title="Pick number from your phone SIM"
+                      aria-label="Pick phone number from SIM"
+                      className="my-1 mr-1 px-2.5 rounded-lg bg-[#E7F3EA] hover:bg-[#D7EBDC] active:scale-[0.98] text-[#14532D] text-[11px] font-semibold inline-flex items-center gap-1 shrink-0 transition-all disabled:opacity-60"
+                    >
+                      {pickingSimNumber ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin text-[#15803D]" />
+                      ) : (
+                        <Smartphone className="w-3.5 h-3.5 text-[#15803D]" />
+                      )}
+                      <span>Pick SIM</span>
+                    </button>
+                  )}
+                </div>
+
+                {simHintStatus ? (
+                  <p className="mt-1 text-[11px] text-[#4A6355]">
+                    {simHintStatus}
+                  </p>
+                ) : formattedCombinedPhone ? (
+                  <p className="mt-1 text-[11px] text-[#4A6355] flex items-center gap-1.5">
+                    <span>Will save as:</span>
+                    <span className="font-mono font-semibold tabular-nums text-[#14532D]">
+                      {formattedCombinedPhone}
+                    </span>
+                    <span className="truncate text-[#6B8275]">
+                      ({selectedCountry.name})
+                    </span>
+                  </p>
+                ) : (
+                  <p className="mt-1 text-[11px] text-[#6B8275]">
+                    Tap {selectedCountry.flag} {selectedCountry.dialCode} to choose India, UAE / Dubai, Kuwait, Saudi, or any country.
+                  </p>
+                )}
               </div>
             )}
 
-            {/* Password */}
+            {/* Password with Show / Hide Eye Toggle */}
             <div>
               <label
                 htmlFor="auth-password"
@@ -854,27 +995,45 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                 Password
               </label>
               <div className="relative">
-                <Lock className="w-4 h-4 text-[#4A6355] absolute left-3.5 top-1/2 -translate-y-1/2" />
+                <Lock className="w-4 h-4 text-[#4A6355] absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
                 <input
                   id="auth-password"
-                  type="password"
+                  name="password"
+                  type={showPassword ? 'text' : 'password'}
+                  autoComplete={
+                    mode === 'login' ? 'current-password' : 'new-password'
+                  }
                   required
                   minLength={6}
                   value={password}
                   onChange={(e) => setPassword(e.target.value)}
                   placeholder="••••••••"
-                  className="w-full min-h-[44px] pl-10 pr-3.5 rounded-xl border border-[#E2EBE4] bg-[#FAFBF9] text-sm text-[#0F2419] focus:outline-none focus:border-[#15803D] focus:bg-white"
+                  className="w-full min-h-[44px] pl-10 pr-12 rounded-xl border border-[#E2EBE4] bg-[#FAFBF9] text-sm text-[#0F2419] focus:outline-none focus:border-[#15803D] focus:bg-white"
                 />
+                <button
+                  type="button"
+                  onClick={() => setShowPassword((prev) => !prev)}
+                  aria-label={showPassword ? 'Hide password' : 'Show password'}
+                  aria-pressed={showPassword}
+                  title={showPassword ? 'Hide password' : 'Show password'}
+                  className="w-10 h-10 rounded-lg text-[#4A6355] hover:text-[#0F2419] hover:bg-[#E2EBE4]/60 absolute right-1 top-1/2 -translate-y-1/2 flex items-center justify-center transition-colors"
+                >
+                  {showPassword ? (
+                    <EyeOff className="w-4 h-4" />
+                  ) : (
+                    <Eye className="w-4 h-4" />
+                  )}
+                </button>
               </div>
               {mode === 'login' && (
                 <div className="flex justify-end mt-1.5">
                   <button
                     type="button"
-                    disabled={sendingReset || loading}
-                    onClick={() => void handleForgotPassword()}
+                    disabled={loading}
+                    onClick={handleOpenForgotPassword}
                     className="text-xs font-semibold text-[#15803D] hover:underline disabled:opacity-50 py-1"
                   >
-                    {sendingReset ? 'Sending reset link...' : 'Forgot Password?'}
+                    Forgot Password?
                   </button>
                 </div>
               )}
@@ -960,6 +1119,41 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
       </div>
 
       <SecurityAuditCard isAuthenticated={false} />
+
+      <CountryCodePickerModal
+        open={countryPickerOpen}
+        selected={selectedCountry}
+        onSelect={(option) => {
+          setSelectedCountry(option);
+          setSimHintStatus(null);
+          window.setTimeout(() => {
+            phoneInputRef.current?.focus();
+          }, 80);
+        }}
+        onClose={() => setCountryPickerOpen(false)}
+      />
+
+      <ForgotPasswordModal
+        open={forgotPasswordOpen}
+        initialEmail={email}
+        onClose={() => setForgotPasswordOpen(false)}
+        onResetCompleted={async (resetEmail, signedIn) => {
+          setForgotPasswordOpen(false);
+          setEmail(resetEmail);
+          setPassword('');
+          setErrorMsg(null);
+          clearFailedLoginAttempts();
+          setLockoutSeconds(0);
+          if (signedIn) {
+            setNoticeMsg('Password updated! Signing you in...');
+            await onAuthSuccess();
+          } else {
+            setNoticeMsg(
+              'Password updated! Sign in now with your new password.'
+            );
+          }
+        }}
+      />
     </div>
   );
 };

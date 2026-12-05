@@ -6792,6 +6792,1390 @@ public class AppUpdaterPlugin extends Plugin {
 }
 `;
 
+const DEVICE_HARDWARE_INFO_PLUGIN_JAVA = `package ${APP_PACKAGE};
+
+import android.annotation.SuppressLint;
+import android.content.Context;
+import android.os.Build;
+import android.provider.Settings;
+import android.telephony.TelephonyManager;
+
+import com.getcapacitor.JSObject;
+import com.getcapacitor.Plugin;
+import com.getcapacitor.PluginCall;
+import com.getcapacitor.PluginMethod;
+import com.getcapacitor.annotation.CapacitorPlugin;
+
+import java.util.Locale;
+
+/**
+ * Privacy-safe Android 10-15 hardware fingerprint & network operator reader.
+ * Uses only Settings.Secure.ANDROID_ID, android.os.Build fields, and
+ * non-privileged TelephonyManager operator display names.
+ * Never invokes restricted TelephonyManager identifiers or Build serial APIs.
+ */
+@CapacitorPlugin(name = "DeviceHardwareInfo")
+public class DeviceHardwareInfoPlugin extends Plugin {
+
+    private static String safeTrim(String value) {
+        if (value == null) return "";
+        String trimmed = value.trim();
+        if (trimmed.isEmpty() || "unknown".equalsIgnoreCase(trimmed)) {
+            return "";
+        }
+        return trimmed;
+    }
+
+    private static String formatBrandLabel(String rawBrand, String rawManufacturer) {
+        String source = safeTrim(rawBrand);
+        if (source.isEmpty()) {
+            source = safeTrim(rawManufacturer);
+        }
+        if (source.isEmpty()) {
+            return "";
+        }
+        String lower = source.toLowerCase(Locale.US);
+        if ("oneplus".equals(lower)) return "OnePlus";
+        if ("iqoo".equals(lower)) return "iQOO";
+        if ("realme".equals(lower)) return "realme";
+        if ("xiaomi".equals(lower)) return "Xiaomi";
+        if ("redmi".equals(lower)) return "Redmi";
+        if ("poco".equals(lower)) return "POCO";
+        if ("samsung".equals(lower)) return "Samsung";
+        if ("vivo".equals(lower)) return "vivo";
+        if ("oppo".equals(lower)) return "OPPO";
+        if ("motorola".equals(lower) || "moto".equals(lower)) return "Motorola";
+        if ("nothing".equals(lower)) return "Nothing";
+        if ("google".equals(lower)) return "Google";
+        if ("infinix".equals(lower)) return "Infinix";
+        if ("tecno".equals(lower)) return "TECNO";
+        if ("itel".equals(lower)) return "itel";
+        if ("lava".equals(lower)) return "Lava";
+        if ("nokia".equals(lower) || "hmd global".equals(lower)) return "Nokia";
+        if ("honor".equals(lower)) return "HONOR";
+        if ("huawei".equals(lower)) return "Huawei";
+        if ("asus".equals(lower)) return "ASUS";
+        if ("lenovo".equals(lower)) return "Lenovo";
+        if ("sony".equals(lower)) return "Sony";
+        if ("lg".equals(lower) || "lge".equals(lower)) return "LG";
+        if (source.length() <= 3 && source.equals(source.toUpperCase(Locale.US))) {
+            return source;
+        }
+        return source.substring(0, 1).toUpperCase(Locale.US) + source.substring(1).toLowerCase(Locale.US);
+    }
+
+    @SuppressLint("HardwareIds")
+    @PluginMethod
+    public void getHardwareInfo(PluginCall call) {
+        JSObject result = new JSObject();
+        Context ctx = getContext();
+
+        String androidId = "";
+        if (ctx != null) {
+            try {
+                String rawId = Settings.Secure.getString(
+                    ctx.getContentResolver(),
+                    Settings.Secure.ANDROID_ID
+                );
+                androidId = safeTrim(rawId);
+                // Ignore known legacy emulator sentinel value
+                if ("9774d56d682e549c".equalsIgnoreCase(androidId)) {
+                    androidId = "";
+                }
+            } catch (Throwable ignored) {
+                androidId = "";
+            }
+        }
+
+        String rawBrand = safeTrim(Build.BRAND);
+        String rawManufacturer = safeTrim(Build.MANUFACTURER);
+        String brand = formatBrandLabel(rawBrand, rawManufacturer);
+        String manufacturer = formatBrandLabel(rawManufacturer, rawBrand);
+        String model = safeTrim(Build.MODEL);
+        String deviceCode = safeTrim(Build.DEVICE);
+        String androidRelease = safeTrim(Build.VERSION.RELEASE);
+        int sdkInt = Build.VERSION.SDK_INT;
+        String securityPatch = "";
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            try {
+                securityPatch = safeTrim(Build.VERSION.SECURITY_PATCH);
+            } catch (Throwable ignored) {
+                securityPatch = "";
+            }
+        }
+
+        String networkOperator = "";
+        if (ctx != null) {
+            try {
+                TelephonyManager tm = (TelephonyManager) ctx.getSystemService(Context.TELEPHONY_SERVICE);
+                if (tm != null) {
+                    String activeOp = safeTrim(tm.getNetworkOperatorName());
+                    if (!activeOp.isEmpty() && !activeOp.matches("^[0-9]+$")) {
+                        networkOperator = activeOp;
+                    }
+                    if (networkOperator.isEmpty()) {
+                        String simOp = safeTrim(tm.getSimOperatorName());
+                        if (!simOp.isEmpty() && !simOp.matches("^[0-9]+$")) {
+                            networkOperator = simOp;
+                        }
+                    }
+                    if (networkOperator.isEmpty() && !activeOp.isEmpty()) {
+                        networkOperator = activeOp;
+                    }
+                }
+            } catch (Throwable ignored) {
+                networkOperator = "";
+            }
+        }
+
+        result.put("androidId", androidId);
+        result.put("brand", brand);
+        result.put("manufacturer", manufacturer);
+        result.put("model", model);
+        result.put("deviceCode", deviceCode);
+        result.put("androidRelease", androidRelease);
+        result.put("androidSdkInt", sdkInt);
+        result.put("securityPatch", securityPatch);
+        result.put("networkOperator", networkOperator);
+        call.resolve(result);
+    }
+}
+`;
+
+const PDF_DOWNLOAD_PLUGIN_JAVA = `package ${APP_PACKAGE};
+
+import android.content.ActivityNotFoundException;
+import android.content.ClipData;
+import android.content.ContentResolver;
+import android.content.ContentValues;
+import android.content.Context;
+import android.content.Intent;
+import android.database.Cursor;
+import android.media.MediaScannerConnection;
+import android.net.Uri;
+import android.os.Build;
+import android.os.Environment;
+import android.os.Handler;
+import android.os.Looper;
+import android.provider.MediaStore;
+import android.provider.OpenableColumns;
+import android.util.Base64;
+import android.widget.Toast;
+import androidx.core.content.FileProvider;
+import com.getcapacitor.JSObject;
+import com.getcapacitor.Plugin;
+import com.getcapacitor.PluginCall;
+import com.getcapacitor.PluginMethod;
+import com.getcapacitor.annotation.CapacitorPlugin;
+import java.io.File;
+import java.io.FileOutputStream;
+import java.io.IOException;
+import java.io.OutputStream;
+import java.util.Arrays;
+import java.util.Comparator;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Set;
+
+@CapacitorPlugin(name = "PdfDownload")
+public class PdfDownloadPlugin extends Plugin {
+
+    private static final String MIME_PDF = "application/pdf";
+    private static final String MIME_OCTET = "application/octet-stream";
+    private static final String APP_SUBFOLDER = "FamilyDeenChat";
+    private static final String CACHE_PDF_SUBDIR = "shared_pdfs";
+    private static final String CACHE_FILES_SUBDIR = "shared_downloads";
+    private static final String DEFAULT_PDF_NAME = "FamilyDeenArchive.pdf";
+    private static final String DEFAULT_GENERIC_BASE = "family-deen-file";
+    private static final int MAX_BASE64_CHARS = 70 * 1024 * 1024;
+    private static final int MAX_FILE_BYTES = 50 * 1024 * 1024;
+    private static final int MAX_CACHED_PDFS = 3;
+    private static final int MAX_CACHED_FILES = 6;
+    private static final int MAX_BASE_NAME_LEN = 80;
+
+    private static final Set<String> BLOCKED_EXTENSIONS = new HashSet<String>(Arrays.asList(
+        "apk", "apks", "aab", "xapk", "dex", "so", "sh", "bash", "bat", "cmd",
+        "exe", "msi", "jar", "js", "mjs", "cjs", "html", "htm", "xhtml",
+        "svg", "svgz", "xml", "php", "py", "rb", "pl", "ps1", "vbs"
+    ));
+
+    private static final Map<String, String> EXT_TO_MIME = new HashMap<String, String>();
+    private static final Map<String, String> MIME_TO_EXT = new HashMap<String, String>();
+
+    static {
+        EXT_TO_MIME.put("jpg", "image/jpeg");
+        EXT_TO_MIME.put("jpeg", "image/jpeg");
+        EXT_TO_MIME.put("png", "image/png");
+        EXT_TO_MIME.put("webp", "image/webp");
+        EXT_TO_MIME.put("gif", "image/gif");
+        EXT_TO_MIME.put("pdf", MIME_PDF);
+        EXT_TO_MIME.put("webm", "audio/webm");
+        EXT_TO_MIME.put("ogg", "audio/ogg");
+        EXT_TO_MIME.put("opus", "audio/ogg");
+        EXT_TO_MIME.put("m4a", "audio/mp4");
+        EXT_TO_MIME.put("mp3", "audio/mpeg");
+        EXT_TO_MIME.put("wav", "audio/wav");
+        EXT_TO_MIME.put("aac", "audio/aac");
+        EXT_TO_MIME.put("mp4", "video/mp4");
+        EXT_TO_MIME.put("mov", "video/quicktime");
+        EXT_TO_MIME.put("txt", "text/plain");
+        EXT_TO_MIME.put("csv", "text/csv");
+        EXT_TO_MIME.put("json", "application/json");
+        EXT_TO_MIME.put("fdcbackup", MIME_OCTET);
+        EXT_TO_MIME.put("doc", "application/msword");
+        EXT_TO_MIME.put("docx", "application/vnd.openxmlformats-officedocument.wordprocessingml.document");
+        EXT_TO_MIME.put("xls", "application/vnd.ms-excel");
+        EXT_TO_MIME.put("xlsx", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet");
+        EXT_TO_MIME.put("ppt", "application/vnd.ms-powerpoint");
+        EXT_TO_MIME.put("pptx", "application/vnd.openxmlformats-officedocument.presentationml.presentation");
+        EXT_TO_MIME.put("zip", "application/zip");
+
+        MIME_TO_EXT.put("image/jpeg", "jpg");
+        MIME_TO_EXT.put("image/jpg", "jpg");
+        MIME_TO_EXT.put("image/png", "png");
+        MIME_TO_EXT.put("image/webp", "webp");
+        MIME_TO_EXT.put("image/gif", "gif");
+        MIME_TO_EXT.put(MIME_PDF, "pdf");
+        MIME_TO_EXT.put("audio/webm", "webm");
+        MIME_TO_EXT.put("audio/ogg", "ogg");
+        MIME_TO_EXT.put("audio/opus", "ogg");
+        MIME_TO_EXT.put("audio/mp4", "m4a");
+        MIME_TO_EXT.put("audio/x-m4a", "m4a");
+        MIME_TO_EXT.put("audio/mpeg", "mp3");
+        MIME_TO_EXT.put("audio/wav", "wav");
+        MIME_TO_EXT.put("audio/aac", "aac");
+        MIME_TO_EXT.put("video/mp4", "mp4");
+        MIME_TO_EXT.put("video/webm", "webm");
+        MIME_TO_EXT.put("video/quicktime", "mov");
+        MIME_TO_EXT.put("text/plain", "txt");
+        MIME_TO_EXT.put("text/csv", "csv");
+        MIME_TO_EXT.put("application/json", "json");
+        MIME_TO_EXT.put("application/zip", "zip");
+    }
+
+    private static final class ResolvedFileMeta {
+        final String safeFileName;
+        final String extension;
+        final String mimeType;
+        final String category;
+
+        ResolvedFileMeta(String safeFileName, String extension, String mimeType, String category) {
+            this.safeFileName = safeFileName;
+            this.extension = extension;
+            this.mimeType = mimeType;
+            this.category = category;
+        }
+    }
+
+    private final Handler mainHandler = new Handler(Looper.getMainLooper());
+
+    private static String normalizeBaseMime(String rawMime) {
+        if (rawMime == null) {
+            return "";
+        }
+        String trimmed = rawMime.trim().toLowerCase(Locale.US);
+        int semi = trimmed.indexOf(';');
+        if (semi >= 0) {
+            trimmed = trimmed.substring(0, semi).trim();
+        }
+        return trimmed;
+    }
+
+    private static String sanitizeRawSegment(String raw) {
+        if (raw == null) {
+            return "";
+        }
+        String trimmed = raw.trim();
+        if (trimmed.isEmpty()) {
+            return "";
+        }
+        int lastSlash = Math.max(trimmed.lastIndexOf('/'), trimmed.lastIndexOf('\\\\'));
+        String segment = lastSlash >= 0 ? trimmed.substring(lastSlash + 1) : trimmed;
+        segment = segment.replaceAll("[^A-Za-z0-9._-]", "_");
+        while (segment.contains("..")) {
+            segment = segment.replace("..", ".");
+        }
+        while (segment.contains("__")) {
+            segment = segment.replace("__", "_");
+        }
+        while (segment.startsWith(".") || segment.startsWith("_") || segment.startsWith("-")) {
+            segment = segment.substring(1);
+        }
+        return segment;
+    }
+
+    private static String sanitizePdfFileName(String raw) {
+        String segment = sanitizeRawSegment(raw);
+        if (segment.isEmpty()) {
+            return DEFAULT_PDF_NAME;
+        }
+        String lower = segment.toLowerCase(Locale.US);
+        String base = lower.endsWith(".pdf")
+            ? segment.substring(0, segment.length() - 4)
+            : segment;
+        while (base.endsWith(".") || base.endsWith("_")) {
+            base = base.substring(0, base.length() - 1);
+        }
+        if (base.isEmpty()) {
+            return DEFAULT_PDF_NAME;
+        }
+        if (base.length() > MAX_BASE_NAME_LEN) {
+            base = base.substring(0, MAX_BASE_NAME_LEN);
+        }
+        return base + ".pdf";
+    }
+
+    private static ResolvedFileMeta resolveGenericFileMeta(
+        String rawName,
+        String rawMime,
+        String rawCategory
+    ) {
+        String segment = sanitizeRawSegment(rawName);
+        String base = segment;
+        String ext = "";
+        int dotIdx = segment.lastIndexOf('.');
+        if (dotIdx > 0 && dotIdx < segment.length() - 1) {
+            base = segment.substring(0, dotIdx);
+            ext = segment.substring(dotIdx + 1).toLowerCase(Locale.US);
+        }
+        while (base.endsWith(".") || base.endsWith("_") || base.endsWith("-")) {
+            base = base.substring(0, base.length() - 1);
+        }
+        if (base.isEmpty()) {
+            base = DEFAULT_GENERIC_BASE;
+        }
+        if (base.length() > MAX_BASE_NAME_LEN) {
+            base = base.substring(0, MAX_BASE_NAME_LEN);
+        }
+
+        if (!ext.isEmpty() && BLOCKED_EXTENSIONS.contains(ext)) {
+            return null;
+        }
+
+        String normMime = normalizeBaseMime(rawMime);
+        String normCat = rawCategory != null ? rawCategory.trim().toLowerCase(Locale.US) : "";
+
+        if (ext.isEmpty() || !EXT_TO_MIME.containsKey(ext)) {
+            String mappedExt = MIME_TO_EXT.get(normMime);
+            if (mappedExt != null) {
+                ext = mappedExt;
+            } else if ("photo".equals(normCat)) {
+                ext = "jpg";
+            } else if ("pdf".equals(normCat)) {
+                ext = "pdf";
+            } else if ("audio".equals(normCat)) {
+                ext = "webm";
+            } else if ("video".equals(normCat)) {
+                ext = "mp4";
+            } else if (ext.isEmpty()) {
+                ext = "bin";
+            }
+        }
+
+        if (BLOCKED_EXTENSIONS.contains(ext)) {
+            return null;
+        }
+
+        String safeMime = EXT_TO_MIME.get(ext);
+        if ("webm".equals(ext) && ("video".equals(normCat) || normMime.startsWith("video/"))) {
+            safeMime = "video/webm";
+        }
+        if (safeMime == null) {
+            safeMime = MIME_OCTET;
+        }
+
+        String category;
+        if (safeMime.startsWith("image/")) {
+            category = "photo";
+        } else if (MIME_PDF.equals(safeMime)) {
+            category = "pdf";
+        } else if (safeMime.startsWith("video/")) {
+            category = "video";
+        } else if (safeMime.startsWith("audio/")) {
+            category = "audio";
+        } else {
+            category = "document";
+        }
+
+        return new ResolvedFileMeta(base + "." + ext, ext, safeMime, category);
+    }
+
+    private static boolean hasValidPdfHeader(byte[] data) {
+        return data != null
+            && data.length >= 5
+            && data[0] == 0x25
+            && data[1] == 0x50
+            && data[2] == 0x44
+            && data[3] == 0x46
+            && data[4] == 0x2D;
+    }
+
+    private static boolean hasValidImageHeader(byte[] data) {
+        if (data == null || data.length < 4) {
+            return false;
+        }
+        // JPEG: FF D8 FF
+        if ((data[0] & 0xFF) == 0xFF && (data[1] & 0xFF) == 0xD8 && (data[2] & 0xFF) == 0xFF) {
+            return true;
+        }
+        // PNG: 89 50 4E 47
+        if ((data[0] & 0xFF) == 0x89 && data[1] == 0x50 && data[2] == 0x4E && data[3] == 0x47) {
+            return true;
+        }
+        // GIF: GIF8
+        if (data[0] == 0x47 && data[1] == 0x49 && data[2] == 0x46 && data[3] == 0x38) {
+            return true;
+        }
+        // WebP: RIFF....WEBP
+        if (data.length >= 12
+            && data[0] == 0x52 && data[1] == 0x49 && data[2] == 0x46 && data[3] == 0x46
+            && data[8] == 0x57 && data[9] == 0x45 && data[10] == 0x42 && data[11] == 0x50) {
+            return true;
+        }
+        return false;
+    }
+
+    private static String stripBase64Prefix(String input) {
+        String s = input.trim();
+        if (s.regionMatches(true, 0, "data:", 0, 5)) {
+            int commaIdx = s.indexOf(',');
+            if (commaIdx > 0 && commaIdx < 128) {
+                return s.substring(commaIdx + 1);
+            }
+        }
+        return s;
+    }
+
+    private static boolean isInsideDirectory(File dir, File candidate) throws IOException {
+        String dirPath = dir.getCanonicalPath();
+        String filePath = candidate.getCanonicalPath();
+        String prefix = dirPath.endsWith(File.separator) ? dirPath : (dirPath + File.separator);
+        return filePath.startsWith(prefix);
+    }
+
+    private static File pickUniqueFile(File dir, String safeFileName) throws IOException {
+        File direct = new File(dir, safeFileName);
+        if (!isInsideDirectory(dir, direct)) {
+            throw new IOException("Invalid target path.");
+        }
+        if (!direct.exists()) {
+            return direct;
+        }
+        int dotIdx = safeFileName.lastIndexOf('.');
+        String base = dotIdx > 0 ? safeFileName.substring(0, dotIdx) : safeFileName;
+        String extSuffix = dotIdx > 0 ? safeFileName.substring(dotIdx) : "";
+        for (int i = 1; i <= 99; i++) {
+            File alt = new File(dir, base + "_" + i + extSuffix);
+            if (!isInsideDirectory(dir, alt)) {
+                throw new IOException("Invalid target path.");
+            }
+            if (!alt.exists()) {
+                return alt;
+            }
+        }
+        File fallback = new File(dir, base + "_" + System.currentTimeMillis() + extSuffix);
+        if (!isInsideDirectory(dir, fallback)) {
+            throw new IOException("Invalid target path.");
+        }
+        return fallback;
+    }
+
+    private static String queryDisplayName(ContentResolver resolver, Uri uri, String fallbackName) {
+        Cursor cursor = null;
+        try {
+            cursor = resolver.query(
+                uri,
+                new String[] { OpenableColumns.DISPLAY_NAME },
+                null,
+                null,
+                null
+            );
+            if (cursor != null && cursor.moveToFirst()) {
+                int idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME);
+                if (idx >= 0) {
+                    String name = cursor.getString(idx);
+                    if (name != null && !name.trim().isEmpty()) {
+                        return name.trim();
+                    }
+                }
+            }
+        } catch (Throwable ignored) {
+        } finally {
+            if (cursor != null) {
+                try {
+                    cursor.close();
+                } catch (Throwable ignored) {
+                }
+            }
+        }
+        return fallbackName;
+    }
+
+    private static File writeShareableCacheCopy(
+        Context appCtx,
+        String subdir,
+        String safeName,
+        byte[] fileBytes,
+        int maxFiles
+    ) {
+        try {
+            File cacheDir = new File(appCtx.getCacheDir(), subdir);
+            if (!cacheDir.exists() && !cacheDir.mkdirs()) {
+                return null;
+            }
+            File target = new File(cacheDir, safeName);
+            if (!isInsideDirectory(cacheDir, target)) {
+                return null;
+            }
+            FileOutputStream fos = new FileOutputStream(target, false);
+            try {
+                fos.write(fileBytes);
+                fos.flush();
+            } finally {
+                try {
+                    fos.close();
+                } catch (Throwable ignored) {
+                }
+            }
+            pruneOldCachedFiles(cacheDir, target, maxFiles);
+            return target;
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    private static void pruneOldCachedFiles(File cacheDir, File keepFile, int maxFiles) {
+        try {
+            File[] files = cacheDir.listFiles();
+            if (files == null || files.length <= maxFiles) {
+                return;
+            }
+            Arrays.sort(files, new Comparator<File>() {
+                @Override
+                public int compare(File a, File b) {
+                    return Long.compare(a.lastModified(), b.lastModified());
+                }
+            });
+            String keepCanonical = keepFile.getCanonicalPath();
+            int remaining = files.length;
+            for (File f : files) {
+                if (remaining <= maxFiles) {
+                    break;
+                }
+                if (f != null && f.isFile() && !f.getCanonicalPath().equals(keepCanonical)) {
+                    if (f.delete()) {
+                        remaining--;
+                    }
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private static String chooserTitleForMime(String mimeType, boolean isShare) {
+        if (isShare) {
+            if (mimeType.startsWith("image/")) return "Share Photo";
+            if (MIME_PDF.equals(mimeType)) return "Share PDF";
+            if (mimeType.startsWith("audio/")) return "Share Voice Note";
+            if (mimeType.startsWith("video/")) return "Share Video";
+            return "Share File";
+        }
+        if (mimeType.startsWith("image/")) return "Open Photo";
+        if (MIME_PDF.equals(mimeType)) return "Open PDF";
+        if (mimeType.startsWith("audio/")) return "Play Audio";
+        if (mimeType.startsWith("video/")) return "Open Video";
+        return "Open File";
+    }
+
+    private String launchFileIntent(
+        Context appCtx,
+        File file,
+        String displayName,
+        String mimeType,
+        String requestedMode
+    ) {
+        String safeMime = (mimeType != null && !mimeType.trim().isEmpty()) ? mimeType : MIME_OCTET;
+        String authority = appCtx.getPackageName() + ".fileprovider";
+        Uri contentUri = FileProvider.getUriForFile(appCtx, authority, file);
+        boolean preferShare = "share".equalsIgnoreCase(requestedMode);
+
+        if (!preferShare) {
+            try {
+                Intent viewIntent = new Intent(Intent.ACTION_VIEW);
+                viewIntent.setDataAndType(contentUri, safeMime);
+                viewIntent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                viewIntent.setClipData(ClipData.newRawUri(displayName, contentUri));
+                Intent chooser = Intent.createChooser(
+                    viewIntent,
+                    chooserTitleForMime(safeMime, false)
+                );
+                chooser.addFlags(
+                    Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_GRANT_READ_URI_PERMISSION
+                );
+                chooser.setClipData(ClipData.newRawUri(displayName, contentUri));
+                appCtx.startActivity(chooser);
+                return "view";
+            } catch (ActivityNotFoundException ignored) {
+                // Fall back to Android share sheet when no viewer app is installed.
+            }
+        }
+
+        Intent shareIntent = new Intent(Intent.ACTION_SEND);
+        shareIntent.setType(safeMime);
+        shareIntent.putExtra(Intent.EXTRA_STREAM, contentUri);
+        shareIntent.putExtra(Intent.EXTRA_SUBJECT, displayName);
+        shareIntent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+        shareIntent.setClipData(ClipData.newRawUri(displayName, contentUri));
+        Intent chooser = Intent.createChooser(
+            shareIntent,
+            chooserTitleForMime(safeMime, true)
+        );
+        chooser.addFlags(
+            Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_GRANT_READ_URI_PERMISSION
+        );
+        chooser.setClipData(ClipData.newRawUri(displayName, contentUri));
+        appCtx.startActivity(chooser);
+        return "share";
+    }
+
+    private static final class PublicSaveOutcome {
+        final String displayName;
+        final boolean savedToPublic;
+        final String folderLabel;
+        final String contentUri;
+
+        PublicSaveOutcome(
+            String displayName,
+            boolean savedToPublic,
+            String folderLabel,
+            String contentUri
+        ) {
+            this.displayName = displayName;
+            this.savedToPublic = savedToPublic;
+            this.folderLabel = folderLabel;
+            this.contentUri = contentUri;
+        }
+    }
+
+    private static PublicSaveOutcome writeBytesToPublicFolder(
+        Context appCtx,
+        String safeFileName,
+        String safeMime,
+        boolean isPhoto,
+        byte[] bytes
+    ) throws IOException {
+        String baseEnvDir = isPhoto
+            ? Environment.DIRECTORY_PICTURES
+            : Environment.DIRECTORY_DOWNLOADS;
+        String relPath = baseEnvDir + "/" + APP_SUBFOLDER;
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            ContentResolver resolver = appCtx.getContentResolver();
+            Uri collection = isPhoto
+                ? MediaStore.Images.Media.EXTERNAL_CONTENT_URI
+                : MediaStore.Downloads.EXTERNAL_CONTENT_URI;
+            ContentValues values = new ContentValues();
+            values.put(MediaStore.MediaColumns.DISPLAY_NAME, safeFileName);
+            values.put(MediaStore.MediaColumns.MIME_TYPE, safeMime);
+            values.put(MediaStore.MediaColumns.RELATIVE_PATH, relPath);
+            values.put(MediaStore.MediaColumns.IS_PENDING, 1);
+
+            Uri itemUri = null;
+            try {
+                itemUri = resolver.insert(collection, values);
+                if (itemUri == null) {
+                    throw new IOException("Unable to create MediaStore entry.");
+                }
+                OutputStream out = resolver.openOutputStream(itemUri, "w");
+                if (out == null) {
+                    throw new IOException("Unable to open MediaStore output stream.");
+                }
+                try {
+                    out.write(bytes);
+                    out.flush();
+                } finally {
+                    try {
+                        out.close();
+                    } catch (Throwable ignored) {
+                    }
+                }
+                String actualName = queryDisplayName(resolver, itemUri, safeFileName);
+                ContentValues doneValues = new ContentValues();
+                doneValues.put(MediaStore.MediaColumns.IS_PENDING, 0);
+                resolver.update(itemUri, doneValues, null, null);
+                String folderLabel = isPhoto
+                    ? "Pictures/FamilyDeenChat"
+                    : "Downloads/FamilyDeenChat";
+                return new PublicSaveOutcome(actualName, true, folderLabel, itemUri.toString());
+            } catch (Throwable err) {
+                if (itemUri != null) {
+                    try {
+                        resolver.delete(itemUri, null, null);
+                    } catch (Throwable ignored) {
+                    }
+                }
+                throw new IOException("Could not write file to public storage.");
+            }
+        }
+
+        try {
+            @SuppressWarnings("deprecation")
+            File publicBase = Environment.getExternalStoragePublicDirectory(baseEnvDir);
+            if (publicBase != null) {
+                File appDir = new File(publicBase, APP_SUBFOLDER);
+                if (appDir.exists() || appDir.mkdirs()) {
+                    File target = pickUniqueFile(appDir, safeFileName);
+                    FileOutputStream fos = new FileOutputStream(target, false);
+                    try {
+                        fos.write(bytes);
+                        fos.flush();
+                    } finally {
+                        try {
+                            fos.close();
+                        } catch (Throwable ignored) {
+                        }
+                    }
+                    try {
+                        MediaScannerConnection.scanFile(
+                            appCtx,
+                            new String[] { target.getAbsolutePath() },
+                            new String[] { safeMime },
+                            null
+                        );
+                    } catch (Throwable ignored) {
+                    }
+                    String folderLabel = isPhoto
+                        ? "Pictures/FamilyDeenChat"
+                        : "Downloads/FamilyDeenChat";
+                    return new PublicSaveOutcome(
+                        target.getName(),
+                        true,
+                        folderLabel,
+                        target.toURI().toString()
+                    );
+                }
+            }
+        } catch (SecurityException | IOException ignored) {
+            // Fall through to app-scoped external storage on legacy Android if permission denied.
+        }
+
+        File appBase = appCtx.getExternalFilesDir(baseEnvDir);
+        if (appBase == null) {
+            throw new IOException("Storage is unavailable.");
+        }
+        File fallbackDir = new File(appBase, APP_SUBFOLDER);
+        if (!fallbackDir.exists() && !fallbackDir.mkdirs()) {
+            throw new IOException("Could not initialize app storage directory.");
+        }
+        File fallbackTarget = pickUniqueFile(fallbackDir, safeFileName);
+        FileOutputStream fos = new FileOutputStream(fallbackTarget, false);
+        try {
+            fos.write(bytes);
+            fos.flush();
+        } finally {
+            try {
+                fos.close();
+            } catch (Throwable ignored) {
+            }
+        }
+        return new PublicSaveOutcome(
+            fallbackTarget.getName(),
+            false,
+            "App Storage",
+            fallbackTarget.toURI().toString()
+        );
+    }
+
+    @PluginMethod
+    public void saveFileToPublicStorage(final PluginCall call) {
+        final Context ctx = getContext();
+        if (ctx == null) {
+            call.reject("Android context unavailable.");
+            return;
+        }
+        final Context appCtx = ctx.getApplicationContext();
+        final String rawBase64 = call.getString("base64Data");
+        if (rawBase64 == null || rawBase64.trim().isEmpty()) {
+            call.reject("Missing file data.");
+            return;
+        }
+        if (rawBase64.length() > MAX_BASE64_CHARS) {
+            call.reject("File exceeds the maximum allowed size.");
+            return;
+        }
+        final ResolvedFileMeta meta = resolveGenericFileMeta(
+            call.getString("fileName"),
+            call.getString("mimeType"),
+            call.getString("category")
+        );
+        if (meta == null) {
+            call.reject("Unsupported file type for download.");
+            return;
+        }
+        final boolean showToast = call.getBoolean("showToast", false);
+
+        Thread worker = new Thread(new Runnable() {
+            @Override
+            public void run() {
+                byte[] fileBytes;
+                try {
+                    String payload = stripBase64Prefix(rawBase64);
+                    fileBytes = Base64.decode(payload, Base64.DEFAULT);
+                } catch (IllegalArgumentException e) {
+                    call.reject("Invalid base64 file payload.");
+                    return;
+                } catch (OutOfMemoryError e) {
+                    call.reject("Not enough memory to decode this file.");
+                    return;
+                }
+
+                if (fileBytes == null || fileBytes.length == 0) {
+                    call.reject("Decoded file payload is empty.");
+                    return;
+                }
+                if (fileBytes.length > MAX_FILE_BYTES) {
+                    call.reject("File exceeds the 50 MB save limit.");
+                    return;
+                }
+                if ("pdf".equals(meta.category) && !hasValidPdfHeader(fileBytes)) {
+                    call.reject("Invalid PDF file format.");
+                    return;
+                }
+                if ("photo".equals(meta.category) && !hasValidImageHeader(fileBytes)) {
+                    call.reject("Invalid image file format.");
+                    return;
+                }
+
+                final boolean isPhoto = "photo".equals(meta.category);
+                final PublicSaveOutcome outcome;
+                try {
+                    outcome = writeBytesToPublicFolder(
+                        appCtx,
+                        meta.safeFileName,
+                        meta.mimeType,
+                        isPhoto,
+                        fileBytes
+                    );
+                } catch (IOException err) {
+                    call.reject("Could not save file to device storage.");
+                    return;
+                }
+
+                final File cacheFile = writeShareableCacheCopy(
+                    appCtx,
+                    CACHE_FILES_SUBDIR,
+                    meta.safeFileName,
+                    fileBytes,
+                    MAX_CACHED_FILES
+                );
+                final boolean canOpen = cacheFile != null && cacheFile.isFile() && cacheFile.length() > 0;
+
+                if (showToast) {
+                    mainHandler.post(new Runnable() {
+                        @Override
+                        public void run() {
+                            String msg;
+                            if (outcome.savedToPublic && isPhoto) {
+                                msg = "Saved to Gallery: " + outcome.displayName;
+                            } else if (outcome.savedToPublic) {
+                                msg = "Saved to Downloads: " + outcome.displayName;
+                            } else {
+                                msg = "Saved: " + outcome.displayName;
+                            }
+                            Toast.makeText(appCtx, msg, Toast.LENGTH_SHORT).show();
+                        }
+                    });
+                }
+
+                JSObject result = new JSObject();
+                result.put("saved", true);
+                result.put("fileName", outcome.displayName);
+                result.put("cacheFileName", canOpen ? cacheFile.getName() : "");
+                result.put("mimeType", meta.mimeType);
+                result.put("category", meta.category);
+                result.put("folderLabel", outcome.folderLabel);
+                result.put("location", outcome.folderLabel + "/" + outcome.displayName);
+                result.put("savedToPublic", outcome.savedToPublic);
+                result.put("bytesWritten", fileBytes.length);
+                result.put("canOpen", canOpen);
+                result.put("contentUri", outcome.contentUri);
+                call.resolve(result);
+            }
+        }, "fdc-file-save");
+        worker.setDaemon(true);
+        worker.start();
+    }
+
+    @PluginMethod
+    public void openSavedFile(final PluginCall call) {
+        final Context ctx = getContext();
+        if (ctx == null) {
+            call.reject("Android context unavailable.");
+            return;
+        }
+        final Context appCtx = ctx.getApplicationContext();
+        final String rawName = call.getString("fileName");
+        if (rawName == null || rawName.trim().isEmpty()) {
+            call.reject("Missing saved file name.");
+            return;
+        }
+        final ResolvedFileMeta meta = resolveGenericFileMeta(
+            rawName,
+            call.getString("mimeType"),
+            call.getString("category")
+        );
+        if (meta == null) {
+            call.reject("Unsupported file type.");
+            return;
+        }
+        final String rawDisplay = call.getString("displayName");
+        final String displaySegment = sanitizeRawSegment(rawDisplay);
+        final String displayName = !displaySegment.isEmpty() ? displaySegment : meta.safeFileName;
+        final String mode = call.getString("mode", "view");
+
+        try {
+            File target = null;
+            File filesDir = new File(appCtx.getCacheDir(), CACHE_FILES_SUBDIR);
+            File primary = new File(filesDir, meta.safeFileName);
+            if (isInsideDirectory(filesDir, primary) && primary.isFile() && primary.length() > 0) {
+                target = primary;
+            } else {
+                File pdfDir = new File(appCtx.getCacheDir(), CACHE_PDF_SUBDIR);
+                File secondary = new File(pdfDir, meta.safeFileName);
+                if (isInsideDirectory(pdfDir, secondary) && secondary.isFile() && secondary.length() > 0) {
+                    target = secondary;
+                }
+            }
+            if (target == null) {
+                call.reject("Saved file copy is no longer cached. Please download again.");
+                return;
+            }
+            final File finalTarget = target;
+            mainHandler.post(new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        String modeUsed = launchFileIntent(
+                            appCtx,
+                            finalTarget,
+                            displayName,
+                            meta.mimeType,
+                            mode
+                        );
+                        JSObject result = new JSObject();
+                        result.put("opened", true);
+                        result.put("modeUsed", modeUsed);
+                        call.resolve(result);
+                    } catch (Throwable err) {
+                        call.reject("No viewer or share app is available on this device.");
+                    }
+                }
+            });
+        } catch (IOException err) {
+            call.reject("Invalid file path.");
+        }
+    }
+
+    @PluginMethod
+    public void savePdfToDownloads(final PluginCall call) {
+        final Context ctx = getContext();
+        if (ctx == null) {
+            call.reject("Android context unavailable.");
+            return;
+        }
+        final Context appCtx = ctx.getApplicationContext();
+        final String rawBase64 = call.getString("base64Data");
+        if (rawBase64 == null || rawBase64.trim().isEmpty()) {
+            call.reject("Missing PDF data.");
+            return;
+        }
+        if (rawBase64.length() > MAX_BASE64_CHARS) {
+            call.reject("PDF file exceeds the maximum allowed size.");
+            return;
+        }
+        final String safeFileName = sanitizePdfFileName(call.getString("fileName"));
+        final boolean showToast = call.getBoolean("showToast", true);
+        final boolean openAfterSave = call.getBoolean("openAfterSave", false);
+        final String openMode = call.getString("openMode", "view");
+
+        Thread worker = new Thread(new Runnable() {
+            @Override
+            public void run() {
+                byte[] pdfBytes;
+                try {
+                    String payload = stripBase64Prefix(rawBase64);
+                    pdfBytes = Base64.decode(payload, Base64.DEFAULT);
+                } catch (IllegalArgumentException e) {
+                    call.reject("Invalid base64 PDF payload.");
+                    return;
+                } catch (OutOfMemoryError e) {
+                    call.reject("Not enough memory to decode this PDF.");
+                    return;
+                }
+
+                if (pdfBytes == null || pdfBytes.length == 0) {
+                    call.reject("Decoded PDF payload is empty.");
+                    return;
+                }
+                if (pdfBytes.length > MAX_FILE_BYTES) {
+                    call.reject("PDF exceeds the 50 MB save limit.");
+                    return;
+                }
+                if (!hasValidPdfHeader(pdfBytes)) {
+                    call.reject("Invalid PDF file format.");
+                    return;
+                }
+
+                final PublicSaveOutcome outcome;
+                try {
+                    outcome = writeBytesToPublicFolder(
+                        appCtx,
+                        safeFileName,
+                        MIME_PDF,
+                        false,
+                        pdfBytes
+                    );
+                } catch (IOException err) {
+                    call.reject("Could not save PDF to Downloads.");
+                    return;
+                }
+
+                final File cacheFile = writeShareableCacheCopy(
+                    appCtx,
+                    CACHE_PDF_SUBDIR,
+                    safeFileName,
+                    pdfBytes,
+                    MAX_CACHED_PDFS
+                );
+                final boolean canOpen = cacheFile != null && cacheFile.isFile() && cacheFile.length() > 0;
+
+                if (showToast || (openAfterSave && canOpen)) {
+                    mainHandler.post(new Runnable() {
+                        @Override
+                        public void run() {
+                            if (showToast) {
+                                String msg = outcome.savedToPublic
+                                    ? ("Saved to Downloads: " + outcome.displayName)
+                                    : ("Saved PDF: " + outcome.displayName);
+                                Toast.makeText(appCtx, msg, Toast.LENGTH_LONG).show();
+                            }
+                            if (openAfterSave && canOpen) {
+                                try {
+                                    launchFileIntent(
+                                        appCtx,
+                                        cacheFile,
+                                        outcome.displayName,
+                                        MIME_PDF,
+                                        openMode
+                                    );
+                                } catch (Throwable ignored) {
+                                }
+                            }
+                        }
+                    });
+                }
+
+                JSObject result = new JSObject();
+                result.put("saved", true);
+                result.put("fileName", outcome.displayName);
+                result.put("cacheFileName", canOpen ? cacheFile.getName() : "");
+                result.put("folderLabel", outcome.folderLabel);
+                result.put("savedToPublicDownloads", outcome.savedToPublic);
+                result.put("bytesWritten", pdfBytes.length);
+                result.put("canOpen", canOpen);
+                result.put("contentUri", outcome.contentUri);
+                call.resolve(result);
+            }
+        }, "fdc-pdf-save");
+        worker.setDaemon(true);
+        worker.start();
+    }
+
+    @PluginMethod
+    public void openSavedPdf(final PluginCall call) {
+        final Context ctx = getContext();
+        if (ctx == null) {
+            call.reject("Android context unavailable.");
+            return;
+        }
+        final Context appCtx = ctx.getApplicationContext();
+        final String rawName = call.getString("fileName");
+        if (rawName == null || rawName.trim().isEmpty()) {
+            call.reject("Missing PDF file name.");
+            return;
+        }
+        final String safeName = sanitizePdfFileName(rawName);
+        final String rawDisplay = call.getString("displayName");
+        final String displayName = (rawDisplay != null && !rawDisplay.trim().isEmpty())
+            ? sanitizePdfFileName(rawDisplay)
+            : safeName;
+        final String mode = call.getString("mode", "view");
+
+        try {
+            File target = null;
+            File pdfDir = new File(appCtx.getCacheDir(), CACHE_PDF_SUBDIR);
+            File primary = new File(pdfDir, safeName);
+            if (isInsideDirectory(pdfDir, primary) && primary.isFile() && primary.length() > 0) {
+                target = primary;
+            } else {
+                File filesDir = new File(appCtx.getCacheDir(), CACHE_FILES_SUBDIR);
+                File secondary = new File(filesDir, safeName);
+                if (isInsideDirectory(filesDir, secondary) && secondary.isFile() && secondary.length() > 0) {
+                    target = secondary;
+                }
+            }
+            if (target == null) {
+                call.reject("Saved PDF copy is no longer cached. Tap Re-Download PDF first.");
+                return;
+            }
+            final File finalTarget = target;
+            mainHandler.post(new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        String modeUsed = launchFileIntent(
+                            appCtx,
+                            finalTarget,
+                            displayName,
+                            MIME_PDF,
+                            mode
+                        );
+                        JSObject result = new JSObject();
+                        result.put("opened", true);
+                        result.put("modeUsed", modeUsed);
+                        call.resolve(result);
+                    } catch (Throwable err) {
+                        call.reject("No PDF viewer or share target available on this device.");
+                    }
+                }
+            });
+        } catch (IOException err) {
+            call.reject("Invalid PDF file path.");
+        }
+    }
+}
+`;
+
+const PHONE_NUMBER_HINT_PLUGIN_JAVA = `package ${APP_PACKAGE};
+
+import android.app.Activity;
+import android.app.PendingIntent;
+import android.content.Intent;
+import androidx.activity.result.ActivityResult;
+import androidx.activity.result.ActivityResultCallback;
+import androidx.activity.result.ActivityResultLauncher;
+import androidx.activity.result.IntentSenderRequest;
+import androidx.activity.result.contract.ActivityResultContracts;
+import androidx.appcompat.app.AppCompatActivity;
+import com.getcapacitor.JSObject;
+import com.getcapacitor.Plugin;
+import com.getcapacitor.PluginCall;
+import com.getcapacitor.PluginMethod;
+import com.getcapacitor.annotation.CapacitorPlugin;
+import com.google.android.gms.auth.api.identity.GetPhoneNumberHintIntentRequest;
+import com.google.android.gms.auth.api.identity.Identity;
+import com.google.android.gms.common.api.ApiException;
+import com.google.android.gms.tasks.OnFailureListener;
+import com.google.android.gms.tasks.OnSuccessListener;
+
+@CapacitorPlugin(name = "PhoneNumberHint")
+public class PhoneNumberHintPlugin extends Plugin {
+
+    private static final String REGISTRY_KEY = "fdc_phone_number_hint_picker";
+    private ActivityResultLauncher<IntentSenderRequest> hintLauncher = null;
+    private PluginCall pendingHintCall = null;
+
+    private static String sanitizeHintPhone(String raw) {
+        if (raw == null) {
+            return "";
+        }
+        String trimmed = raw.trim();
+        if (trimmed.isEmpty()) {
+            return "";
+        }
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < trimmed.length(); i++) {
+            char ch = trimmed.charAt(i);
+            if (ch == '+' && sb.length() == 0) {
+                sb.append(ch);
+            } else if (ch >= '0' && ch <= '9') {
+                sb.append(ch);
+            }
+            if (sb.length() >= 20) {
+                break;
+            }
+        }
+        String cleaned = sb.toString();
+        if (cleaned.startsWith("00") && cleaned.length() > 6) {
+            cleaned = "+" + cleaned.substring(2);
+        }
+        int digitCount = cleaned.startsWith("+") ? cleaned.length() - 1 : cleaned.length();
+        if (digitCount < 4) {
+            return "";
+        }
+        return cleaned;
+    }
+
+    private void ensureLauncherRegistered(final AppCompatActivity activity) {
+        if (hintLauncher != null || activity == null) {
+            return;
+        }
+        hintLauncher = activity.getActivityResultRegistry().register(
+            REGISTRY_KEY,
+            new ActivityResultContracts.StartIntentSenderForResult(),
+            new ActivityResultCallback<ActivityResult>() {
+                @Override
+                public void onActivityResult(ActivityResult result) {
+                    handleHintActivityResult(result);
+                }
+            }
+        );
+    }
+
+    private void resolvePending(boolean available, boolean cancelled, String phoneNumber, String reason) {
+        PluginCall call = pendingHintCall;
+        pendingHintCall = null;
+        if (call == null) {
+            return;
+        }
+        JSObject out = new JSObject();
+        out.put("available", available);
+        out.put("cancelled", cancelled);
+        out.put("phoneNumber", phoneNumber != null ? phoneNumber : "");
+        if (reason != null && !reason.isEmpty()) {
+            out.put("reason", reason);
+        }
+        call.resolve(out);
+    }
+
+    private void handleHintActivityResult(ActivityResult result) {
+        Activity activity = getActivity();
+        if (result == null || result.getResultCode() != Activity.RESULT_OK) {
+            resolvePending(true, true, "", "dismissed");
+            return;
+        }
+        Intent data = result.getData();
+        if (data == null || activity == null) {
+            resolvePending(true, true, "", "empty");
+            return;
+        }
+        try {
+            String rawPhone = Identity.getSignInClient(activity).getPhoneNumberFromIntent(data);
+            String cleaned = sanitizeHintPhone(rawPhone);
+            if (cleaned.isEmpty()) {
+                resolvePending(true, true, "", "invalid");
+            } else {
+                resolvePending(true, false, cleaned, "");
+            }
+        } catch (ApiException e) {
+            resolvePending(true, true, "", "api_error");
+        } catch (Throwable err) {
+            resolvePending(false, true, "", "unavailable");
+        }
+    }
+
+    @Override
+    protected void handleOnDestroy() {
+        resolvePending(false, true, "", "destroyed");
+        if (hintLauncher != null) {
+            try {
+                hintLauncher.unregister();
+            } catch (Throwable ignored) {
+            }
+            hintLauncher = null;
+        }
+        super.handleOnDestroy();
+    }
+
+    @PluginMethod
+    public void requestHint(final PluginCall call) {
+        final AppCompatActivity activity = getActivity();
+        if (activity == null || activity.isFinishing()) {
+            JSObject out = new JSObject();
+            out.put("available", false);
+            out.put("cancelled", false);
+            out.put("phoneNumber", "");
+            out.put("reason", "no_activity");
+            call.resolve(out);
+            return;
+        }
+
+        activity.runOnUiThread(new Runnable() {
+            @Override
+            public void run() {
+                if (pendingHintCall != null) {
+                    JSObject busy = new JSObject();
+                    busy.put("available", true);
+                    busy.put("cancelled", true);
+                    busy.put("phoneNumber", "");
+                    busy.put("reason", "busy");
+                    call.resolve(busy);
+                    return;
+                }
+
+                try {
+                    ensureLauncherRegistered(activity);
+                } catch (Throwable err) {
+                    JSObject out = new JSObject();
+                    out.put("available", false);
+                    out.put("cancelled", false);
+                    out.put("phoneNumber", "");
+                    out.put("reason", "launcher_error");
+                    call.resolve(out);
+                    return;
+                }
+
+                if (hintLauncher == null) {
+                    JSObject out = new JSObject();
+                    out.put("available", false);
+                    out.put("cancelled", false);
+                    out.put("phoneNumber", "");
+                    out.put("reason", "no_launcher");
+                    call.resolve(out);
+                    return;
+                }
+
+                pendingHintCall = call;
+                try {
+                    GetPhoneNumberHintIntentRequest request =
+                        GetPhoneNumberHintIntentRequest.builder().build();
+                    Identity.getSignInClient(activity)
+                        .getPhoneNumberHintIntent(request)
+                        .addOnSuccessListener(activity, new OnSuccessListener<PendingIntent>() {
+                            @Override
+                            public void onSuccess(PendingIntent pendingIntent) {
+                                if (pendingIntent == null || hintLauncher == null) {
+                                    resolvePending(false, false, "", "no_intent");
+                                    return;
+                                }
+                                try {
+                                    IntentSenderRequest senderRequest =
+                                        new IntentSenderRequest.Builder(
+                                            pendingIntent.getIntentSender()
+                                        ).build();
+                                    hintLauncher.launch(senderRequest);
+                                } catch (Throwable launchErr) {
+                                    resolvePending(false, false, "", "launch_failed");
+                                }
+                            }
+                        })
+                        .addOnFailureListener(activity, new OnFailureListener() {
+                            @Override
+                            public void onFailure(Exception e) {
+                                resolvePending(false, false, "", "no_hint_available");
+                            }
+                        });
+                } catch (Throwable err) {
+                    resolvePending(false, false, "", "play_services_unavailable");
+                }
+            }
+        });
+    }
+}
+`;
+
 const MAIN_ACTIVITY_JAVA = `package ${APP_PACKAGE};
 
 import android.Manifest;
@@ -6995,6 +8379,9 @@ public class MainActivity extends BridgeActivity {
         registerPlugin(NativeTTSPlugin.class);
         registerPlugin(NativeScreenSharePlugin.class);
         registerPlugin(AppUpdaterPlugin.class);
+        registerPlugin(DeviceHardwareInfoPlugin.class);
+        registerPlugin(PdfDownloadPlugin.class);
+        registerPlugin(PhoneNumberHintPlugin.class);
         webPermissionLauncher = registerForActivityResult(
             new ActivityResultContracts.RequestMultiplePermissions(),
             this::handlePendingWebPermissionResult
@@ -7419,6 +8806,9 @@ class MainActivity : BridgeActivity() {
         registerPlugin(NativeTTSPlugin::class.java)
         registerPlugin(NativeScreenSharePlugin::class.java)
         registerPlugin(AppUpdaterPlugin::class.java)
+        registerPlugin(DeviceHardwareInfoPlugin::class.java)
+        registerPlugin(PdfDownloadPlugin::class.java)
+        registerPlugin(PhoneNumberHintPlugin::class.java)
         webPermissionLauncher = registerForActivityResult(
             ActivityResultContracts.RequestMultiplePermissions()
         ) { grants ->
@@ -7692,7 +9082,8 @@ function patchAndroidManifest(manifestPath, hasGoogleServices) {
     }
   }
 
-  // Ensure MainActivity can show over lock screen & wake screen for incoming calls
+  // Ensure MainActivity can show over lock screen, wake screen for incoming calls,
+  // and reuse its singleTask instance for incoming password reset deep links
   xml = xml.replace(
     /<activity\b([^>]*android:name="\.MainActivity"[^>]*)>/,
     (match, attrs) => {
@@ -7703,8 +9094,32 @@ function patchAndroidManifest(manifestPath, hasGoogleServices) {
       if (!nextAttrs.includes('android:turnScreenOn=')) {
         nextAttrs += '\n            android:turnScreenOn="true"';
       }
+      if (!nextAttrs.includes('android:launchMode=')) {
+        nextAttrs += '\n            android:launchMode="singleTask"';
+      }
       return `<activity${nextAttrs}>`;
     }
+  );
+
+  // Idempotently register custom URI scheme deep link (familydeenchat://reset-password) on MainActivity
+  xml = xml.replace(
+    /\s*<!-- Family Deen Chat password reset deep link -->\s*<intent-filter>[\s\S]*?<\/intent-filter>/g,
+    ''
+  );
+  xml = xml.replace(
+    /\s*<intent-filter>(?:(?!<\/intent-filter>)[\s\S])*?android:scheme="familydeenchat"(?:(?!<\/intent-filter>)[\s\S])*?<\/intent-filter>/g,
+    ''
+  );
+  const passwordResetDeepLinkFilter = `\n            <!-- Family Deen Chat password reset deep link -->
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="familydeenchat" android:host="reset-password" />
+            </intent-filter>`;
+  xml = xml.replace(
+    /(<activity\b[^>]*android:name="\.MainActivity"[^>]*>[\s\S]*?)(\s*<\/activity>)/,
+    `$1${passwordResetDeepLinkFilter}$2`
   );
 
   // Strip previous declarations so manifest patching stays idempotent
@@ -7850,20 +9265,32 @@ function patchFileProviderPaths(filePathsXmlPath) {
 }
 
 function patchAndroidAppBuildGradle(buildGradlePath, hasGoogleServices) {
-  if (!hasGoogleServices || !fs.existsSync(buildGradlePath)) {
+  if (!fs.existsSync(buildGradlePath)) {
     return;
   }
   let gradle = fs.readFileSync(buildGradlePath, 'utf8');
-  if (gradle.includes('com.google.firebase:firebase-messaging')) {
-    return;
+  let changed = false;
+
+  if (!gradle.includes('com.google.android.gms:play-services-auth') && /dependencies\s*\{/.test(gradle)) {
+    const authDepLine = `    implementation "com.google.android.gms:play-services-auth:21.2.0"`;
+    gradle = gradle.replace(/dependencies\s*\{/, `dependencies {\n${authDepLine}`);
+    changed = true;
+    console.log(
+      '[configure-android-native] Added com.google.android.gms:play-services-auth:21.2.0 to android/app/build.gradle dependencies.'
+    );
   }
-  const depLine = `    implementation "com.google.firebase:firebase-messaging:25.0.1"`;
-  if (/dependencies\s*\{/.test(gradle)) {
-    gradle = gradle.replace(/dependencies\s*\{/, `dependencies {\n${depLine}`);
-    fs.writeFileSync(buildGradlePath, gradle, 'utf8');
+
+  if (hasGoogleServices && !gradle.includes('com.google.firebase:firebase-messaging') && /dependencies\s*\{/.test(gradle)) {
+    const fcmDepLine = `    implementation "com.google.firebase:firebase-messaging:25.0.1"`;
+    gradle = gradle.replace(/dependencies\s*\{/, `dependencies {\n${fcmDepLine}`);
+    changed = true;
     console.log(
       '[configure-android-native] Added com.google.firebase:firebase-messaging:25.0.1 to android/app/build.gradle dependencies.'
     );
+  }
+
+  if (changed) {
+    fs.writeFileSync(buildGradlePath, gradle, 'utf8');
   }
 }
 
@@ -7953,6 +9380,18 @@ function patchAndroidNativeClasses(androidAppDir, hasGoogleServices) {
   const appUpdaterPluginPath = path.join(targetPkgDir, 'AppUpdaterPlugin.java');
   fs.writeFileSync(appUpdaterPluginPath, APP_UPDATER_PLUGIN_JAVA, 'utf8');
   console.log(`[configure-android-native] Wrote ${appUpdaterPluginPath}`);
+
+  const deviceHardwareInfoPluginPath = path.join(targetPkgDir, 'DeviceHardwareInfoPlugin.java');
+  fs.writeFileSync(deviceHardwareInfoPluginPath, DEVICE_HARDWARE_INFO_PLUGIN_JAVA, 'utf8');
+  console.log(`[configure-android-native] Wrote ${deviceHardwareInfoPluginPath}`);
+
+  const pdfDownloadPluginPath = path.join(targetPkgDir, 'PdfDownloadPlugin.java');
+  fs.writeFileSync(pdfDownloadPluginPath, PDF_DOWNLOAD_PLUGIN_JAVA, 'utf8');
+  console.log(`[configure-android-native] Wrote ${pdfDownloadPluginPath}`);
+
+  const phoneHintPluginPath = path.join(targetPkgDir, 'PhoneNumberHintPlugin.java');
+  fs.writeFileSync(phoneHintPluginPath, PHONE_NUMBER_HINT_PLUGIN_JAVA, 'utf8');
+  console.log(`[configure-android-native] Wrote ${phoneHintPluginPath}`);
 
   const pluginPath = path.join(targetPkgDir, 'ScreenSecurityPlugin.java');
   fs.writeFileSync(pluginPath, SCREEN_SECURITY_PLUGIN_JAVA, 'utf8');

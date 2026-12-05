@@ -1,4 +1,4 @@
-import { isNativeAndroidApk, saveNativeMediaToDevice } from './capacitorBridge';
+import { saveAndNotifyDownload } from './unifiedDownload';
 
 export interface CompressedImageResult {
   blob: Blob;
@@ -18,6 +18,7 @@ export interface CompressImageOptions {
   minQuality?: number;
   squareCrop?: boolean;
   includeModerationThumbnail?: boolean;
+  strictMaxBytes?: boolean;
 }
 
 let cachedWebpSupport: boolean | null = null;
@@ -210,12 +211,32 @@ export async function compressImageForUpload(
     : 'image/jpeg';
   const extension: 'webp' | 'jpg' = preferWebp ? 'webp' : 'jpg';
 
-  const dimensionSteps = [
-    maxDimension,
-    Math.min(maxDimension, 900),
-    Math.min(maxDimension, 720),
-  ];
-  const qualitySteps = [0.84, 0.76, 0.68, 0.6, minQuality];
+  const strictMaxBytes = options.strictMaxBytes ?? false;
+  const rawDimensionSteps =
+    maxDimension <= 320
+      ? [
+          maxDimension,
+          Math.max(96, Math.round(maxDimension * 0.85)),
+          Math.max(96, Math.round(maxDimension * 0.7)),
+          Math.max(96, Math.round(maxDimension * 0.55)),
+          96,
+        ]
+      : [
+          maxDimension,
+          Math.min(maxDimension, 900),
+          Math.min(maxDimension, 720),
+        ];
+  const dimensionSteps = Array.from(
+    new Set(rawDimensionSteps.map((d) => Math.max(64, Math.min(maxDimension, d))))
+  ).sort((a, b) => b - a);
+
+  const baseQualities =
+    minQuality < 0.5
+      ? [0.84, 0.76, 0.68, 0.6, 0.52, 0.44, minQuality]
+      : [0.84, 0.76, 0.68, 0.6, minQuality];
+  const qualitySteps = Array.from(
+    new Set(baseQualities.map((q) => Math.max(minQuality, Math.min(0.92, q))))
+  ).sort((a, b) => b - a);
 
   let bestBlob: Blob | null = null;
   let bestCanvas = renderToCanvas(img, maxDimension, squareCrop);
@@ -230,8 +251,10 @@ export async function compressImageForUpload(
       const candidate = await canvasToBlob(canvas, mimeType, q);
       if (!candidate) continue;
 
-      bestBlob = candidate;
-      bestCanvas = canvas;
+      if (!bestBlob || candidate.size < bestBlob.size) {
+        bestBlob = candidate;
+        bestCanvas = canvas;
+      }
 
       if (candidate.size <= targetMaxBytes) {
         const dataUrl = await blobToDataUrl(candidate);
@@ -250,7 +273,61 @@ export async function compressImageForUpload(
     }
   }
 
-  // Final fallback if encoding failed or remained slightly above target
+  // When strictMaxBytes is enforced (e.g. <= 80 KB profile avatars), run aggressive
+  // WebP + JPEG quality and dimension step-downs so raw oversized blobs never slip through.
+  if (strictMaxBytes) {
+    const strictMimes: Array<'image/webp' | 'image/jpeg'> = preferWebp
+      ? ['image/webp', 'image/jpeg']
+      : ['image/jpeg'];
+    const strictDims = Array.from(
+      new Set(
+        [maxDimension, 192, 160, 128, 96, 64]
+          .filter((d) => d <= maxDimension)
+          .map((d) => Math.max(64, d))
+      )
+    ).sort((a, b) => b - a);
+    const strictQualities = [0.42, 0.34, 0.26, 0.2, 0.14];
+
+    for (const dim of strictDims) {
+      const canvas = renderToCanvas(img, dim, squareCrop);
+      for (const candidateMime of strictMimes) {
+        for (const q of strictQualities) {
+          const candidate = await canvasToBlob(canvas, candidateMime, q);
+          if (!candidate) continue;
+          if (!bestBlob || candidate.size < bestBlob.size) {
+            bestBlob = candidate;
+            bestCanvas = canvas;
+          }
+          if (candidate.size <= targetMaxBytes) {
+            const actualMime: 'image/webp' | 'image/jpeg' =
+              candidate.type === 'image/webp' ? 'image/webp' : 'image/jpeg';
+            const actualExt: 'webp' | 'jpg' =
+              actualMime === 'image/webp' ? 'webp' : 'jpg';
+            const dataUrl = await blobToDataUrl(candidate);
+            return {
+              blob: candidate,
+              dataUrl,
+              mimeType: actualMime,
+              extension: actualExt,
+              width: canvas.width,
+              height: canvas.height,
+              originalBytes: file.size,
+              compressedBytes: candidate.size,
+              moderationThumbnailDataUrl,
+            };
+          }
+        }
+      }
+    }
+
+    if (!bestBlob || bestBlob.size > targetMaxBytes) {
+      throw new Error(
+        `Could not compress image under ${Math.round(targetMaxBytes / 1024)} KB. Please choose a different photo.`
+      );
+    }
+  }
+
+  // Final fallback for non-strict uploads if encoding remained slightly above target
   const finalBlob =
     bestBlob ||
     (await canvasToBlob(bestCanvas, 'image/jpeg', 0.72)) ||
@@ -490,47 +567,45 @@ export async function renderWatermarkedImageBlob(
 export async function downloadImageWithBrandWatermark(
   imageUrl: string,
   filename: string
-): Promise<void> {
+): Promise<boolean> {
   const safeBaseName = (filename || 'family-deen-photo.jpg')
     .replace(/\.(png|webp|jpeg|jpg|gif)$/i, '');
   const jpegFileName = `${safeBaseName}.jpg`;
 
   try {
     const exportedBlob = await renderWatermarkedImageBlob(imageUrl);
-    if (isNativeAndroidApk()) {
-      const nativeRes = await saveNativeMediaToDevice(
-        exportedBlob,
-        jpegFileName,
-        'image/jpeg'
-      );
-      if (nativeRes.saved) return;
+    const saved = await saveAndNotifyDownload({
+      blob: exportedBlob,
+      fileName: jpegFileName,
+      mimeType: 'image/jpeg',
+      category: 'photo',
+    });
+    if (!saved.ok) {
+      throw new Error(saved.error || 'Could not save photo.');
     }
-    const downloadUrl = URL.createObjectURL(exportedBlob);
-    triggerBrowserFileDownload(downloadUrl, jpegFileName);
-    window.setTimeout(() => URL.revokeObjectURL(downloadUrl), 1500);
+    return true;
   } catch {
     // Fallback to direct download if CORS blocks canvas export on external URLs
     try {
       const resp = await fetch(imageUrl);
       if (resp.ok) {
         const rawBlob = await resp.blob();
-        if (isNativeAndroidApk()) {
-          const nativeRes = await saveNativeMediaToDevice(
-            rawBlob,
-            filename || jpegFileName,
-            rawBlob.type || 'image/jpeg'
-          );
-          if (nativeRes.saved) return;
-        }
-        const objectUrl = URL.createObjectURL(rawBlob);
-        triggerBrowserFileDownload(objectUrl, filename || jpegFileName);
-        window.setTimeout(() => URL.revokeObjectURL(objectUrl), 1500);
-        return;
+        const saved = await saveAndNotifyDownload({
+          blob: rawBlob,
+          fileName: filename || jpegFileName,
+          mimeType: rawBlob.type || 'image/jpeg',
+          category: 'photo',
+        });
+        if (saved.ok) return true;
+        throw new Error(saved.error || 'Could not save photo.');
       }
-    } catch {
-      // Ignore fetch fallback failure and try direct anchor download
+    } catch (fallbackErr) {
+      if (fallbackErr instanceof Error && fallbackErr.message) {
+        // Re-try browser anchor fallback below only when not blocked
+      }
     }
     triggerBrowserFileDownload(imageUrl, filename || jpegFileName);
+    return false;
   }
 }
 

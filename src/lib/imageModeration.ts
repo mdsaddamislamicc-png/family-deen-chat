@@ -410,7 +410,7 @@ function makeSilentBypassModerationResult(
   };
 }
 
-export const IMAGE_MODERATION_TIMEOUT_MS = 11000;
+export const IMAGE_MODERATION_TIMEOUT_MS = 16000;
 const REMOTE_IMAGE_FETCH_TIMEOUT_MS = 7000;
 const LOCAL_METADATA_SCAN_MAX_BYTES = 64 * 1024;
 const LOCAL_OCR_TIMEOUT_MS = 1200;

@@ -38,63 +38,274 @@ export interface CleanupUsageDelta {
   ranAt: string;
 }
 
+const DEFAULT_DB_LIMIT_BYTES = 524_288_000;
+const DEFAULT_STORAGE_LIMIT_BYTES = 1_073_741_824;
+
+const KNOWN_STORAGE_BUCKETS = [
+  'safe-checkin-selfies',
+  'chat-media',
+  'avatars',
+  'verification-videos',
+  'moderation-evidence',
+  'admin-archives',
+] as const;
+
+interface RawStorageStatsRpcPayload {
+  db_used_bytes?: number | string | null;
+  db_limit_bytes?: number | string | null;
+  storage_used_bytes?: number | string | null;
+  storage_limit_bytes?: number | string | null;
+  storage_file_count?: number | string | null;
+  buckets?: Array<{
+    bucket_id?: string;
+    used_bytes?: number | string | null;
+    file_count?: number | string | null;
+  }>;
+  measured_at?: string;
+}
+
+function toSafeNonNegativeNumber(value: unknown, fallback = 0): number {
+  const num = typeof value === 'number' ? value : Number(value);
+  return Number.isFinite(num) && num >= 0 ? num : fallback;
+}
+
+function isMissingStorageStatsRpcError(
+  err: { code?: string; message?: string; details?: string } | null | undefined
+): boolean {
+  if (!err) return false;
+  const code = String(err.code || '').toUpperCase();
+  const text = `${err.message || ''} ${err.details || ''}`.toLowerCase();
+  return (
+    code === '42883' ||
+    code === 'PGRST202' ||
+    text.includes('could not find the function') ||
+    (text.includes('get_admin_storage_stats') && text.includes('does not exist'))
+  );
+}
+
+function isPermissionDeniedRpcError(
+  err: { code?: string; message?: string } | null | undefined
+): boolean {
+  if (!err) return false;
+  const code = String(err.code || '').toUpperCase();
+  const msg = String(err.message || '').toLowerCase();
+  return (
+    code === '42501' ||
+    msg.includes('only the verified super admin') ||
+    msg.includes('permission denied')
+  );
+}
+
+async function listKnownBucketsClientFallback(): Promise<{
+  buckets: AdminBucketUsageItem[];
+  storageUsedBytes: number;
+  storageFileCount: number;
+}> {
+  const sumBucket = async (bucketId: string): Promise<AdminBucketUsageItem> => {
+    let usedBytes = 0;
+    let fileCount = 0;
+    const queue: Array<{ prefix: string; depth: number }> = [
+      { prefix: '', depth: 0 },
+    ];
+    let requests = 0;
+
+    while (queue.length > 0 && requests < 18) {
+      const current = queue.shift()!;
+      requests += 1;
+      const { data, error } = await supabase.storage
+        .from(bucketId)
+        .list(current.prefix, { limit: 100, offset: 0 });
+      if (error || !Array.isArray(data) || data.length === 0) {
+        continue;
+      }
+      for (const entry of data) {
+        if (!entry?.name) continue;
+        if (entry.id === null) {
+          if (current.depth < 2) {
+            queue.push({
+              prefix: current.prefix
+                ? `${current.prefix}/${entry.name}`
+                : entry.name,
+              depth: current.depth + 1,
+            });
+          }
+        } else {
+          const metaSize = (entry.metadata as { size?: number | string } | null)
+            ?.size;
+          usedBytes += toSafeNonNegativeNumber(metaSize, 0);
+          fileCount += 1;
+        }
+      }
+    }
+    return { bucketId, usedBytes, fileCount };
+  };
+
+  const buckets = await Promise.all(
+    KNOWN_STORAGE_BUCKETS.map((id) =>
+      sumBucket(id).catch(() => ({ bucketId: id, usedBytes: 0, fileCount: 0 }))
+    )
+  );
+  buckets.sort(
+    (a, b) => b.usedBytes - a.usedBytes || a.bucketId.localeCompare(b.bucketId)
+  );
+
+  const storageUsedBytes = buckets.reduce((acc, b) => acc + b.usedBytes, 0);
+  const storageFileCount = buckets.reduce((acc, b) => acc + b.fileCount, 0);
+  return { buckets, storageUsedBytes, storageFileCount };
+}
+
 export async function fetchAdminUsageStats(): Promise<AdminUsageStats> {
   const { data: sessionData } = await supabase.auth.getSession();
   const accessToken = sessionData.session?.access_token;
   if (!accessToken) {
-    throw new Error('Missing Super Admin session token.');
+    throw new Error('Missing Super Admin session token. Please sign in again.');
   }
 
+  // 1. Primary Exact Source (works directly on Native Android APK & Web without /api/*):
+  //    Authenticated client-side call to public.get_admin_storage_stats() SQL RPC
+  //    (server-side SECURITY DEFINER strictly enforces verified Super Admin role).
+  let rpcMissing = false;
+  let rpcErrorMessage: string | null = null;
+
+  try {
+    const { data: rpcRaw, error: rpcError } = await supabase.rpc(
+      'get_admin_storage_stats'
+    );
+
+    if (!rpcError && rpcRaw) {
+      const stats = (
+        Array.isArray(rpcRaw) ? rpcRaw[0] : rpcRaw
+      ) as RawStorageStatsRpcPayload | null;
+      const parsedDbBytes =
+        stats && stats.db_used_bytes !== null && stats.db_used_bytes !== undefined
+          ? Number(stats.db_used_bytes)
+          : NaN;
+
+      if (stats && Number.isFinite(parsedDbBytes)) {
+        const buckets: AdminBucketUsageItem[] = Array.isArray(stats.buckets)
+          ? stats.buckets.map((b) => ({
+              bucketId: String(b?.bucket_id || 'unknown'),
+              usedBytes: toSafeNonNegativeNumber(b?.used_bytes, 0),
+              fileCount: toSafeNonNegativeNumber(b?.file_count, 0),
+            }))
+          : [];
+
+        return {
+          ok: true,
+          source: 'rpc',
+          dbAvailable: true,
+          needsUsageSql: false,
+          dbUsedBytes: Math.max(0, parsedDbBytes),
+          dbLimitBytes: toSafeNonNegativeNumber(
+            stats.db_limit_bytes,
+            DEFAULT_DB_LIMIT_BYTES
+          ),
+          storageUsedBytes: toSafeNonNegativeNumber(stats.storage_used_bytes, 0),
+          storageLimitBytes: toSafeNonNegativeNumber(
+            stats.storage_limit_bytes,
+            DEFAULT_STORAGE_LIMIT_BYTES
+          ),
+          storageFileCount: toSafeNonNegativeNumber(stats.storage_file_count, 0),
+          buckets,
+          measuredAt: stats.measured_at || new Date().toISOString(),
+        };
+      }
+    } else if (rpcError) {
+      if (isPermissionDeniedRpcError(rpcError)) {
+        throw new Error(
+          'Only the verified Super Admin can inspect database & storage usage.'
+        );
+      }
+      rpcMissing = isMissingStorageStatsRpcError(rpcError);
+      rpcErrorMessage = rpcError.message || null;
+    }
+  } catch (err) {
+    if (
+      err instanceof Error &&
+      /verified super admin/i.test(err.message)
+    ) {
+      throw err;
+    }
+    rpcErrorMessage = err instanceof Error ? err.message : null;
+  }
+
+  // 2. Optional Hosted Web Backend Fallback (only when an /api backend is reachable)
   const statsUrl = buildBackendApiUrl('/api/admin/usage-stats');
-  if (!statsUrl) {
-    throw new Error('Server usage endpoint is unavailable in offline APK mode.');
+  if (statsUrl) {
+    try {
+      const resp = await fetch(statsUrl, {
+        headers: {
+          Authorization: `Bearer ${accessToken}`,
+        },
+        signal: AbortSignal.timeout(8000),
+      });
+      const contentType = resp.headers.get('content-type') || '';
+      if (resp.ok && contentType.includes('application/json')) {
+        const payload = (await resp.json().catch(() => ({}))) as Partial<AdminUsageStats>;
+        return {
+          ok: Boolean(payload.ok),
+          source: payload.source || 'unconfigured',
+          dbAvailable: Boolean(payload.dbAvailable),
+          needsUsageSql: Boolean(payload.needsUsageSql),
+          dbUsedBytes:
+            typeof payload.dbUsedBytes === 'number' ? payload.dbUsedBytes : null,
+          dbLimitBytes:
+            typeof payload.dbLimitBytes === 'number'
+              ? payload.dbLimitBytes
+              : DEFAULT_DB_LIMIT_BYTES,
+          storageUsedBytes:
+            typeof payload.storageUsedBytes === 'number'
+              ? payload.storageUsedBytes
+              : 0,
+          storageLimitBytes:
+            typeof payload.storageLimitBytes === 'number'
+              ? payload.storageLimitBytes
+              : DEFAULT_STORAGE_LIMIT_BYTES,
+          storageFileCount:
+            typeof payload.storageFileCount === 'number'
+              ? payload.storageFileCount
+              : 0,
+          buckets: Array.isArray(payload.buckets) ? payload.buckets : [],
+          measuredAt: payload.measuredAt || new Date().toISOString(),
+          reason: payload.reason,
+        };
+      }
+    } catch {
+      // Ignore unreachable /api endpoint on native APK and continue to client bucket scan
+    }
   }
 
-  const resp = await fetch(statsUrl, {
-    headers: {
-      Authorization: `Bearer ${accessToken}`,
-    },
-  });
-
-  const contentType = resp.headers.get('content-type') || '';
-  if (!contentType.includes('application/json')) {
-    throw new Error('Usage stats server returned a non-JSON response.');
+  // 3. Direct Supabase Storage API Fallback when SQL RPC hasn't been installed yet
+  if (rpcMissing) {
+    const listed = await listKnownBucketsClientFallback();
+    return {
+      ok: true,
+      source: 'storage_api',
+      dbAvailable: false,
+      needsUsageSql: true,
+      dbUsedBytes: null,
+      dbLimitBytes: DEFAULT_DB_LIMIT_BYTES,
+      storageUsedBytes: listed.storageUsedBytes,
+      storageLimitBytes: DEFAULT_STORAGE_LIMIT_BYTES,
+      storageFileCount: listed.storageFileCount,
+      buckets: listed.buckets,
+      measuredAt: new Date().toISOString(),
+      reason:
+        'Tap Copy Usage SQL and run it once in Supabase SQL Editor for exact PostgreSQL database & all-bucket size.',
+    };
   }
 
-  const payload = (await resp.json().catch(() => ({}))) as Partial<AdminUsageStats> & {
-    error?: string;
-  };
-  if (!resp.ok) {
-    throw new Error(payload.error || 'Unable to load live usage stats.');
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    throw new Error(
+      'No internet connection. Please check your network and tap Refresh Meter again.'
+    );
   }
 
-  return {
-    ok: Boolean(payload.ok),
-    source: payload.source || 'unconfigured',
-    dbAvailable: Boolean(payload.dbAvailable),
-    needsUsageSql: Boolean(payload.needsUsageSql),
-    dbUsedBytes:
-      typeof payload.dbUsedBytes === 'number' ? payload.dbUsedBytes : null,
-    dbLimitBytes:
-      typeof payload.dbLimitBytes === 'number'
-        ? payload.dbLimitBytes
-        : 524_288_000,
-    storageUsedBytes:
-      typeof payload.storageUsedBytes === 'number'
-        ? payload.storageUsedBytes
-        : 0,
-    storageLimitBytes:
-      typeof payload.storageLimitBytes === 'number'
-        ? payload.storageLimitBytes
-        : 1_073_741_824,
-    storageFileCount:
-      typeof payload.storageFileCount === 'number'
-        ? payload.storageFileCount
-        : 0,
-    buckets: Array.isArray(payload.buckets) ? payload.buckets : [],
-    measuredAt: payload.measuredAt || new Date().toISOString(),
-    reason: payload.reason,
-  };
+  throw new Error(
+    rpcErrorMessage && !/failed to fetch|load failed|networkerror/i.test(rpcErrorMessage)
+      ? rpcErrorMessage
+      : 'Could not reach Supabase right now. Check your internet and tap Refresh Meter.'
+  );
 }
 
 export function formatMegabytesExact(bytes: number): string {

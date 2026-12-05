@@ -308,10 +308,15 @@ import {
   type NativeIncomingCallPayload,
   registerCapacitorAppStateChange,
   registerCapacitorBackButton,
+  registerNativeAppUrlOpenListener,
   subscribeNativeAndroidPushEvents,
   subscribeNativeIncomingCall,
   syncNativeCallWatcherSession,
 } from './lib/capacitorBridge';
+import {
+  consumePasswordRecoveryUrl,
+  isInlineOtpResetInProgress,
+} from './lib/passwordRecovery';
 import { AppHeader } from './components/AppHeader';
 import { AuthScreen } from './components/AuthScreen';
 import { Avatar } from './components/Avatar';
@@ -2999,6 +3004,7 @@ export default function App() {
         syncNativeWatcherFromAuthSession(session);
       }
       if (event === 'USER_UPDATED') return;
+      if (isInlineOtpResetInProgress()) return;
       if (event === 'SIGNED_IN') {
         isNewSignInRef.current = true;
         setSuperAdminModalOpen(false);
@@ -3014,6 +3020,58 @@ export default function App() {
       authSub.subscription.unsubscribe();
     };
   }, [loadAppData]);
+
+  // Native Android deep link handler (familydeenchat://reset-password) for cold-start and warm-resume
+  // password recovery emails, plus direct ?token_hash=&type=recovery support on web.
+  useEffect(() => {
+    let active = true;
+    let cleanupNative: (() => void) | null = null;
+
+    const handleRecoveryUrl = async (rawUrl: string) => {
+      if (!active) return;
+      const result = await consumePasswordRecoveryUrl(rawUrl, supabase.auth);
+      if (!active || !result.handled) return;
+
+      if (typeof window !== 'undefined' && !isNativeCapacitorPlatform()) {
+        window.history.replaceState(null, '', window.location.pathname);
+      }
+
+      if (result.ok) {
+        setRecoveryNewPassword('');
+        setRecoveryConfirmPassword('');
+        setRecoveryError(null);
+        setPasswordRecoveryOpen(true);
+        showToast('Reset link verified. Enter your new password.');
+      } else {
+        showToast(
+          result.error ||
+            'Reset link expired. Use the 6-digit email OTP in Forgot Password.'
+        );
+      }
+    };
+
+    void registerNativeAppUrlOpenListener((url) => {
+      void handleRecoveryUrl(url);
+    }).then((unsubscribe) => {
+      if (!active) {
+        unsubscribe();
+      } else {
+        cleanupNative = unsubscribe;
+      }
+    });
+
+    if (typeof window !== 'undefined' && !isNativeCapacitorPlatform()) {
+      const search = window.location.search || '';
+      if (search.includes('token_hash=') && search.includes('type=recovery')) {
+        void handleRecoveryUrl(window.location.href);
+      }
+    }
+
+    return () => {
+      active = false;
+      cleanupNative?.();
+    };
+  }, [showToast]);
 
   // Realtime subscriptions for profiles, chat_requests, and messages (paused while Super Admin Full-App Gatekeeper is locked)
   useEffect(() => {

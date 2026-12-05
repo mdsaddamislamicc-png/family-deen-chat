@@ -59,6 +59,7 @@ import {
   SosAlertRecord,
 } from '../lib/supabase';
 import { useBackHandler } from '../lib/backNavigation';
+import { saveAndNotifyDownload } from '../lib/unifiedDownload';
 import { Avatar } from './Avatar';
 
 interface SosDispatchAssistantCardProps {
@@ -774,15 +775,15 @@ export const SosAlertsFeed: React.FC<SosAlertsFeedProps> = ({
           : mime.includes('png')
             ? 'png'
             : 'jpg';
-        const objectUrl = URL.createObjectURL(blob);
-        const a = document.createElement('a');
-        a.href = objectUrl;
-        a.download = `sos-evidence-${alert.id.slice(0, 8)}.${ext}`;
-        a.rel = 'noopener noreferrer';
-        document.body.appendChild(a);
-        a.click();
-        document.body.removeChild(a);
-        window.setTimeout(() => URL.revokeObjectURL(objectUrl), 1500);
+        const res = await saveAndNotifyDownload({
+          blob,
+          fileName: `sos-evidence-${alert.id.slice(0, 8)}.${ext}`,
+          mimeType: blob.type || 'image/jpeg',
+          category: 'photo',
+        });
+        if (!res.ok) {
+          throw new Error(res.error || 'Could not save SOS photo.');
+        }
       } catch {
         const a = document.createElement('a');
         a.href = targetUrl;

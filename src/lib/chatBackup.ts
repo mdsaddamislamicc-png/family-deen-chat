@@ -12,6 +12,7 @@ import {
   FamilyProfile,
   isDeletedMessage,
 } from './supabase';
+import { saveAndNotifyDownload } from './unifiedDownload';
 
 export const BACKUP_FORMAT_VERSION = 'fdc-backup-v1' as const;
 const PBKDF2_ITERATIONS = 250_000;
@@ -220,15 +221,13 @@ function detectMediaKindFromMessage(msg: ChatMessage): CachedMediaKind {
 }
 
 function triggerFileDownload(blob: Blob, fileName: string): void {
-  const url = URL.createObjectURL(blob);
-  const link = document.createElement('a');
-  link.href = url;
-  link.download = fileName;
-  link.rel = 'noopener noreferrer';
-  document.body.appendChild(link);
-  link.click();
-  document.body.removeChild(link);
-  window.setTimeout(() => URL.revokeObjectURL(url), 2500);
+  void saveAndNotifyDownload({
+    blob,
+    fileName,
+    mimeType: 'application/json',
+    category: 'document',
+    titleOverride: 'Backup saved to Downloads',
+  });
 }
 
 export function canShareBackupFileOnDevice(file?: File): boolean {

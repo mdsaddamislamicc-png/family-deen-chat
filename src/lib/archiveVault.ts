@@ -19,6 +19,12 @@ import {
   formatCallDurationTimer,
   parseCallHistoryContent,
 } from './webrtcCall';
+import {
+  isNativePdfDownloadAvailable,
+  openSavedNativePdf,
+  savePdfToDownloads,
+} from './capacitorBridge';
+import { publishSavedDownloadBanner } from './unifiedDownload';
 
 const A4_PX_WIDTH = 1654; // 200 DPI A4 width
 const A4_PX_HEIGHT = 2339; // 200 DPI A4 height
@@ -1734,7 +1740,90 @@ export async function purgeStagedArchiveFromBucket(
   }
 }
 
-export function triggerLocalPdfDownload(blob: Blob, fileName: string): void {
+export interface TriggerLocalPdfDownloadResult {
+  ok: boolean;
+  mode: 'web' | 'native_downloads';
+  fileName: string;
+  cacheFileName?: string;
+  savedToPublicDownloads?: boolean;
+  canOpen?: boolean;
+  error?: string;
+}
+
+function blobToBase64String(blob: Blob): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onerror = () => {
+      reject(new Error('Could not read PDF file bytes for download.'));
+    };
+    reader.onload = () => {
+      const result = typeof reader.result === 'string' ? reader.result : '';
+      const commaIdx = result.indexOf(',');
+      if (commaIdx < 0 || commaIdx >= result.length - 1) {
+        reject(new Error('PDF encoding produced empty data.'));
+        return;
+      }
+      resolve(result.slice(commaIdx + 1));
+    };
+    reader.readAsDataURL(blob);
+  });
+}
+
+export async function triggerLocalPdfDownload(
+  blob: Blob,
+  fileName: string
+): Promise<TriggerLocalPdfDownloadResult> {
+  if (isNativePdfDownloadAvailable()) {
+    try {
+      const base64Data = await blobToBase64String(blob);
+      const saved = await savePdfToDownloads(base64Data, fileName, {
+        showToast: false,
+      });
+      if (saved.ok) {
+        publishSavedDownloadBanner({
+          fileName: saved.fileName,
+          category: 'pdf',
+          mimeType: 'application/pdf',
+          mode: 'native',
+          savedToPublic: saved.savedToPublicDownloads,
+          folderLabel:
+            saved.folderLabel ||
+            (saved.savedToPublicDownloads
+              ? 'Downloads/FamilyDeenChat'
+              : 'App Storage'),
+          sizeBytes: saved.bytesWritten || blob.size,
+          cacheFileName: saved.cacheFileName || undefined,
+          canOpen: saved.canOpen,
+          isPdfPluginCache: true,
+        });
+        return {
+          ok: true,
+          mode: 'native_downloads',
+          fileName: saved.fileName,
+          cacheFileName: saved.cacheFileName || undefined,
+          savedToPublicDownloads: saved.savedToPublicDownloads,
+          canOpen: saved.canOpen,
+        };
+      }
+      return {
+        ok: false,
+        mode: 'native_downloads',
+        fileName,
+        error: saved.error,
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        mode: 'native_downloads',
+        fileName,
+        error:
+          err instanceof Error
+            ? err.message
+            : 'Could not save PDF to Downloads.',
+      };
+    }
+  }
+
   const objectUrl = URL.createObjectURL(blob);
   const link = document.createElement('a');
   link.href = objectUrl;
@@ -1746,4 +1835,28 @@ export function triggerLocalPdfDownload(blob: Blob, fileName: string): void {
     URL.revokeObjectURL(objectUrl);
     link.remove();
   }, 1500);
+  publishSavedDownloadBanner({
+    fileName,
+    category: 'pdf',
+    mimeType: 'application/pdf',
+    mode: 'web',
+    savedToPublic: true,
+    folderLabel: 'Downloads',
+    sizeBytes: blob.size,
+    blob,
+  });
+  return {
+    ok: true,
+    mode: 'web',
+    fileName,
+  };
 }
+
+export async function openNativeArchivePdf(
+  cacheFileName: string,
+  mode: 'view' | 'share' = 'view',
+  displayName?: string
+): Promise<{ ok: boolean; modeUsed?: 'view' | 'share'; error?: string }> {
+  return openSavedNativePdf(cacheFileName, mode, displayName);
+}
+
