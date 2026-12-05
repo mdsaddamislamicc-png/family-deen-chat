@@ -2,7 +2,7 @@ import { supabase, type ModerationActionType } from './supabase';
 import { createLocalModerationThumbnail } from './mediaOptimization';
 import { isNativeCapacitorPlatform } from './capacitorBridge';
 
-export const EXPLICIT_IMAGE_CONFIDENCE_THRESHOLD = 0.90;
+export const EXPLICIT_IMAGE_CONFIDENCE_THRESHOLD = 0.82;
 
 export function getModerationApiBaseUrl(): string {
   try {
@@ -22,10 +22,19 @@ function buildModerationApiUrl(path: string): string | null {
   return base ? `${base}${path}` : path;
 }
 
+export function isImageModerationAvailable(): boolean {
+  // Always available: runs fast local metadata/OCR screen plus hosted /api/moderate-image
+  // and/or authenticated Supabase Edge Function "moderate-image" on native Android APK.
+  return true;
+}
+
 export const DEFAULT_SAFE_FEEDBACK_NOTE =
   'This photo is safe and normal for everyday family chat';
 
-export const MODERATION_REMOVED_MESSAGE = '🚫 Removed by Family Safety AI';
+export const MODERATION_REMOVED_MESSAGE =
+  '⚠️ Policy Violation: Inappropriate photo automatically removed';
+export const PREVIOUS_MODERATION_REMOVED_MESSAGE =
+  '🚫 Removed by Family Safety AI';
 export const LEGACY_REDACTED_MODERATION_MESSAGE =
   '⚠️ This photo violated Family Deen Chat modesty rules and was automatically deleted.';
 export const REDACTED_MODERATION_MESSAGE = MODERATION_REMOVED_MESSAGE;
@@ -34,6 +43,8 @@ const LOCAL_FEEDBACK_KEY = 'fdc_moderation_feedback_v1';
 const CHECKED_PHOTOS_PREFIX = 'fdc_checked_photo_ids_';
 const LOG_META_KEY = 'fdc_moderation_log_meta_v1';
 const REVIEWED_SAFE_LOGS_KEY = 'fdc_reviewed_safe_logs_v1';
+const EDGE_FN_NOT_FOUND_COOLDOWN_MS = 3 * 60 * 1000;
+let edgeFunctionUnavailableUntilMs = 0;
 
 function createTimeoutSignal(ms: number): {
   signal: AbortSignal;
@@ -58,8 +69,40 @@ export function isModerationRemovedContent(
   return (
     content === MODERATION_REMOVED_MESSAGE ||
     content.startsWith(MODERATION_REMOVED_MESSAGE) ||
+    content === PREVIOUS_MODERATION_REMOVED_MESSAGE ||
+    content.startsWith(PREVIOUS_MODERATION_REMOVED_MESSAGE) ||
     content === LEGACY_REDACTED_MODERATION_MESSAGE
   );
+}
+
+/**
+ * Extracts the bucket-relative Supabase Storage object path for a `chat-media` URL or stored path.
+ * Handles `/storage/v1/object/public/chat-media/...`, `/sign/chat-media/...`, `/authenticated/chat-media/...`,
+ * query parameters, and percent-encoded segments safely.
+ */
+export function extractChatMediaStoragePath(
+  mediaPath?: string | null,
+  mediaUrl?: string | null
+): string | null {
+  const cleanDirect = (mediaPath || '').trim().replace(/^\/+/, '');
+  if (cleanDirect) {
+    return cleanDirect.replace(/^chat-media\//i, '');
+  }
+  const rawUrl = (mediaUrl || '').trim();
+  if (!rawUrl || !rawUrl.includes('/chat-media/')) {
+    return null;
+  }
+  const withoutQuery = rawUrl.split('?')[0].split('#')[0];
+  const marker = '/chat-media/';
+  const idx = withoutQuery.indexOf(marker);
+  if (idx === -1) return null;
+  const suffix = withoutQuery.slice(idx + marker.length).replace(/^\/+/, '');
+  if (!suffix) return null;
+  try {
+    return decodeURIComponent(suffix);
+  } catch {
+    return suffix;
+  }
 }
 
 export function extractMessageIdFromEvidencePath(
@@ -347,22 +390,217 @@ export interface ImageModerationApiResult {
   blockedBySafetyFilter?: boolean;
   quotaSkipped?: boolean;
   silentBypass?: boolean;
+  transientUnavailable?: boolean;
+  source?: 'local_fast_guard' | 'backend_api' | 'supabase_edge_function';
   error?: string;
 }
 
-function makeSilentBypassModerationResult(): ImageModerationApiResult {
+function makeSilentBypassModerationResult(
+  transientUnavailable = true,
+  reasoning = ''
+): ImageModerationApiResult {
   return {
     safe: true,
     flagged: false,
     confidence: 0,
     category: 'moderation_skipped_offline',
-    reasoning: '',
+    reasoning,
     silentBypass: true,
+    transientUnavailable,
   };
 }
 
-export const IMAGE_MODERATION_TIMEOUT_MS = 45000;
-const REMOTE_IMAGE_FETCH_TIMEOUT_MS = 10000;
+export const IMAGE_MODERATION_TIMEOUT_MS = 11000;
+const REMOTE_IMAGE_FETCH_TIMEOUT_MS = 7000;
+const LOCAL_METADATA_SCAN_MAX_BYTES = 64 * 1024;
+const LOCAL_OCR_TIMEOUT_MS = 1200;
+
+interface LocalExplicitRule {
+  category: string;
+  label: string;
+  pattern: RegExp;
+}
+
+// High-precision explicit adult domains & unmistakable NSFW screenshot phrases.
+// Carefully word-bounded so normal family photos, filenames, receipts, and Islamic text never trigger.
+const LOCAL_EXPLICIT_SCREENSHOT_RULES: LocalExplicitRule[] = [
+  {
+    category: 'adult_website_screenshot',
+    label: 'explicit adult website domain/brand',
+    pattern:
+      /(?:^|[\s/_.\-:@(])(pornhub|xvideos|xnxx|xhamster|redtube|youporn|tube8|spankbang|eporner|brazzers|bangbros|realitykings|naughtyamerica|blackedraw|onlyfans|fansly|chaturbate|stripchat|bongacams|livejasmin|myfreecams|cam4|camsoda|nhentai|hentaihaven|hanime|rule34|e-hentai|fapello|erome|javhd|javguru|missav|hqporner|ixxx|thumbzilla|tnaflix|motherless|xozilla|beeg\.com|ok\.xxx|porntrex|txxx|daftsex|fuq\.com|sexvid\.xxx|desipapa|fsiblog|masahub|antarvasna|bhabhixxx|indianpornvideos)(?:$|[\s/_.\-:)@])/i,
+  },
+  {
+    category: 'adult_website_screenshot',
+    label: 'explicit adult video/website title',
+    pattern:
+      /\b(free\s+porn|porn\s*videos?|porno(?:graphy)?|xxx\s*videos?|xxx\s*movies?|hardcore\s*(?:porn|sex|xxx)|nude\s*(?:pics?|photos?|videos?|leaks?)|send\s+nudes|live\s+sex\s*cams?|sex\s*tube|desi\s*(?:sex|porn|xxx|chudai|mms)|indian\s*(?:sex\s*video|porn|xxx)|bhabhi\s*(?:sex|porn|chudai|nude)|stepmom\s*(?:porn|sex|fucked)|milf\s*(?:porn|sex)|gangbang|blowjob|handjob|cumshot|creampie|deepthroat|anal\s*sex|threesome\s*porn|hentai\s*videos?|18\+\s*(?:porn|xxx|sex\s*video)|watch\s+free\s+xxx|adult\s+video\s+tube|nsfw\s+leaks?)\b/i,
+  },
+  {
+    category: 'explicit_violation',
+    label: 'explicit test moderation marker',
+    pattern: /\[test-nsfw-photo\]/i,
+  },
+];
+
+function matchExplicitTextRule(
+  text: string
+): { category: string; label: string } | null {
+  if (!text || text.length < 3) return null;
+  const normalized = text.replace(/[\u200B-\u200D\uFEFF]/g, '').slice(0, 8000);
+  for (const rule of LOCAL_EXPLICIT_SCREENSHOT_RULES) {
+    if (rule.pattern.test(normalized)) {
+      return { category: rule.category, label: rule.label };
+    }
+  }
+  return null;
+}
+
+async function extractReadableHeaderMetadata(blob: Blob): Promise<string> {
+  try {
+    const slice = blob.slice(0, Math.min(blob.size, LOCAL_METADATA_SCAN_MAX_BYTES));
+    const buf = await slice.arrayBuffer();
+    const bytes = new Uint8Array(buf);
+    if (bytes.length < 16) return '';
+
+    const runs: string[] = [];
+    let current = '';
+    for (let i = 0; i < bytes.length; i += 1) {
+      const b = bytes[i];
+      if (b >= 32 && b <= 126) {
+        current += String.fromCharCode(b);
+      } else {
+        if (current.length >= 6) {
+          runs.push(current);
+          if (runs.length >= 160) break;
+        }
+        current = '';
+      }
+    }
+    if (current.length >= 6) {
+      runs.push(current);
+    }
+    return runs.join(' ');
+  } catch {
+    return '';
+  }
+}
+
+interface BrowserTextDetectorInstance {
+  detect: (
+    source: ImageBitmap | HTMLImageElement | HTMLCanvasElement
+  ) => Promise<Array<{ rawValue?: string }>>;
+}
+
+async function tryBrowserNativeOcr(blob: Blob): Promise<string> {
+  if (typeof window === 'undefined' || typeof createImageBitmap !== 'function') {
+    return '';
+  }
+  const DetectorCtor = (
+    window as unknown as {
+      TextDetector?: new () => BrowserTextDetectorInstance;
+    }
+  ).TextDetector;
+  if (typeof DetectorCtor !== 'function') {
+    return '';
+  }
+
+  let bitmap: ImageBitmap | null = null;
+  try {
+    const detector = new DetectorCtor();
+    bitmap = await createImageBitmap(blob);
+    const detected = await Promise.race([
+      detector.detect(bitmap),
+      new Promise<Array<{ rawValue?: string }>>((resolve) =>
+        globalThis.setTimeout(() => resolve([]), LOCAL_OCR_TIMEOUT_MS)
+      ),
+    ]);
+    if (!Array.isArray(detected) || detected.length === 0) return '';
+    return detected
+      .map((item) => (typeof item?.rawValue === 'string' ? item.rawValue.trim() : ''))
+      .filter(Boolean)
+      .join(' ');
+  } catch {
+    return '';
+  } finally {
+    try {
+      bitmap?.close();
+    } catch {
+      // ignore
+    }
+  }
+}
+
+/**
+ * Step A — Instant on-device pre-upload & post-upload check (<100ms typical).
+ * Scans original filename, caption, raw PNG/JPEG header metadata chunks (e.g. screenshot source URL/title),
+ * and native WebView TextDetector OCR when supported by the device. Zero network call, zero API key.
+ */
+export async function runFastLocalImageModerationCheck(params: {
+  fileName?: string | null;
+  caption?: string | null;
+  rawBlob?: Blob | null;
+  imageBlob?: Blob | null;
+}): Promise<ImageModerationApiResult | null> {
+  const fileNameHit = params.fileName
+    ? matchExplicitTextRule(params.fileName)
+    : null;
+  if (fileNameHit) {
+    return {
+      safe: false,
+      flagged: true,
+      confidence: 0.96,
+      category: fileNameHit.category,
+      source: 'local_fast_guard',
+      reasoning: `Blocked pre-upload: image filename matched ${fileNameHit.label}.`,
+    };
+  }
+
+  const captionHit = params.caption
+    ? matchExplicitTextRule(params.caption)
+    : null;
+  if (captionHit) {
+    return {
+      safe: false,
+      flagged: true,
+      confidence: 0.95,
+      category: captionHit.category,
+      source: 'local_fast_guard',
+      reasoning: `Blocked pre-upload: photo caption matched ${captionHit.label}.`,
+    };
+  }
+
+  const metaSource = params.rawBlob || params.imageBlob;
+  if (metaSource instanceof Blob && metaSource.size > 0) {
+    const headerText = await extractReadableHeaderMetadata(metaSource);
+    const metaHit = matchExplicitTextRule(headerText);
+    if (metaHit) {
+      return {
+        safe: false,
+        flagged: true,
+        confidence: 0.96,
+        category: metaHit.category,
+        source: 'local_fast_guard',
+        reasoning: `Blocked pre-upload: screenshot metadata matched ${metaHit.label}.`,
+      };
+    }
+
+    const ocrText = await tryBrowserNativeOcr(metaSource);
+    const ocrHit = matchExplicitTextRule(ocrText);
+    if (ocrHit) {
+      return {
+        safe: false,
+        flagged: true,
+        confidence: 0.94,
+        category: ocrHit.category,
+        source: 'local_fast_guard',
+        reasoning: `Blocked via on-device screenshot OCR: detected ${ocrHit.label}.`,
+      };
+    }
+  }
+
+  return null;
+}
 
 async function blobOrUrlToCanvasBitmap(params: {
   imageBlob?: Blob;
@@ -398,18 +636,18 @@ async function createModerationThumbnailDataUrl(
     imageUrl?: string;
     mimeType?: string;
   },
-  maxDimension = 512,
-  quality = 0.72
+  maxDimension = 640,
+  quality = 0.76
 ): Promise<{
   imageBase64?: string;
   imageUrl?: string;
   mimeType?: string;
 }> {
-  // Fast-path: already-prepared lightweight <= 512px JPEG thumbnail generated at pick/send time
+  // Fast-path: already-prepared lightweight JPEG thumbnail generated at pick/send time
   if (
     params.imageBase64 &&
     params.imageBase64.startsWith('data:image/jpeg;base64,') &&
-    params.imageBase64.length <= 200_000
+    params.imageBase64.length <= 360_000
   ) {
     return {
       imageBase64: params.imageBase64,
@@ -515,21 +753,135 @@ function normalizeServerModerationResponse(
   };
 }
 
+async function invokeSupabaseEdgeImageModeration(
+  payload: {
+    imageBase64?: string;
+    imageUrl?: string;
+    mimeType?: string;
+    allowContextNotes: string[];
+  },
+  timeoutMs: number
+): Promise<
+  | { ok: true; result: ImageModerationApiResult }
+  | { ok: false; notDeployed: boolean; error: string }
+> {
+  if (Date.now() < edgeFunctionUnavailableUntilMs) {
+    return {
+      ok: false,
+      notDeployed: true,
+      error: 'Supabase Edge Function moderate-image is in cooldown (not deployed).',
+    };
+  }
+
+  try {
+    const authHeaders = await getModerationAuthHeaders();
+    if (!authHeaders.Authorization) {
+      return {
+        ok: false,
+        notDeployed: false,
+        error: 'No active user session for moderation.',
+      };
+    }
+
+    const invokePromise = supabase.functions.invoke('moderate-image', {
+      body: {
+        imageBase64: payload.imageBase64,
+        imageUrl: payload.imageBase64 ? undefined : payload.imageUrl,
+        mimeType: payload.mimeType,
+        allowContextNotes: payload.allowContextNotes,
+      },
+      headers: authHeaders,
+    });
+
+    const raced = await Promise.race([
+      invokePromise,
+      new Promise<{ data: null; error: { message: string; status?: number } }>(
+        (resolve) =>
+          globalThis.setTimeout(
+            () =>
+              resolve({
+                data: null,
+                error: { message: 'Supabase Edge Function timed out.' },
+              }),
+            timeoutMs
+          )
+      ),
+    ]);
+
+    if (raced.error) {
+      const errObj = raced.error as {
+        message?: string;
+        status?: number;
+        context?: { status?: number };
+      };
+      const status = errObj.status ?? errObj.context?.status;
+      const msg = String(errObj.message || 'Edge Function invocation failed.');
+      const notDeployed =
+        status === 404 ||
+        /not found|404|Requested function was not found/i.test(msg);
+      if (notDeployed) {
+        edgeFunctionUnavailableUntilMs =
+          Date.now() + EDGE_FN_NOT_FOUND_COOLDOWN_MS;
+      }
+      return { ok: false, notDeployed, error: msg };
+    }
+
+    const data = raced.data as
+      | (Partial<ImageModerationApiResult> & { error?: string })
+      | null;
+    if (
+      data &&
+      typeof data === 'object' &&
+      (typeof data.flagged === 'boolean' || typeof data.safe === 'boolean')
+    ) {
+      return {
+        ok: true,
+        result: {
+          ...normalizeServerModerationResponse(data),
+          source: 'supabase_edge_function',
+        },
+      };
+    }
+
+    return {
+      ok: false,
+      notDeployed: false,
+      error: data?.error || 'Invalid moderation Edge Function response.',
+    };
+  } catch (err) {
+    const msg =
+      err instanceof Error ? err.message : 'Edge Function request failed.';
+    return { ok: false, notDeployed: false, error: msg };
+  }
+}
+
 export async function evaluateImageModerationViaApi(
   params: {
     imageBlob?: Blob;
+    rawBlob?: Blob;
+    fileName?: string | null;
+    caption?: string | null;
     imageBase64?: string;
     imageUrl?: string;
     mimeType?: string;
     allowContextNotes?: string[];
+    skipLocalCheck?: boolean;
   },
   options?: {
     timeoutMs?: number;
   }
 ): Promise<ImageModerationApiResult> {
-  const moderationApiUrl = buildModerationApiUrl('/api/moderate-image');
-  if (!moderationApiUrl) {
-    return makeSilentBypassModerationResult();
+  // Layer 1: Instant on-device check (filename, caption, PNG/JPEG screenshot metadata, native OCR)
+  if (!params.skipLocalCheck) {
+    const localHit = await runFastLocalImageModerationCheck({
+      fileName: params.fileName,
+      caption: params.caption,
+      rawBlob: params.rawBlob,
+      imageBlob: params.imageBlob,
+    });
+    if (localHit?.flagged) {
+      return localHit;
+    }
   }
 
   const [allowContextNotes, compressedPayload, authHeaders] = await Promise.all([
@@ -543,72 +895,111 @@ export async function evaluateImageModerationViaApi(
   ]);
 
   const requestedTimeout = options?.timeoutMs ?? IMAGE_MODERATION_TIMEOUT_MS;
-  const timeout = createTimeoutSignal(requestedTimeout);
-  let errorReason = 'Moderation API unavailable.';
+  const moderationApiUrl = buildModerationApiUrl('/api/moderate-image');
+  let backendErrorReason = '';
+  let backendUnreachable = !moderationApiUrl;
 
-  try {
-    const resp = await fetch(moderationApiUrl, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        ...authHeaders,
-      },
-      body: JSON.stringify({
-        imageBase64: compressedPayload.imageBase64,
-        imageUrl: compressedPayload.imageBase64
-          ? undefined
-          : compressedPayload.imageUrl,
-        mimeType: compressedPayload.mimeType,
-        allowContextNotes,
-      }),
-      signal: timeout.signal,
-    });
-
-    const contentType = (resp.headers.get('content-type') || '').toLowerCase();
-    const rawBody = await resp.text().catch(() => '');
-    const trimmedBody = rawBody.trimStart();
-    const looksLikeHtml =
-      trimmedBody.startsWith('<') ||
-      contentType.includes('text/html') ||
-      !contentType.includes('application/json');
-
-    if (looksLikeHtml) {
-      return makeSilentBypassModerationResult();
-    }
-
-    let parsed: (Partial<ImageModerationApiResult> & { error?: string }) | null =
-      null;
+  // Layer 2: Hosted Express backend /api/moderate-image (server-side Gemini Vision)
+  if (moderationApiUrl) {
+    const timeout = createTimeoutSignal(Math.min(requestedTimeout, 9500));
     try {
-      parsed = rawBody
-        ? (JSON.parse(rawBody) as Partial<ImageModerationApiResult> & {
-            error?: string;
-          })
-        : null;
-    } catch {
-      return makeSilentBypassModerationResult();
-    }
+      const resp = await fetch(moderationApiUrl, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...authHeaders,
+        },
+        body: JSON.stringify({
+          imageBase64: compressedPayload.imageBase64,
+          imageUrl: compressedPayload.imageBase64
+            ? undefined
+            : compressedPayload.imageUrl,
+          mimeType: compressedPayload.mimeType,
+          allowContextNotes,
+        }),
+        signal: timeout.signal,
+      });
 
-    if (resp.ok) {
-      if (
-        parsed &&
-        typeof parsed === 'object' &&
-        (typeof parsed.flagged === 'boolean' || typeof parsed.safe === 'boolean')
-      ) {
-        return normalizeServerModerationResponse(parsed);
+      const contentType = (resp.headers.get('content-type') || '').toLowerCase();
+      const rawBody = await resp.text().catch(() => '');
+      const trimmedBody = rawBody.trimStart();
+      const looksLikeHtml =
+        trimmedBody.startsWith('<') ||
+        contentType.includes('text/html') ||
+        !contentType.includes('application/json');
+
+      if (looksLikeHtml) {
+        backendUnreachable = true;
+        backendErrorReason = 'Backend moderation endpoint returned HTML.';
+      } else {
+        let parsed: (Partial<ImageModerationApiResult> & { error?: string }) | null =
+          null;
+        try {
+          parsed = rawBody
+            ? (JSON.parse(rawBody) as Partial<ImageModerationApiResult> & {
+                error?: string;
+              })
+            : null;
+        } catch {
+          backendUnreachable = true;
+          backendErrorReason = 'Invalid JSON from backend moderation endpoint.';
+        }
+
+        if (resp.ok && parsed && typeof parsed === 'object') {
+          if (
+            typeof parsed.flagged === 'boolean' ||
+            typeof parsed.safe === 'boolean'
+          ) {
+            return {
+              ...normalizeServerModerationResponse(parsed),
+              source: 'backend_api',
+            };
+          }
+          backendErrorReason =
+            parsed.error || 'Invalid moderation JSON response.';
+        } else if (!resp.ok) {
+          backendErrorReason =
+            parsed?.error || `Moderation check HTTP ${resp.status}`;
+          if (resp.status === 404 || resp.status >= 500) {
+            backendUnreachable = true;
+          }
+        }
       }
-      errorReason = parsed?.error || 'Invalid moderation JSON response.';
-    } else {
-      const parsedError = parsed?.error || '';
-      errorReason = parsedError || `Moderation check HTTP ${resp.status}`;
+    } catch (err) {
+      backendUnreachable = true;
+      backendErrorReason =
+        err instanceof Error ? err.message : 'Backend moderation unreachable.';
+    } finally {
+      timeout.cleanup();
     }
-  } catch (err) {
-    if (isNativeCapacitorPlatform()) {
-      return makeSilentBypassModerationResult();
-    }
-    errorReason =
-      err instanceof Error ? err.message : 'Moderation check timed out.';
-  } finally {
-    timeout.cleanup();
+  }
+
+  // Layer 3: Automatic Supabase Edge Function fallback ("moderate-image")
+  // Keeps GEMINI_API_KEY strictly server-side inside Supabase Secrets so native Android APK
+  // works reliably even when VITE_API_BASE_URL is unset or unreachable.
+  const edgeOutcome = await invokeSupabaseEdgeImageModeration(
+    {
+      imageBase64: compressedPayload.imageBase64,
+      imageUrl: compressedPayload.imageUrl,
+      mimeType: compressedPayload.mimeType,
+      allowContextNotes,
+    },
+    Math.min(requestedTimeout, 9500)
+  );
+  if (edgeOutcome.ok) {
+    return edgeOutcome.result;
+  }
+
+  const combinedReason =
+    backendErrorReason && !backendUnreachable
+      ? backendErrorReason
+      : edgeOutcome.error || backendErrorReason || 'Moderation service unavailable.';
+
+  if (
+    isNativeCapacitorPlatform() &&
+    (backendUnreachable || edgeOutcome.notDeployed)
+  ) {
+    return makeSilentBypassModerationResult(true, combinedReason);
   }
 
   return {
@@ -616,8 +1007,9 @@ export async function evaluateImageModerationViaApi(
     flagged: false,
     confidence: 0,
     category: 'error',
-    reasoning: errorReason,
-    error: errorReason,
+    transientUnavailable: true,
+    reasoning: combinedReason,
+    error: combinedReason,
   };
 }
 

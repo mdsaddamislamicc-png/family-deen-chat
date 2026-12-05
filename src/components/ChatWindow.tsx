@@ -116,6 +116,8 @@ export interface ChatMediaPayload {
   videoDataUrl?: string;
   videoMimeType?: string;
   moderationThumbnailDataUrl?: string;
+  originalFileName?: string;
+  rawPhotoFile?: Blob;
 }
 
 interface ChatWindowProps {
@@ -2200,6 +2202,8 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
           photoDataUrl: compressed.dataUrl,
           photoMimeType: compressed.mimeType,
           moderationThumbnailDataUrl: compressed.moderationThumbnailDataUrl,
+          originalFileName: item.file.name,
+          rawPhotoFile: item.file,
         });
       }
 

@@ -2648,7 +2648,7 @@ BEGIN
 END;
 $$ LANGUAGE plpgsql SECURITY DEFINER STABLE SET search_path = public, auth;
 
--- 5. Allow sender or Super Admin to redact flagged messages on both sides & delete flagged media from chat-media
+-- 5. Allow sender or Super Admin to redact/delete flagged messages on both sides, delete flagged media from chat-media, and log moderation events
 DROP POLICY IF EXISTS "Receivers mark messages read" ON public.messages;
 DROP POLICY IF EXISTS "Receivers mark read or sender/admin redacts flagged media" ON public.messages;
 CREATE POLICY "Receivers mark read or sender/admin redacts flagged media"
@@ -2663,6 +2663,41 @@ CREATE POLICY "Receivers mark read or sender/admin redacts flagged media"
     OR auth.uid() = sender_id
     OR public.is_super_admin()
   );
+
+DROP POLICY IF EXISTS "Senders delete own messages" ON public.messages;
+CREATE POLICY "Senders delete own messages"
+  ON public.messages FOR DELETE TO authenticated
+  USING (
+    auth.uid() = sender_id
+    OR public.is_super_admin()
+  );
+
+DROP POLICY IF EXISTS "Super Admin views moderation logs" ON public.moderation_logs;
+CREATE POLICY "Super Admin views moderation logs"
+  ON public.moderation_logs FOR SELECT TO authenticated
+  USING (public.is_super_admin());
+
+DROP POLICY IF EXISTS "Authenticated users log moderation events" ON public.moderation_logs;
+DROP POLICY IF EXISTS "Verified members insert moderation logs" ON public.moderation_logs;
+CREATE POLICY "Verified members insert moderation logs"
+  ON public.moderation_logs FOR INSERT TO authenticated
+  WITH CHECK (
+    auth.uid() = user_id
+    OR auth.uid() = created_by
+    OR public.is_super_admin()
+  );
+
+DO $$
+BEGIN
+  BEGIN
+    ALTER PUBLICATION supabase_realtime ADD TABLE public.moderation_logs;
+  EXCEPTION WHEN duplicate_object THEN NULL;
+  END;
+  BEGIN
+    ALTER PUBLICATION supabase_realtime ADD TABLE public.messages;
+  EXCEPTION WHEN duplicate_object THEN NULL;
+  END;
+END $$;
 
 DROP POLICY IF EXISTS "Super Admin delete old chat media" ON storage.objects;
 DROP POLICY IF EXISTS "Sender or Super Admin deletes chat media" ON storage.objects;

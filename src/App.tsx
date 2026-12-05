@@ -157,10 +157,11 @@ import {
   computeStrikeEscalation,
   DEFAULT_SAFE_FEEDBACK_NOTE,
   evaluateImageModerationViaApi,
+  extractChatMediaStoragePath,
   extractMessageIdFromEvidencePath,
   formatBanCooldownRemaining,
   formatStrikeWarningMessage,
-  getModerationApiBaseUrl,
+  isImageModerationAvailable,
   isModerationRemovedContent,
   loadAllowContextNotesAndSafeIds,
   markLogReviewedSafeLocally,
@@ -168,6 +169,7 @@ import {
   MODERATION_REMOVED_MESSAGE,
   readCheckedPhotoIds,
   readLocalModerationLogMeta,
+  runFastLocalImageModerationCheck,
   saveLocalModerationLogMeta,
   saveModerationFeedbackNote,
 } from './lib/imageModeration';
@@ -182,7 +184,6 @@ import {
   uploadChatPhotoToSupabase,
   uploadChatVideoToSupabase,
   uploadChatVoiceNoteToSupabase,
-  uploadModerationEvidenceToSupabase,
 } from './lib/profileUtils';
 import {
   cleanupExpiredBroadcastMedia,
@@ -8624,38 +8625,44 @@ export default function App() {
         setModerationLogs((prev) => [newLog, ...prev]);
       }
 
-      // Persist in Supabase moderation_logs (with fallback if extended columns aren't migrated yet)
-      const { data: insertedRow, error } = await supabase
-        .from('moderation_logs')
-        .insert({
-          user_id: targetUser.id,
-          user_email: targetUser.email,
-          user_name: targetUser.full_name,
-          user_role: targetUser.role,
-          action_type: actionType,
-          rule_triggered: ruleTriggered,
-          flagged_content: flaggedContent,
-          confidence_score: confidenceScore,
-          strike_number: strikeNumber,
-          evidence_url: evidenceUrl,
-          evidence_path: evidencePath,
-          ban_status_snapshot: banStatusSnapshot,
-          message_id: messageId,
-          original_content: originalContent,
-          was_blocked: wasBlocked,
-          notes,
-          created_by: actorUid,
-        })
-        .select('*')
-        .single();
+      // Helper: Regular members have INSERT RLS on moderation_logs without SELECT RLS.
+      // Chaining .select('*').single() causes Postgres 42501 on RETURNING * and rolls back the insert!
+      // Use minimal INSERT (no RETURNING) for non-Super-Admin users and retry minimal if 42501 ever occurs.
+      const insertModerationLogRow = async (
+        rowPayload: Record<string, unknown>
+      ): Promise<{
+        data: ModerationLog | null;
+        error: { code?: string; message?: string } | null;
+      }> => {
+        if (isViewerSuperAdmin) {
+          const withReturn = await supabase
+            .from('moderation_logs')
+            .insert(rowPayload)
+            .select('*')
+            .single();
+          if (!withReturn.error) {
+            return {
+              data: (withReturn.data as ModerationLog | null) ?? null,
+              error: null,
+            };
+          }
+          if (withReturn.error.code !== '42501') {
+            return { data: null, error: withReturn.error };
+          }
+        }
+        const minimal = await supabase.from('moderation_logs').insert(rowPayload);
+        if (!minimal.error) {
+          return { data: null, error: null };
+        }
+        return { data: null, error: minimal.error };
+      };
 
-      if (!error && insertedRow) {
-        const persistedRow = {
-          ...(insertedRow as ModerationLog),
-          message_id:
-            (insertedRow as ModerationLog).message_id ?? messageId,
-          original_content:
-            (insertedRow as ModerationLog).original_content ?? originalContent,
+      const applyPersistedRow = (inserted: ModerationLog | null) => {
+        if (!inserted) return;
+        const persistedRow: ModerationLog = {
+          ...inserted,
+          message_id: inserted.message_id ?? messageId,
+          original_content: inserted.original_content ?? originalContent,
         };
         if (messageId || originalContent !== null) {
           saveLocalModerationLogMeta(persistedRow.id, {
@@ -8671,63 +8678,66 @@ export default function App() {
             return [persistedRow, ...withoutDupes];
           });
         }
+      };
+
+      // Persist in Supabase moderation_logs (with schema fallback if extended columns aren't migrated yet)
+      const primaryRes = await insertModerationLogRow({
+        user_id: targetUser.id,
+        user_email: targetUser.email,
+        user_name: targetUser.full_name,
+        user_role: targetUser.role,
+        action_type: actionType,
+        rule_triggered: ruleTriggered,
+        flagged_content: flaggedContent,
+        confidence_score: confidenceScore,
+        strike_number: strikeNumber,
+        evidence_url: evidenceUrl,
+        evidence_path: evidencePath,
+        ban_status_snapshot: banStatusSnapshot,
+        message_id: messageId,
+        original_content: originalContent,
+        was_blocked: wasBlocked,
+        notes,
+        created_by: actorUid,
+      });
+
+      if (!primaryRes.error) {
+        applyPersistedRow(primaryRes.data);
         return { persisted: true, errorMessage: null };
       }
 
-      let finalError = error;
+      let finalError = primaryRes.error;
       if (
-        error &&
-        (error.code === '42703' ||
-          error.code === 'PGRST204' ||
-          error.code === '23514' ||
-          error.message?.includes('column'))
+        finalError &&
+        (finalError.code === '42703' ||
+          finalError.code === 'PGRST204' ||
+          finalError.code === '23514' ||
+          finalError.message?.includes('column'))
       ) {
         // First retry with standard image moderation columns minus message_id/original_content
-        const midRes = await supabase
-          .from('moderation_logs')
-          .insert({
-            user_id: targetUser.id,
-            user_email: targetUser.email,
-            user_name: targetUser.full_name,
-            user_role: targetUser.role,
-            action_type:
-              actionType === 'marked_safe_false_positive'
-                ? 'manual_unblock'
-                : actionType,
-            rule_triggered: ruleTriggered,
-            flagged_content: flaggedContent,
-            confidence_score: confidenceScore,
-            strike_number: strikeNumber,
-            evidence_url: evidenceUrl,
-            evidence_path: evidencePath,
-            ban_status_snapshot: banStatusSnapshot,
-            was_blocked: wasBlocked,
-            notes,
-            created_by: actorUid,
-          })
-          .select('*')
-          .single();
+        const midRes = await insertModerationLogRow({
+          user_id: targetUser.id,
+          user_email: targetUser.email,
+          user_name: targetUser.full_name,
+          user_role: targetUser.role,
+          action_type:
+            actionType === 'marked_safe_false_positive'
+              ? 'manual_unblock'
+              : actionType,
+          rule_triggered: ruleTriggered,
+          flagged_content: flaggedContent,
+          confidence_score: confidenceScore,
+          strike_number: strikeNumber,
+          evidence_url: evidenceUrl,
+          evidence_path: evidencePath,
+          ban_status_snapshot: banStatusSnapshot,
+          was_blocked: wasBlocked,
+          notes,
+          created_by: actorUid,
+        });
 
-        if (!midRes.error && midRes.data) {
-          const persistedRow = {
-            ...(midRes.data as ModerationLog),
-            message_id: messageId,
-            original_content: originalContent,
-          };
-          if (messageId || originalContent !== null) {
-            saveLocalModerationLogMeta(persistedRow.id, {
-              messageId,
-              originalContent,
-            });
-          }
-          if (isViewerSuperAdmin) {
-            setModerationLogs((prev) => {
-              const withoutDupes = prev.filter(
-                (l) => l.id !== tempId && l.id !== persistedRow.id
-              );
-              return [persistedRow, ...withoutDupes];
-            });
-          }
+        if (!midRes.error) {
+          applyPersistedRow(midRes.data);
           return { persisted: true, errorMessage: null };
         }
 
@@ -8742,43 +8752,21 @@ export default function App() {
               ? 'auto_blocked'
               : 'flagged';
 
-        const legacyRes = await supabase
-          .from('moderation_logs')
-          .insert({
-            user_id: targetUser.id,
-            user_email: targetUser.email,
-            user_name: targetUser.full_name,
-            user_role: targetUser.role,
-            action_type: legacyAction,
-            rule_triggered: ruleTriggered,
-            flagged_content: flaggedContent,
-            was_blocked: wasBlocked,
-            notes,
-            created_by: actorUid,
-          })
-          .select('*')
-          .single();
+        const legacyRes = await insertModerationLogRow({
+          user_id: targetUser.id,
+          user_email: targetUser.email,
+          user_name: targetUser.full_name,
+          user_role: targetUser.role,
+          action_type: legacyAction,
+          rule_triggered: ruleTriggered,
+          flagged_content: flaggedContent,
+          was_blocked: wasBlocked,
+          notes,
+          created_by: actorUid,
+        });
 
-        if (!legacyRes.error && legacyRes.data) {
-          const persistedRow = {
-            ...(legacyRes.data as ModerationLog),
-            message_id: messageId,
-            original_content: originalContent,
-          };
-          if (messageId || originalContent !== null) {
-            saveLocalModerationLogMeta(persistedRow.id, {
-              messageId,
-              originalContent,
-            });
-          }
-          if (isViewerSuperAdmin) {
-            setModerationLogs((prev) => {
-              const withoutDupes = prev.filter(
-                (l) => l.id !== tempId && l.id !== persistedRow.id
-              );
-              return [persistedRow, ...withoutDupes];
-            });
-          }
+        if (!legacyRes.error) {
+          applyPersistedRow(legacyRes.data);
           return { persisted: true, errorMessage: null };
         }
         finalError = legacyRes.error;
@@ -9839,59 +9827,15 @@ export default function App() {
       const senderProfile =
         profilesRef.current.find((p) => p.id === msg.sender_id) || actorUser;
 
-      // 1. Archive evidence copy into private moderation-evidence bucket BEFORE removing from chat-media
-      let evidencePath: string | null = null;
-      let evidenceUrl: string | null = null;
-      const mediaUrl = msg.media_url;
-      if (photoBlobOverride) {
-        const uploadedEvidence = await uploadModerationEvidenceToSupabase(
-          msg.sender_id,
-          photoBlobOverride,
-          msg.id
-        );
-        if (uploadedEvidence) {
-          evidencePath = uploadedEvidence.evidencePath;
-          evidenceUrl = uploadedEvidence.evidenceUrl;
-        }
-      } else if (mediaUrl) {
-        try {
-          const mediaResp = await fetch(mediaUrl);
-          if (mediaResp.ok) {
-            const blob = await mediaResp.blob();
-            const uploadedEvidence = await uploadModerationEvidenceToSupabase(
-              msg.sender_id,
-              blob,
-              msg.id
-            );
-            if (uploadedEvidence) {
-              evidencePath = uploadedEvidence.evidencePath;
-              evidenceUrl = uploadedEvidence.evidenceUrl;
-            }
-          }
-        } catch {
-          // Best-effort evidence archival
-        }
-      }
+      const evidencePath: string | null = null;
+      const evidenceUrl: string | null = null;
+      const storagePathToRemove = extractChatMediaStoragePath(
+        msg.media_path,
+        msg.media_url
+      );
+      void photoBlobOverride;
 
-      // 2. Always delete flagged/unsafe photo from chat-media & mark deleted for EVERYONE (including Super Admin)
-      let storagePathToRemove = msg.media_path || null;
-      if (
-        !storagePathToRemove &&
-        mediaUrl &&
-        mediaUrl.includes('/chat-media/')
-      ) {
-        const suffix = mediaUrl.split('/chat-media/')[1]?.split('?')[0];
-        if (suffix) {
-          storagePathToRemove = decodeURIComponent(suffix);
-        }
-      }
-      if (storagePathToRemove) {
-        await supabase.storage
-          .from('chat-media')
-          .remove([storagePathToRemove])
-          .catch(() => undefined);
-      }
-
+      // 1. Immediately strip flagged photo from local cache, UI state, and broadcast to peer
       void deleteCachedMedia(actorUser.id, msg.id);
       setLocalReactionsMap((prev) => {
         if (!(msg.id in prev)) return prev;
@@ -9923,41 +9867,102 @@ export default function App() {
           .send({
             type: 'broadcast',
             event: 'message_moderation_removed',
-            payload: { messageId: msg.id },
+            payload: {
+              messageId: msg.id,
+              content: MODERATION_REMOVED_MESSAGE,
+            },
           })
           .catch(() => undefined);
       }
 
-      const { error: msgDelErr } = await supabase
-        .from('messages')
-        .update({
-          is_deleted: true,
-          media_url: null,
-          media_path: null,
-          media_expires_at: null,
-          content: MODERATION_REMOVED_MESSAGE,
-          reactions: {},
-        })
-        .eq('id', msg.id);
+      // 2. Delete flagged image file from Supabase Storage (`chat-media`) AND redact/delete row in parallel
+      // (Never duplicate flagged explicit media into extra buckets so Supabase Storage stays lean.)
+      const removeStorageTask = async () => {
+        if (!storagePathToRemove) return;
+        const firstRemove = await supabase.storage
+          .from('chat-media')
+          .remove([storagePathToRemove]);
+        if (firstRemove.error) {
+          // One brief retry for transient mobile-network hiccups
+          await supabase.storage
+            .from('chat-media')
+            .remove([storagePathToRemove])
+            .then(
+              (res) => {
+                if (res.error) {
+                  console.warn(
+                    '[moderation] Could not delete flagged file from chat-media:',
+                    storagePathToRemove,
+                    res.error.message
+                  );
+                }
+              },
+              () => undefined
+            );
+        }
+      };
 
-      if (
-        msgDelErr &&
-        (msgDelErr.code === '42703' ||
-          msgDelErr.code === 'PGRST204' ||
-          msgDelErr.message?.includes('is_deleted') ||
-          msgDelErr.message?.includes('reactions'))
-      ) {
-        await supabase
+      const removeMessageTask = async () => {
+        if (!msg.id || msg.id.startsWith('temp-')) return;
+        const { data: updatedRows, error: msgDelErr } = await supabase
           .from('messages')
           .update({
+            is_deleted: true,
             media_url: null,
             media_path: null,
             media_expires_at: null,
             content: MODERATION_REMOVED_MESSAGE,
+            reactions: {},
           })
           .eq('id', msg.id)
-          .then(() => undefined, () => undefined);
-      }
+          .select('id');
+
+        if (!msgDelErr && Array.isArray(updatedRows) && updatedRows.length > 0) {
+          return;
+        }
+
+        // Schema fallback when extended columns (is_deleted / reactions) are absent
+        if (
+          msgDelErr &&
+          (msgDelErr.code === '42703' ||
+            msgDelErr.code === 'PGRST204' ||
+            msgDelErr.message?.includes('is_deleted') ||
+            msgDelErr.message?.includes('reactions'))
+        ) {
+          const fallbackUpd = await supabase
+            .from('messages')
+            .update({
+              media_url: null,
+              media_path: null,
+              media_expires_at: null,
+              content: MODERATION_REMOVED_MESSAGE,
+            })
+            .eq('id', msg.id)
+            .select('id');
+          if (
+            !fallbackUpd.error &&
+            Array.isArray(fallbackUpd.data) &&
+            fallbackUpd.data.length > 0
+          ) {
+            return;
+          }
+        }
+
+        // Guaranteed cleanup fallback: hard-delete row if UPDATE was blocked by RLS or updated 0 rows
+        const hardDel = await supabase
+          .from('messages')
+          .delete()
+          .eq('id', msg.id);
+        if (hardDel.error) {
+          console.error(
+            '[moderation] Failed to redact or delete flagged message:',
+            msg.id,
+            msgDelErr?.message || hardDel.error.message
+          );
+        }
+      };
+
+      await Promise.all([removeStorageTask(), removeMessageTask()]);
 
       // 3. Apply strike logging (Super Admin keeps account immunity from cooldown/block/ban only)
       const nextStrike = (senderProfile.moderation_flags_count || 0) + 1;
@@ -10053,6 +10058,17 @@ export default function App() {
               updated_at: new Date().toISOString(),
             })
             .eq('id', senderProfile.id);
+        } else if (profErr) {
+          // Regular member profiles cannot self-modify is_blocked/ban_until due to trigger protection;
+          // still persist the incremented moderation_flags_count so Super Admin sees exact strikes.
+          await supabase
+            .from('profiles')
+            .update({
+              moderation_flags_count: nextStrike,
+              updated_at: new Date().toISOString(),
+            })
+            .eq('id', senderProfile.id)
+            .then(() => undefined, () => undefined);
         }
 
         await recordModerationEvent({
@@ -10100,22 +10116,31 @@ export default function App() {
         return;
       }
 
-      const result = await evaluateImageModerationViaApi({
-        imageBlob: media.photoBlob,
-        imageBase64: media.moderationThumbnailDataUrl || media.photoDataUrl,
-        imageUrl: media.mediaUrl,
-        mimeType: media.moderationThumbnailDataUrl
-          ? 'image/jpeg'
-          : media.photoMimeType,
-        allowContextNotes,
-      });
+      const result = await evaluateImageModerationViaApi(
+        {
+          imageBlob: media.photoBlob,
+          rawBlob: media.rawPhotoFile,
+          fileName: media.originalFileName,
+          caption: savedMsg.content,
+          imageBase64: media.moderationThumbnailDataUrl || media.photoDataUrl,
+          imageUrl: media.mediaUrl,
+          mimeType: media.moderationThumbnailDataUrl
+            ? 'image/jpeg'
+            : media.photoMimeType,
+          allowContextNotes,
+          skipLocalCheck: true,
+        },
+        { timeoutMs: 10000 }
+      );
 
       if (
         result.silentBypass ||
         result.category === 'moderation_skipped_offline'
       ) {
-        failedPhotoRetryAtRef.current.delete(savedMsg.id);
-        markPhotoIdChecked(senderProfile.id, savedMsg.id);
+        // Never permanently whitelist an unscanned photo; back off & retry when connectivity/Edge Function is ready
+        autoScannedPhotoIdsRef.current.delete(savedMsg.id);
+        failedPhotoRetryAtRef.current.set(savedMsg.id, Date.now() + 45000);
+        schedulePhotoScanRetry(46000);
         return;
       }
 
@@ -10126,8 +10151,9 @@ export default function App() {
           isNativeCapacitorPlatform() ||
           /non-json|<!doctype|<html|unexpected token|json/i.test(errDetails);
         if (isNonJsonOrOfflineApk) {
-          failedPhotoRetryAtRef.current.delete(savedMsg.id);
-          markPhotoIdChecked(senderProfile.id, savedMsg.id);
+          autoScannedPhotoIdsRef.current.delete(savedMsg.id);
+          failedPhotoRetryAtRef.current.set(savedMsg.id, Date.now() + 45000);
+          schedulePhotoScanRetry(46000);
           return;
         }
         autoScannedPhotoIdsRef.current.delete(savedMsg.id);
@@ -10319,6 +10345,79 @@ export default function App() {
       const blockedMsg = 'Video upload is disabled by Super Admin to save storage';
       showToast(blockedMsg);
       throw new Error(blockedMsg);
+    }
+
+    // Step A: Instant local pre-upload safety check (<100ms, works offline on Android APK too).
+    // Blocks obvious adult website screenshots via filename, caption, raw metadata chunks, and WebView OCR
+    // BEFORE uploading anything to Supabase Storage.
+    if (needsPhotoUpload && media?.photoBlob) {
+      const preUploadHit = await runFastLocalImageModerationCheck({
+        fileName: media.originalFileName,
+        caption: content,
+        rawBlob: media.rawPhotoFile,
+        imageBlob: media.photoBlob,
+      });
+      if (preUploadHit?.flagged) {
+        const blockedPhotoPayload: Record<string, unknown> = {
+          sender_id: currentUser.id,
+          receiver_id: activeChatPeerId,
+          content: MODERATION_REMOVED_MESSAGE,
+          is_deleted: true,
+          status: 'sent',
+        };
+        let { data: blockedRow, error: blockedErr } = await supabase
+          .from('messages')
+          .insert(blockedPhotoPayload)
+          .select('*')
+          .single();
+
+        if (
+          blockedErr &&
+          (blockedErr.code === '42703' ||
+            blockedErr.code === 'PGRST204' ||
+            blockedErr.message?.includes('is_deleted') ||
+            isReceiptColumnMissingError(blockedErr))
+        ) {
+          const fallbackInsert = await supabase
+            .from('messages')
+            .insert({
+              sender_id: currentUser.id,
+              receiver_id: activeChatPeerId,
+              content: MODERATION_REMOVED_MESSAGE,
+            })
+            .select('*')
+            .single();
+          blockedRow = fallbackInsert.data;
+        }
+
+        const savedBlocked = (blockedRow as ChatMessage | null) ?? {
+          id: optimisticId,
+          sender_id: currentUser.id,
+          receiver_id: activeChatPeerId,
+          content: MODERATION_REMOVED_MESSAGE,
+          is_deleted: true,
+          media_url: null,
+          media_path: null,
+          media_expires_at: null,
+          status: 'sent' as const,
+          delivered_at: null,
+          read_at: null,
+          created_at: new Date().toISOString(),
+        };
+
+        setMessages((prev) =>
+          prev.some((m) => m.id === savedBlocked.id)
+            ? prev
+            : [...prev, savedBlocked]
+        );
+
+        await enforceFlaggedPhotoRemoval(
+          savedBlocked,
+          preUploadHit,
+          'Pre-Upload Guard'
+        );
+        return;
+      }
     }
 
     const optimisticMsg: ChatMessage = {
@@ -12357,23 +12456,15 @@ export default function App() {
           result.silentBypass ||
           result.category === 'moderation_skipped_offline'
         ) {
-          failedPhotoRetryAtRef.current.delete(msg.id);
-          markPhotoIdChecked(currentUser.id, msg.id);
+          autoScannedPhotoIdsRef.current.delete(msg.id);
+          failedPhotoRetryAtRef.current.set(msg.id, Date.now() + 60000);
+          errors += 1;
           continue;
         }
 
         if (result.error || result.category === 'error') {
-          const errDetails = result.error || result.reasoning || '';
-          if (
-            isNativeCapacitorPlatform() ||
-            /non-json|<!doctype|<html|unexpected token|json/i.test(errDetails)
-          ) {
-            failedPhotoRetryAtRef.current.delete(msg.id);
-            markPhotoIdChecked(currentUser.id, msg.id);
-            continue;
-          }
           autoScannedPhotoIdsRef.current.delete(msg.id);
-          failedPhotoRetryAtRef.current.set(msg.id, Date.now() + 15000);
+          failedPhotoRetryAtRef.current.set(msg.id, Date.now() + 30000);
           errors += 1;
           continue;
         }
@@ -12425,7 +12516,7 @@ export default function App() {
   // Silent background check on recent unchecked photos when app or chat opens (no manual scan needed)
   useEffect(() => {
     if (!currentUser || !isVerifiedForPresence || schemaMissing) return;
-    if (isNativeCapacitorPlatform() && !getModerationApiBaseUrl()) return;
+    if (!isImageModerationAvailable()) return;
     if (messages.length === 0 || startupScanRunningRef.current) return;
 
     const uid = currentUser.id;
@@ -12513,8 +12604,9 @@ export default function App() {
             result.silentBypass ||
             result.category === 'moderation_skipped_offline'
           ) {
-            failedPhotoRetryAtRef.current.delete(msg.id);
-            markPhotoIdChecked(uid, msg.id);
+            autoScannedPhotoIdsRef.current.delete(msg.id);
+            failedPhotoRetryAtRef.current.set(msg.id, Date.now() + 60000);
+            hasRetryableFailure = true;
             continue;
           }
 
@@ -12524,17 +12616,8 @@ export default function App() {
             result.quotaSkipped ||
             result.category === 'quota_skipped'
           ) {
-            const errDetails = result.error || result.reasoning || '';
-            if (
-              isNativeCapacitorPlatform() ||
-              /non-json|<!doctype|<html|unexpected token|json/i.test(errDetails)
-            ) {
-              failedPhotoRetryAtRef.current.delete(msg.id);
-              markPhotoIdChecked(uid, msg.id);
-              continue;
-            }
             autoScannedPhotoIdsRef.current.delete(msg.id);
-            failedPhotoRetryAtRef.current.set(msg.id, Date.now() + 15000);
+            failedPhotoRetryAtRef.current.set(msg.id, Date.now() + 45000);
             hasRetryableFailure = true;
             continue;
           }

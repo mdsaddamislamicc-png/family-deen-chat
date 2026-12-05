@@ -200,8 +200,12 @@ public class KeepAliveForegroundService extends Service {
     private static final String INCOMING_CALL_CHANNEL_ID = "family_deen_incoming_call_v3";
     private static final int NOTIFICATION_ID = 41088;
     public static final int INCOMING_CALL_NOTIFICATION_ID = 41090;
-    private static final long POLL_INTERVAL_BACKGROUND_MS = 2000L;
+    private static final long POLL_INTERVAL_RINGING_MS = 2000L;
+    private static final long POLL_INTERVAL_SCREEN_ON_BG_MS = 3000L;
+    private static final long POLL_INTERVAL_BACKGROUND_MS = 4000L;
     private static final long POLL_INTERVAL_FOREGROUND_MS = 4000L;
+    private static final long POLL_INTERVAL_SCREEN_OFF_MS = 5000L;
+    private static final long POLL_INTERVAL_ERROR_BACKOFF_MAX_MS = 8000L;
     private static final long MAX_NATIVE_RING_DURATION_MS = 65_000L;
     private static final String PLAYLIST_CACHE_FILE = "quran_playlist_queue.json";
 
@@ -375,6 +379,7 @@ public class KeepAliveForegroundService extends Service {
     }
 
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
+    private PowerManager cachedPowerManager;
     private PowerManager.WakeLock partialWakeLock;
     private PowerManager.WakeLock screenWakeLock;
     private WifiManager.WifiLock wifiLock;
@@ -395,6 +400,7 @@ public class KeepAliveForegroundService extends Service {
     private volatile boolean explicitWatcherStop = false;
     private volatile String activeNativeRingingCallId = null;
     private volatile long activeNativeRingingStartedAtMs = 0L;
+    private volatile int consecutivePollErrors = 0;
     private final Runnable callRingTimeoutRunnable = () -> {
         String cid = activeNativeRingingCallId;
         if (cid != null && !cid.isEmpty()) {
@@ -402,19 +408,49 @@ public class KeepAliveForegroundService extends Service {
             cancelNativeIncomingCallAlert(cid);
         }
     };
+    private long computeSmartPollDelayMs() {
+        // Keep fast caller-cancel detection while an incoming call is actively ringing
+        if (activeNativeRingingCallId != null) {
+            return POLL_INTERVAL_RINGING_MS;
+        }
+        long baseDelay;
+        if (MainActivity.isInForeground) {
+            baseDelay = POLL_INTERVAL_FOREGROUND_MS;
+        } else {
+            PowerManager pm = cachedPowerManager;
+            if (pm == null) {
+                pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
+                cachedPowerManager = pm;
+            }
+            if (pm != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.KITKAT_WATCH) {
+                baseDelay = pm.isInteractive()
+                    ? POLL_INTERVAL_SCREEN_ON_BG_MS
+                    : POLL_INTERVAL_SCREEN_OFF_MS;
+            } else {
+                baseDelay = POLL_INTERVAL_BACKGROUND_MS;
+            }
+        }
+        int errs = consecutivePollErrors;
+        if (errs >= 2) {
+            long backedOff = baseDelay + ((long) (errs - 1) * 1000L);
+            return Math.min(POLL_INTERVAL_ERROR_BACKOFF_MAX_MS, backedOff);
+        }
+        return baseDelay;
+    }
     private final Runnable callPollRunnable = new Runnable() {
         @Override
         public void run() {
             if (!callWatcherActive) return;
             try {
                 runNativeCallPollCycle();
+                consecutivePollErrors = 0;
             } catch (Throwable ignored) {
+                if (consecutivePollErrors < 6) {
+                    consecutivePollErrors += 1;
+                }
             }
             if (callWatcherActive && callWatcherHandler != null) {
-                long delay = MainActivity.isInForeground && activeNativeRingingCallId == null
-                    ? POLL_INTERVAL_FOREGROUND_MS
-                    : POLL_INTERVAL_BACKGROUND_MS;
-                callWatcherHandler.postDelayed(this, delay);
+                callWatcherHandler.postDelayed(this, computeSmartPollDelayMs());
             }
         }
     };
@@ -452,6 +488,7 @@ public class KeepAliveForegroundService extends Service {
     public void onCreate() {
         super.onCreate();
         createNotificationChannel();
+        cachedPowerManager = (PowerManager) getSystemService(Context.POWER_SERVICE);
         audioManager = (AudioManager) getSystemService(Context.AUDIO_SERVICE);
         setupMediaSession();
     }

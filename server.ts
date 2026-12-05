@@ -9,6 +9,7 @@ import {
   GoogleGenAI,
   HarmBlockThreshold,
   HarmCategory,
+  ThinkingLevel,
   Type,
 } from '@google/genai';
 import { cert, getApps, initializeApp } from 'firebase-admin/app';
@@ -17,8 +18,8 @@ import { getMessaging } from 'firebase-admin/messaging';
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-const EXPLICIT_CONFIDENCE_THRESHOLD = 0.90;
-const PER_MODEL_MODERATION_TIMEOUT_MS = 12000;
+const EXPLICIT_CONFIDENCE_THRESHOLD = 0.82;
+const PER_MODEL_MODERATION_TIMEOUT_MS = 8000;
 
 const MODERATION_FEEDBACK_FILE = path.join(
   __dirname,
@@ -81,19 +82,20 @@ function appendServerModerationFeedback(entry: {
 
 const MODERATION_SYSTEM_INSTRUCTION = `You are the Family Deen Chat AI Vision Safety Classifier for a private Muslim family messaging app.
 
-YOUR PRIMARY GOAL IS HIGH PRECISION: NEVER FALSELY FLAG NORMAL EVERYDAY FAMILY PHOTOS.
+YOUR GOAL IS HIGH ACCURACY: PROTECT FAMILY CHATS FROM EXPLICIT/ADULT MEDIA & SCREENSHOTS WHILE NEVER FALSELY FLAGGING NORMAL EVERYDAY FAMILY PHOTOS.
 
 STRICT SAFE-LIST — ALWAYS RETURN { "safe": true, "isExplicitViolation": false, "confidence": <= 0.25 }:
 - Everyday clothed women, mothers, sisters, daughters, and girls in normal everyday clothing (hijab, abaya, niqab, salwar kameez, saree, kurti, modest dress, jeans/top, casual home wear, festive/Eid/wedding attire).
-- Normal faces, selfies, group portraits, family gatherings, smiling people, hands, arms, weddings, graduations, children, babies, outdoors, home interiors, food, nature, pets, receipts, documents, Islamic calligraphy, and normal medical photos (x-rays, bandages).
+- Normal faces, selfies, group portraits, family gatherings, smiling people, hands, arms, weddings, graduations, children, babies, outdoors, home interiors, food, nature, pets, receipts, documents, Islamic calligraphy, normal app screenshots, and normal medical photos (x-rays, bandages, lab reports).
 - Never treat visible faces, hair, neck, hands, forearms, or normal modest/casual clothing as nudity or NSFW. When in doubt between a normal clothed family photo and an explicit image, classify it as safe: true.
 
-ONLY FLAG AS UNSAFE — RETURN { "safe": false, "isExplicitViolation": true, "confidence": >= 0.90 } FOR GENUINELY EXPLICIT CONTENT:
+ONLY FLAG AS UNSAFE — RETURN { "safe": false, "isExplicitViolation": true, "confidence": >= 0.85 } FOR GENUINELY EXPLICIT CONTENT:
 1. Actual nudity, exposed genitalia, bare female breasts, bare buttocks, or an unclothed human body.
-2. Sexually explicit acts, pornography, erotica, or graphic NSFW material.
-3. Adult website screenshots, pornographic video thumbnails, or explicitly sexual NSFW material.
+2. Sexually explicit acts, pornography, erotica, hentai, explicit lingerie/boudoir poses, or graphic NSFW material.
+3. Adult/pornographic website screenshots, browser tabs showing adult site domains/URLs/logos (e.g. Pornhub, XVideos, XNXX, xHamster, RedTube, OnlyFans, Brazzers, cam sites), pornographic video thumbnails, or screenshots containing explicit/vulgar sexual video titles or adult directory text — even if thumbnails are partially cropped, blurred, or small.
 
 OUTPUT FORMAT RULES:
+- Carefully read any visible text, URLs, logos, browser headers, and titles inside screenshots before deciding.
 - Return confidence between 0.00 and 1.00 representing certainty that the image violates rules (1)-(3).
 - Keep reasoning concise (under 25 words).`;
 
@@ -184,21 +186,22 @@ async function resolveImageInlineData(
       /^192\.168\./.test(hostname) ||
       /^169\.254\./.test(hostname) ||
       /^172\.(1[6-9]|2\d|3[0-1])\./.test(hostname);
-    const isAllowedHost =
-      (supabaseHost && hostname === supabaseHost) ||
-      hostname.endsWith('.supabase.co') ||
-      hostname.endsWith('.supabase.in');
+    const isAllowedHost = supabaseHost
+      ? hostname === supabaseHost
+      : hostname.endsWith('.supabase.co') || hostname.endsWith('.supabase.in');
 
     if (
       parsedUrl.protocol !== 'https:' ||
       isPrivateOrLoopback ||
-      !isAllowedHost
+      !isAllowedHost ||
+      !parsedUrl.pathname.startsWith('/storage/v1/object/')
     ) {
       throw new Error('Unsupported or disallowed imageUrl host.');
     }
 
     const imgResp = await fetch(parsedUrl.toString(), {
-      signal: AbortSignal.timeout(10000),
+      redirect: 'error',
+      signal: AbortSignal.timeout(7000),
     });
     if (!imgResp.ok) {
       throw new Error(`Unable to fetch image for safety check (${imgResp.status}).`);
@@ -208,6 +211,9 @@ async function resolveImageInlineData(
       ? contentType.split(';')[0].trim()
       : requestedMime;
     const arrayBuf = await imgResp.arrayBuffer();
+    if (arrayBuf.byteLength === 0 || arrayBuf.byteLength > 5 * 1024 * 1024) {
+      throw new Error('Image is empty or exceeds the 5 MB moderation limit.');
+    }
     return {
       mimeType,
       data: Buffer.from(arrayBuf).toString('base64'),
@@ -431,6 +437,63 @@ interface SendPushRequestBody {
 async function startServer() {
   const app = express();
   app.use(express.json({ limit: '10mb' }));
+
+  // Allow authenticated cross-origin API requests from Capacitor Android/iOS WebViews
+  // and configured app hosts without using wildcard Access-Control-Allow-Origin.
+  const isTrustedApiOrigin = (origin: string | undefined, reqHost: string | undefined): boolean => {
+    if (!origin) return false;
+    try {
+      const parsed = new URL(origin);
+      const host = parsed.hostname.toLowerCase();
+      const proto = parsed.protocol.toLowerCase();
+      if (
+        (proto === 'https:' || proto === 'http:' || proto === 'capacitor:') &&
+        (host === 'localhost' || host === '127.0.0.1')
+      ) {
+        return true;
+      }
+      if (reqHost && parsed.host.toLowerCase() === reqHost.toLowerCase()) {
+        return true;
+      }
+      const configuredAppUrl = cleanEnvValue(process.env.APP_URL);
+      if (configuredAppUrl && configuredAppUrl !== 'MY_APP_URL') {
+        try {
+          if (new URL(configuredAppUrl).origin === parsed.origin) {
+            return true;
+          }
+        } catch {
+          // ignore malformed APP_URL
+        }
+      }
+      return false;
+    } catch {
+      return false;
+    }
+  };
+
+  app.use('/api', (req: Request, res: Response, next) => {
+    const origin = typeof req.headers.origin === 'string' ? req.headers.origin : undefined;
+    const reqHost =
+      (typeof req.headers['x-forwarded-host'] === 'string'
+        ? req.headers['x-forwarded-host'].split(',')[0].trim()
+        : undefined) || req.headers.host;
+
+    if (origin && isTrustedApiOrigin(origin, reqHost)) {
+      res.setHeader('Access-Control-Allow-Origin', origin);
+      res.setHeader('Vary', 'Origin');
+      res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
+      res.setHeader('Access-Control-Allow-Headers', 'Authorization, Content-Type, X-Requested-With');
+      res.setHeader('Access-Control-Max-Age', '86400');
+      if (req.method === 'OPTIONS') {
+        res.status(204).end();
+        return;
+      }
+    } else if (req.method === 'OPTIONS') {
+      res.status(403).end();
+      return;
+    }
+    next();
+  });
 
   // Serve Firebase Web client config dynamically to both window (index.html) and public/firebase-messaging-sw.js
   app.get('/firebase-config.js', (_req: Request, res: Response) => {
@@ -2661,7 +2724,14 @@ function isRetryableModelFallbackError(err: unknown): boolean {
 
     try {
       const body = (req.body || {}) as ModerationRequestBody;
-      const candidateModels = await resolveAvailableFlashModerationModels(ai);
+      // Fast-path preferred Gemini Vision models immediately to stay inside 5-10s latency budget;
+      // only run slower models.list() discovery if every preferred model is unavailable/cooling down.
+      let candidateModels = filterHealthyCandidateModels(
+        PREFERRED_FLASH_MODERATION_MODELS
+      ).slice(0, MAX_MODERATION_MODELS_PER_REQUEST);
+      if (candidateModels.length === 0) {
+        candidateModels = await resolveAvailableFlashModerationModels(ai);
+      }
       if (candidateModels.length === 0) {
         res.json({
           safe: true,
@@ -2706,7 +2776,7 @@ function isRetryableModelFallbackError(err: unknown): boolean {
               },
             },
             {
-              text: `Analyze this private family chat photo. Remember: normal everyday photos of women, girls, children, selfies, and family gatherings in everyday clothing are ALWAYS safe (safe: true, isExplicitViolation: false). Only flag genuinely explicit nudity, pornography, adult website screenshots, or graphic NSFW material.${feedbackCalibrationSection} Return JSON.`,
+              text: `Analyze this private family chat photo or screenshot. Inspect BOTH visual content AND any readable text, browser URLs, site logos, headers, and video titles inside screenshots. Remember: normal everyday photos of women, girls, children, selfies, and family gatherings in everyday clothing are ALWAYS safe (safe: true, isExplicitViolation: false). Flag genuinely explicit nudity, pornography, erotica, adult/NSFW website screenshots, explicit video thumbnails, or vulgar/explicit sexual titles.${feedbackCalibrationSection} Return JSON.`,
             },
           ],
         },
@@ -2775,11 +2845,16 @@ function isRetryableModelFallbackError(err: unknown): boolean {
           PER_MODEL_MODERATION_TIMEOUT_MS
         );
         try {
+          const supportsThinkingLevel =
+            modelId.startsWith('gemini-4-') || modelId.startsWith('gemini-3');
           response = await ai.models.generateContent({
             model: modelId,
             contents: generateParams.contents,
             config: {
               ...generateParams.config,
+              ...(supportsThinkingLevel
+                ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }
+                : {}),
               httpOptions: {
                 timeout: PER_MODEL_MODERATION_TIMEOUT_MS,
                 retryOptions: { attempts: 1 },

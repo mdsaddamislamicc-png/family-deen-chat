@@ -67,17 +67,35 @@ async function loadImageElement(file: Blob): Promise<HTMLImageElement> {
   }
 }
 
+export function computeModerationThumbnailDimension(
+  width: number,
+  height: number,
+  baseDimension = 640
+): number {
+  const safeW = Math.max(1, width);
+  const safeH = Math.max(1, height);
+  const aspect = Math.max(safeW / safeH, safeH / safeW);
+  // Mobile browser screenshots are typically tall (~9:19.5 = 2.16x); give them extra
+  // long-edge pixels so URL bars, site headers, and video titles stay sharp for OCR/Vision.
+  return aspect >= 1.55 ? Math.max(baseDimension, 896) : baseDimension;
+}
+
 export async function createLocalModerationThumbnail(
   fileOrBlob: Blob,
-  maxDimension = 512,
-  quality = 0.72
+  maxDimension = 640,
+  quality = 0.76
 ): Promise<string | undefined> {
   if (typeof document === 'undefined' || !(fileOrBlob instanceof Blob)) {
     return undefined;
   }
   try {
     const img = await loadImageElement(fileOrBlob);
-    const canvas = renderToCanvas(img, maxDimension, false);
+    const adaptiveDim = computeModerationThumbnailDimension(
+      img.naturalWidth || img.width || 1,
+      img.naturalHeight || img.height || 1,
+      maxDimension
+    );
+    const canvas = renderToCanvas(img, adaptiveDim, false);
     const jpegDataUrl = canvas.toDataURL('image/jpeg', quality);
     return jpegDataUrl.startsWith('data:image/jpeg;base64,')
       ? jpegDataUrl
@@ -170,8 +188,13 @@ export async function compressImageForUpload(
   const moderationThumbnailDataUrl = options.includeModerationThumbnail
     ? (() => {
         try {
-          const thumbCanvas = renderToCanvas(img, 512, false);
-          const thumbUrl = thumbCanvas.toDataURL('image/jpeg', 0.72);
+          const adaptiveDim = computeModerationThumbnailDimension(
+            img.naturalWidth || img.width || 1,
+            img.naturalHeight || img.height || 1,
+            640
+          );
+          const thumbCanvas = renderToCanvas(img, adaptiveDim, false);
+          const thumbUrl = thumbCanvas.toDataURL('image/jpeg', 0.76);
           return thumbUrl.startsWith('data:image/jpeg;base64,')
             ? thumbUrl
             : undefined;
