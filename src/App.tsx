@@ -1394,12 +1394,60 @@ export default function App() {
   const loadQueuedRef = useRef(false);
   const autoScannedPhotoIdsRef = useRef<Set<string>>(new Set());
   const failedPhotoRetryAtRef = useRef<Map<string, number>>(new Map());
+  const purgedMessageIdsRef = useRef<Set<string>>(new Set());
   const startupScanRunningRef = useRef(false);
   const photoScanRetryTimerRef = useRef<number | null>(null);
   const [photoScanRetryTick, setPhotoScanRetryTick] = useState(0);
+  const [safeVerifiedPhotoIds, setSafeVerifiedPhotoIds] = useState<
+    Record<string, true>
+  >({});
+  const [photoScanStatusByMsgId, setPhotoScanStatusByMsgId] = useState<
+    Record<string, 'scanning' | 'safe' | 'failed'>
+  >({});
   const isNewSignInRef = useRef<boolean>(false);
   const lastDeviceSyncAtRef = useRef<{ uid: string; at: number } | null>(null);
   const deviceSyncInFlightRef = useRef<boolean>(false);
+
+  const currentUserIdForPhotoCache = currentUser?.id ?? null;
+  useEffect(() => {
+    if (!currentUserIdForPhotoCache) {
+      setSafeVerifiedPhotoIds({});
+      setPhotoScanStatusByMsgId({});
+      return;
+    }
+    const cached = readCheckedPhotoIds(currentUserIdForPhotoCache);
+    const hydrated: Record<string, true> = {};
+    cached.forEach((id) => {
+      hydrated[id] = true;
+    });
+    setSafeVerifiedPhotoIds(hydrated);
+  }, [currentUserIdForPhotoCache]);
+
+  const markPhotoVerifiedSafe = useCallback(
+    (uid: string, messageId: string, broadcastToPeer = true) => {
+      if (!uid || !messageId) return;
+      markPhotoIdChecked(uid, messageId);
+      setSafeVerifiedPhotoIds((prev) =>
+        prev[messageId] ? prev : { ...prev, [messageId]: true }
+      );
+      setPhotoScanStatusByMsgId((prev) =>
+        prev[messageId] === 'safe' ? prev : { ...prev, [messageId]: 'safe' }
+      );
+      if (broadcastToPeer) {
+        const ch = typingChannelRef.current;
+        if (ch) {
+          void ch
+            .send({
+              type: 'broadcast',
+              event: 'message_moderation_safe',
+              payload: { messageId },
+            })
+            .catch(() => undefined);
+        }
+      }
+    },
+    []
+  );
 
   const schedulePhotoScanRetry = useCallback((delayMs = 15500) => {
     if (typeof window === 'undefined') return;
@@ -5289,6 +5337,19 @@ export default function App() {
           if (!data?.messageId) return;
           const msgId = data.messageId;
           const removedText = data.content || MODERATION_REMOVED_MESSAGE;
+          purgedMessageIdsRef.current.add(msgId);
+          setSafeVerifiedPhotoIds((prev) => {
+            if (!(msgId in prev)) return prev;
+            const next = { ...prev };
+            delete next[msgId];
+            return next;
+          });
+          setPhotoScanStatusByMsgId((prev) => {
+            if (!(msgId in prev)) return prev;
+            const next = { ...prev };
+            delete next[msgId];
+            return next;
+          });
           void deleteCachedMedia(uid, msgId);
           setLocalReactionsMap((prev) => {
             if (!(msgId in prev)) return prev;
@@ -5316,6 +5377,23 @@ export default function App() {
       )
       .on(
         'broadcast',
+        { event: 'message_moderation_safe' },
+        ({ payload }) => {
+          const data = payload as { messageId?: string } | null;
+          if (!data?.messageId) return;
+          const msgId = data.messageId;
+          if (purgedMessageIdsRef.current.has(msgId)) return;
+          markPhotoIdChecked(uid, msgId);
+          setSafeVerifiedPhotoIds((prev) =>
+            prev[msgId] ? prev : { ...prev, [msgId]: true }
+          );
+          setPhotoScanStatusByMsgId((prev) =>
+            prev[msgId] === 'safe' ? prev : { ...prev, [msgId]: 'safe' }
+          );
+        }
+      )
+      .on(
+        'broadcast',
         { event: 'message_moderation_restored' },
         ({ payload }) => {
           const data = payload as {
@@ -5326,9 +5404,17 @@ export default function App() {
             mediaExpiresAt?: string | null;
           } | null;
           if (!data?.messageId) return;
+          const restoredId = data.messageId;
+          purgedMessageIdsRef.current.delete(restoredId);
+          markPhotoIdChecked(uid, restoredId);
+          setSafeVerifiedPhotoIds((prev) => ({ ...prev, [restoredId]: true }));
+          setPhotoScanStatusByMsgId((prev) => ({
+            ...prev,
+            [restoredId]: 'safe',
+          }));
           setMessages((prev) =>
             prev.map((m) =>
-              m.id === data.messageId
+              m.id === restoredId
                 ? {
                     ...m,
                     is_deleted: false,
@@ -10319,6 +10405,23 @@ export default function App() {
     ) => {
       const actorUser = currentUserRef.current;
       if (!actorUser) return;
+      const alreadyPurgedLocally =
+        Boolean(msg.id) && purgedMessageIdsRef.current.has(msg.id);
+      if (msg.id) {
+        purgedMessageIdsRef.current.add(msg.id);
+        setSafeVerifiedPhotoIds((prev) => {
+          if (!(msg.id in prev)) return prev;
+          const next = { ...prev };
+          delete next[msg.id];
+          return next;
+        });
+        setPhotoScanStatusByMsgId((prev) => {
+          if (!(msg.id in prev)) return prev;
+          const next = { ...prev };
+          delete next[msg.id];
+          return next;
+        });
+      }
       const pct = Math.round(result.confidence * 100);
       const triggeredRule = result.blockedBySafetyFilter
         ? `AI Vision Safety Block (${sourceLabel})`
@@ -10464,6 +10567,11 @@ export default function App() {
 
       await Promise.all([removeStorageTask(), removeMessageTask()]);
 
+      // Deduplicate strike increment when sender + receiver or parallel scans flag the same message
+      if (alreadyPurgedLocally) {
+        return;
+      }
+
       // 3. Apply strike logging (Super Admin keeps account immunity from cooldown/block/ban only)
       const nextStrike = (senderProfile.moderation_flags_count || 0) + 1;
       if (isProtectedSuperAdmin(senderProfile)) {
@@ -10593,6 +10701,25 @@ export default function App() {
           setStrikeAlertMessage(warningNotice);
           showToast(warningNotice);
         }
+
+        // Send high-priority alert notification to Super Admin(s) when a strike or lock/ban occurs
+        const superAdmins = profilesRef.current.filter(
+          (p) => isProtectedSuperAdmin(p) && p.id !== actorUser.id
+        );
+        for (const adminProf of superAdmins) {
+          void triggerServerPushNotification({
+            receiverId: adminProf.id,
+            senderId: actorUser.id,
+            senderName: 'Family Safety AI',
+            title: escalation.isBlocked
+              ? `🚨 Account Locked · Strike ${nextStrike}/5`
+              : `⚠️ Policy Violation · Strike ${nextStrike}/5`,
+            body: `${senderProfile.full_name}: Prohibited media removed (${escalation.banStatusSnapshot}).`,
+            eventType: 'message',
+            messageId: msg.id,
+            urgentAlarm: escalation.isBlocked,
+          });
+        }
       }
     },
     [recordModerationEvent, showToast]
@@ -10605,6 +10732,10 @@ export default function App() {
       senderProfile: FamilyProfile
     ) => {
       autoScannedPhotoIdsRef.current.add(savedMsg.id);
+      setPhotoScanStatusByMsgId((prev) => ({
+        ...prev,
+        [savedMsg.id]: 'scanning',
+      }));
       const { allowContextNotes, safeMessageIds } =
         await loadAllowContextNotesAndSafeIds().catch(() => ({
           allowContextNotes: [] as string[],
@@ -10612,7 +10743,7 @@ export default function App() {
         }));
 
       if (safeMessageIds.has(savedMsg.id)) {
-        markPhotoIdChecked(senderProfile.id, savedMsg.id);
+        markPhotoVerifiedSafe(senderProfile.id, savedMsg.id, true);
         return;
       }
 
@@ -10633,32 +10764,48 @@ export default function App() {
         { timeoutMs: 10000 }
       );
 
+      if (result.flagged) {
+        failedPhotoRetryAtRef.current.delete(savedMsg.id);
+        await enforceFlaggedPhotoRemoval(
+          savedMsg,
+          result,
+          'Post-Send AI Check',
+          media.photoBlob
+        );
+        return;
+      }
+
       if (
         result.silentBypass ||
         result.category === 'moderation_skipped_offline'
       ) {
-        // Never permanently whitelist an unscanned photo; back off & retry when connectivity/Edge Function is ready
+        // Fail-closed quarantine: keep blurred/locked and retry automatically
         autoScannedPhotoIdsRef.current.delete(savedMsg.id);
-        failedPhotoRetryAtRef.current.set(savedMsg.id, Date.now() + 45000);
-        schedulePhotoScanRetry(46000);
+        setPhotoScanStatusByMsgId((prev) => ({
+          ...prev,
+          [savedMsg.id]: 'failed',
+        }));
+        failedPhotoRetryAtRef.current.set(savedMsg.id, Date.now() + 20000);
+        schedulePhotoScanRetry(20500);
         return;
       }
 
       if (result.error || result.category === 'error') {
         const errDetails =
           result.error || result.reasoning || 'Gemini Vision scan failed.';
+        setPhotoScanStatusByMsgId((prev) => ({
+          ...prev,
+          [savedMsg.id]: 'failed',
+        }));
+        autoScannedPhotoIdsRef.current.delete(savedMsg.id);
+        failedPhotoRetryAtRef.current.set(savedMsg.id, Date.now() + 15000);
+        schedulePhotoScanRetry(15500);
         const isNonJsonOrOfflineApk =
           isNativeCapacitorPlatform() ||
           /non-json|<!doctype|<html|unexpected token|json/i.test(errDetails);
         if (isNonJsonOrOfflineApk) {
-          autoScannedPhotoIdsRef.current.delete(savedMsg.id);
-          failedPhotoRetryAtRef.current.set(savedMsg.id, Date.now() + 45000);
-          schedulePhotoScanRetry(46000);
           return;
         }
-        autoScannedPhotoIdsRef.current.delete(savedMsg.id);
-        failedPhotoRetryAtRef.current.set(savedMsg.id, Date.now() + 15000);
-        schedulePhotoScanRetry(15500);
         console.error('AI Vision photo moderation failed:', errDetails);
         await recordModerationEvent({
           targetUser: senderProfile,
@@ -10670,39 +10817,43 @@ export default function App() {
           originalContent: savedMsg.content,
           wasBlocked: false,
           notes:
-            'Photo remained posted because the server AI Vision moderation check returned an error or was unavailable.',
+            'Photo kept quarantined (blurred/locked) because AI Vision moderation returned an error or was unavailable.',
         });
         if (
           isProtectedSuperAdmin(senderProfile) ||
           isSuperAdminMenuAuthorized(currentUserRef.current)
         ) {
-          showToast(`AI Vision scan error: ${errDetails}`);
+          showToast(`AI Vision scan error (photo kept locked): ${errDetails}`);
         }
         return;
       }
 
-      if (result.quotaSkipped || result.category === 'quota_skipped') {
+      if (
+        result.quotaSkipped ||
+        result.category === 'quota_skipped' ||
+        result.verifiedSafe === false ||
+        !result.safe
+      ) {
         autoScannedPhotoIdsRef.current.delete(savedMsg.id);
+        setPhotoScanStatusByMsgId((prev) => ({
+          ...prev,
+          [savedMsg.id]: 'failed',
+        }));
         failedPhotoRetryAtRef.current.set(savedMsg.id, Date.now() + 15000);
         schedulePhotoScanRetry(15500);
         return;
       }
 
       failedPhotoRetryAtRef.current.delete(savedMsg.id);
-      markPhotoIdChecked(senderProfile.id, savedMsg.id);
-
-      if (!result.flagged) {
-        return;
-      }
-
-      await enforceFlaggedPhotoRemoval(
-        savedMsg,
-        result,
-        'Post-Send AI Check',
-        media.photoBlob
-      );
+      markPhotoVerifiedSafe(senderProfile.id, savedMsg.id, true);
     },
-    [enforceFlaggedPhotoRemoval, recordModerationEvent, schedulePhotoScanRetry, showToast]
+    [
+      enforceFlaggedPhotoRemoval,
+      markPhotoVerifiedSafe,
+      recordModerationEvent,
+      schedulePhotoScanRetry,
+      showToast,
+    ]
   );
 
   const handleSendMessage = async (
@@ -12955,44 +13106,46 @@ export default function App() {
         const mediaUrl = msg.media_url;
         if (!mediaUrl) continue;
 
+        setPhotoScanStatusByMsgId((prev) => ({
+          ...prev,
+          [msg.id]: 'scanning',
+        }));
+
         const result = await evaluateImageModerationViaApi({
           imageUrl: mediaUrl,
+          caption: msg.content,
           allowContextNotes,
         });
 
+        if (result.flagged) {
+          failedPhotoRetryAtRef.current.delete(msg.id);
+          flagged += 1;
+          await enforceFlaggedPhotoRemoval(msg, result, 'Existing Photo Scan');
+          continue;
+        }
+
         if (
           result.silentBypass ||
-          result.category === 'moderation_skipped_offline'
+          result.category === 'moderation_skipped_offline' ||
+          result.error ||
+          result.category === 'error' ||
+          result.quotaSkipped ||
+          result.category === 'quota_skipped' ||
+          result.verifiedSafe === false ||
+          !result.safe
         ) {
           autoScannedPhotoIdsRef.current.delete(msg.id);
-          failedPhotoRetryAtRef.current.set(msg.id, Date.now() + 60000);
-          errors += 1;
-          continue;
-        }
-
-        if (result.error || result.category === 'error') {
-          autoScannedPhotoIdsRef.current.delete(msg.id);
-          failedPhotoRetryAtRef.current.set(msg.id, Date.now() + 30000);
-          errors += 1;
-          continue;
-        }
-
-        if (result.quotaSkipped || result.category === 'quota_skipped') {
-          autoScannedPhotoIdsRef.current.delete(msg.id);
-          failedPhotoRetryAtRef.current.set(msg.id, Date.now() + 15000);
+          setPhotoScanStatusByMsgId((prev) => ({
+            ...prev,
+            [msg.id]: 'failed',
+          }));
+          failedPhotoRetryAtRef.current.set(msg.id, Date.now() + 20000);
           errors += 1;
           continue;
         }
 
         failedPhotoRetryAtRef.current.delete(msg.id);
-        markPhotoIdChecked(currentUser.id, msg.id);
-
-        if (!result.flagged) {
-          continue;
-        }
-
-        flagged += 1;
-        await enforceFlaggedPhotoRemoval(msg, result, 'Existing Photo Scan');
+        markPhotoVerifiedSafe(currentUser.id, msg.id, true);
       }
 
       if (flagged > 0) {
@@ -13002,7 +13155,7 @@ export default function App() {
         );
       } else if (errors > 0) {
         showToast(
-          `Scanned ${scanned} photo${scanned === 1 ? '' : 's'}: 0 flagged, ${errors} could not be analyzed right now.`
+          `Scanned ${scanned} photo${scanned === 1 ? '' : 's'}: 0 flagged, ${errors} kept locked (retry pending).`
         );
       } else {
         showToast(
@@ -13017,11 +13170,151 @@ export default function App() {
       currentUser,
       enforceFlaggedPhotoRemoval,
       loadAppData,
+      markPhotoVerifiedSafe,
       showToast,
     ]
   );
 
-  // Silent background check on recent unchecked photos when app or chat opens (no manual scan needed)
+  // Manual retry button handler on quarantined ('failed') photo bubbles
+  const handleRetryPhotoScan = useCallback(
+    async (msg: ChatMessage) => {
+      const actor = currentUserRef.current;
+      if (!actor || !msg?.id || !msg.media_url || isDeletedMessage(msg)) return;
+      failedPhotoRetryAtRef.current.delete(msg.id);
+      autoScannedPhotoIdsRef.current.add(msg.id);
+      setPhotoScanStatusByMsgId((prev) => ({ ...prev, [msg.id]: 'scanning' }));
+      try {
+        const { allowContextNotes, safeMessageIds } =
+          await loadAllowContextNotesAndSafeIds().catch(() => ({
+            allowContextNotes: [] as string[],
+            safeMessageIds: new Set<string>(),
+          }));
+        if (safeMessageIds.has(msg.id)) {
+          markPhotoVerifiedSafe(actor.id, msg.id, true);
+          return;
+        }
+        const result = await evaluateImageModerationViaApi(
+          {
+            imageUrl: msg.media_url,
+            caption: msg.content,
+            allowContextNotes,
+          },
+          { timeoutMs: 10000 }
+        );
+        if (result.flagged) {
+          await enforceFlaggedPhotoRemoval(msg, result, 'Manual Safety Re-Scan');
+          return;
+        }
+        if (
+          result.verifiedSafe &&
+          result.safe &&
+          !result.error &&
+          !result.quotaSkipped &&
+          !result.silentBypass
+        ) {
+          markPhotoVerifiedSafe(actor.id, msg.id, true);
+          return;
+        }
+        autoScannedPhotoIdsRef.current.delete(msg.id);
+        setPhotoScanStatusByMsgId((prev) => ({ ...prev, [msg.id]: 'failed' }));
+        failedPhotoRetryAtRef.current.set(msg.id, Date.now() + 15000);
+        schedulePhotoScanRetry(15500);
+        showToast(
+          result.quotaSkipped
+            ? 'AI safety limit busy. Photo stays locked — try again in 15s.'
+            : 'Safety scan unavailable. Photo stays locked until verified.'
+        );
+      } catch {
+        autoScannedPhotoIdsRef.current.delete(msg.id);
+        setPhotoScanStatusByMsgId((prev) => ({ ...prev, [msg.id]: 'failed' }));
+        failedPhotoRetryAtRef.current.set(msg.id, Date.now() + 15000);
+        schedulePhotoScanRetry(15500);
+      }
+    },
+    [
+      enforceFlaggedPhotoRemoval,
+      markPhotoVerifiedSafe,
+      schedulePhotoScanRetry,
+      showToast,
+    ]
+  );
+
+  // 1-Tap Super Admin Instant Purge (deletes media from chat + Supabase Storage & issues Strike)
+  const handleAdminInstantPurgeMedia = useCallback(
+    async (params: {
+      messageId?: string | null;
+      mediaPath?: string | null;
+      mediaUrl?: string | null;
+      senderId: string;
+      reason?: string;
+      logId?: string | null;
+    }) => {
+      if (!currentUser || !canOpenSuperAdminDashboard) {
+        showToast('Only the Super Admin can purge media and issue strikes.');
+        return;
+      }
+
+      let targetMsg: ChatMessage | undefined = params.messageId
+        ? messagesRef.current.find((m) => m.id === params.messageId)
+        : undefined;
+
+      if (!targetMsg && params.messageId) {
+        const { data: fetchedRow } = await supabase
+          .from('messages')
+          .select('*')
+          .eq('id', params.messageId)
+          .maybeSingle();
+        if (fetchedRow) {
+          targetMsg = fetchedRow as ChatMessage;
+        }
+      }
+
+      const syntheticId =
+        targetMsg?.id || params.messageId || `admin-purge-${Date.now()}`;
+      // Allow explicit manual Super Admin purge even if an earlier error scan touched it
+      if (targetMsg && !isDeletedMessage(targetMsg)) {
+        purgedMessageIdsRef.current.delete(targetMsg.id);
+      }
+
+      const messageForRemoval: ChatMessage = targetMsg || {
+        id: syntheticId,
+        sender_id: params.senderId,
+        receiver_id: currentUser.id,
+        content: params.reason || 'Reported media removed by Super Admin',
+        media_path: params.mediaPath ?? null,
+        media_url: params.mediaUrl ?? null,
+        media_expires_at: null,
+        is_deleted: false,
+        read_at: null,
+        created_at: new Date().toISOString(),
+        reactions: {},
+      };
+
+      await enforceFlaggedPhotoRemoval(
+        messageForRemoval,
+        {
+          confidence: 1,
+          category: 'super_admin_purge',
+          reasoning:
+            params.reason ||
+            'Manually purged & strike issued by Super Admin.',
+        },
+        'Super Admin Instant Purge'
+      );
+
+      await loadAppData();
+      showToast('Media permanently purged & Strike issued.');
+    },
+    [
+      canOpenSuperAdminDashboard,
+      currentUser,
+      enforceFlaggedPhotoRemoval,
+      loadAppData,
+      showToast,
+    ]
+  );
+
+  // Silent background check on unchecked sent & received photos (prioritizes currently open chat)
   useEffect(() => {
     if (!currentUser || !isVerifiedForPresence || schemaMissing) return;
     if (!isImageModerationAvailable()) return;
@@ -13031,6 +13324,11 @@ export default function App() {
     const isAdminUser = isSuperAdminMenuAuthorized(currentUser);
     const checkedIds = readCheckedPhotoIds(uid);
     const now = Date.now();
+
+    const isInActiveChat = (m: ChatMessage) =>
+      Boolean(activeChatPeerId) &&
+      ((m.sender_id === uid && m.receiver_id === activeChatPeerId) ||
+        (m.sender_id === activeChatPeerId && m.receiver_id === uid));
 
     const candidates = messages
       .filter((m) => {
@@ -13049,13 +13347,17 @@ export default function App() {
         }
         const retryAt = failedPhotoRetryAtRef.current.get(m.id) ?? 0;
         if (retryAt > now) return false;
-        return m.sender_id === uid || isAdminUser;
+        return m.sender_id === uid || m.receiver_id === uid || isAdminUser;
       })
-      .sort(
-        (a, b) =>
+      .sort((a, b) => {
+        const aActive = isInActiveChat(a) ? 1 : 0;
+        const bActive = isInActiveChat(b) ? 1 : 0;
+        if (aActive !== bActive) return bActive - aActive;
+        return (
           new Date(b.created_at).getTime() - new Date(a.created_at).getTime()
-      )
-      .slice(0, 10);
+        );
+      })
+      .slice(0, 12);
 
     const pendingCooldownMsgs = messages.some((m) => {
       if (
@@ -13070,7 +13372,9 @@ export default function App() {
       ) {
         return false;
       }
-      if (!(m.sender_id === uid || isAdminUser)) return false;
+      if (!(m.sender_id === uid || m.receiver_id === uid || isAdminUser)) {
+        return false;
+      }
       const retryAt = failedPhotoRetryAtRef.current.get(m.id) ?? 0;
       return retryAt > now;
     });
@@ -13097,50 +13401,60 @@ export default function App() {
           autoScannedPhotoIdsRef.current.add(msg.id);
 
           if (safeMessageIds.has(msg.id)) {
-            markPhotoIdChecked(uid, msg.id);
+            markPhotoVerifiedSafe(uid, msg.id, true);
             continue;
           }
           if (!msg.media_url) continue;
 
+          setPhotoScanStatusByMsgId((prev) =>
+            prev[msg.id] === 'safe' ? prev : { ...prev, [msg.id]: 'scanning' }
+          );
+
           const result = await evaluateImageModerationViaApi({
             imageUrl: msg.media_url,
+            caption: msg.content,
             allowContextNotes,
           });
 
           if (cancelled) break;
-          if (
-            result.silentBypass ||
-            result.category === 'moderation_skipped_offline'
-          ) {
-            autoScannedPhotoIdsRef.current.delete(msg.id);
-            failedPhotoRetryAtRef.current.set(msg.id, Date.now() + 60000);
-            hasRetryableFailure = true;
-            continue;
-          }
-
-          if (
-            result.error ||
-            result.category === 'error' ||
-            result.quotaSkipped ||
-            result.category === 'quota_skipped'
-          ) {
-            autoScannedPhotoIdsRef.current.delete(msg.id);
-            failedPhotoRetryAtRef.current.set(msg.id, Date.now() + 45000);
-            hasRetryableFailure = true;
-            continue;
-          }
-
-          failedPhotoRetryAtRef.current.delete(msg.id);
-          markPhotoIdChecked(uid, msg.id);
 
           if (result.flagged) {
+            failedPhotoRetryAtRef.current.delete(msg.id);
             anyRemoved = true;
             await enforceFlaggedPhotoRemoval(
               msg,
               result,
               'Background Auto-Check'
             );
+            continue;
           }
+
+          if (
+            result.silentBypass ||
+            result.category === 'moderation_skipped_offline' ||
+            result.error ||
+            result.category === 'error' ||
+            result.quotaSkipped ||
+            result.category === 'quota_skipped' ||
+            result.verifiedSafe === false ||
+            !result.safe
+          ) {
+            // Fail-closed: keep photo blurred/locked and retry later
+            autoScannedPhotoIdsRef.current.delete(msg.id);
+            setPhotoScanStatusByMsgId((prev) => ({
+              ...prev,
+              [msg.id]: 'failed',
+            }));
+            failedPhotoRetryAtRef.current.set(
+              msg.id,
+              Date.now() + (result.quotaSkipped ? 20000 : 30000)
+            );
+            hasRetryableFailure = true;
+            continue;
+          }
+
+          failedPhotoRetryAtRef.current.delete(msg.id);
+          markPhotoVerifiedSafe(uid, msg.id, true);
         }
 
         if (!cancelled && anyRemoved) {
@@ -13163,6 +13477,7 @@ export default function App() {
     enforceFlaggedPhotoRemoval,
     isVerifiedForPresence,
     loadAppData,
+    markPhotoVerifiedSafe,
     messages,
     photoScanRetryTick,
     schedulePhotoScanRetry,
@@ -13233,8 +13548,9 @@ export default function App() {
       });
 
       if (targetMessageId) {
+        purgedMessageIdsRef.current.delete(targetMessageId);
         autoScannedPhotoIdsRef.current.add(targetMessageId);
-        markPhotoIdChecked(currentUser.id, targetMessageId);
+        markPhotoVerifiedSafe(currentUser.id, targetMessageId, true);
       }
 
       // 2. Restore archived evidence photo back into the chat message (if present)
@@ -16282,6 +16598,21 @@ export default function App() {
                 onBlockPeer={handleBlockPeer}
                 onStartCall={(type) => void handleStartCall(type)}
                 emergencyKillSwitchActive={emergencyKillSwitchActive}
+                safeVerifiedPhotoIds={safeVerifiedPhotoIds}
+                photoScanStatusByMsgId={photoScanStatusByMsgId}
+                onRetryPhotoScan={handleRetryPhotoScan}
+                onAdminInstantPurgeMedia={
+                  canOpenSuperAdminDashboard
+                    ? (msg) =>
+                        handleAdminInstantPurgeMedia({
+                          messageId: msg.id,
+                          mediaPath: msg.media_path,
+                          mediaUrl: msg.media_url,
+                          senderId: msg.sender_id,
+                          reason: 'Super Admin Instant Media Purge',
+                        })
+                    : undefined
+                }
               />
             ) : (
               <div
@@ -16597,6 +16928,11 @@ export default function App() {
           }
           onMarkLogSafe={
             canOpenSuperAdminDashboard ? handleMarkModerationLogSafe : undefined
+          }
+          onInstantPurgeMedia={
+            canOpenSuperAdminDashboard
+              ? handleAdminInstantPurgeMedia
+              : undefined
           }
           onRunMediaCleanup={handleRunMediaCleanup}
           onRetryConnection={async () => {

@@ -127,7 +127,9 @@ import {
 } from '../lib/webrtcCall';
 import {
   DEFAULT_SAFE_FEEDBACK_NOTE,
+  extractMessageIdFromEvidencePath,
   formatBanCooldownRemaining,
+  readLocalModerationLogMeta,
   readReviewedSafeLogsMap,
 } from '../lib/imageModeration';
 import {
@@ -244,6 +246,14 @@ interface SuperAdminDashboardModalProps {
     onProgress: (scanned: number, total: number) => void
   ) => Promise<{ scanned: number; flagged: number; errors: number }>;
   onMarkLogSafe?: (log: ModerationLog, feedbackNote: string) => Promise<void>;
+  onInstantPurgeMedia?: (params: {
+    messageId?: string | null;
+    mediaPath?: string | null;
+    mediaUrl?: string | null;
+    senderId: string;
+    reason?: string;
+    logId?: string | null;
+  }) => Promise<void>;
   onRunMediaCleanup: (options?: {
     includeChatMedia?: boolean;
     silent?: boolean;
@@ -319,6 +329,7 @@ export const SuperAdminDashboardModal: React.FC<
   onRunTestModeration,
   onScanExistingPhotos,
   onMarkLogSafe,
+  onInstantPurgeMedia,
   onRunMediaCleanup,
   onRetryConnection,
   allowMemberPushDiagnostics,
@@ -417,6 +428,8 @@ export const SuperAdminDashboardModal: React.FC<
     Record<string, string>
   >({});
   const [markingSafeLogId, setMarkingSafeLogId] = useState<string | null>(null);
+  const [purgingMediaKey, setPurgingMediaKey] = useState<string | null>(null);
+  const [showActiveMediaPurge, setShowActiveMediaPurge] = useState(false);
   const [thumbnailUrls, setThumbnailUrls] = useState<
     Record<string, string | null>
   >({});
@@ -3829,7 +3842,126 @@ export const SuperAdminDashboardModal: React.FC<
                         : 'Scan Existing Chat Photos Now'}
                     </button>
                   )}
+                  {onInstantPurgeMedia && (() => {
+                    const activeMediaCount = (chatMessages || []).filter(
+                      (m) =>
+                        Boolean(m.media_url) &&
+                        !m.is_deleted &&
+                        !m._isUploading
+                    ).length;
+                    return (
+                      <button
+                        type="button"
+                        onClick={() => setShowActiveMediaPurge((prev) => !prev)}
+                        className={`min-h-[44px] px-3.5 py-2 rounded-xl text-xs font-semibold whitespace-nowrap inline-flex items-center justify-center gap-1.5 border ${
+                          showActiveMediaPurge
+                            ? 'bg-red-700 text-white border-red-700'
+                            : 'bg-red-50 hover:bg-red-100 text-red-800 border-red-200'
+                        }`}
+                      >
+                        <Trash2 className="w-3.5 h-3.5 shrink-0" />
+                        Instant Purge ({activeMediaCount})
+                      </button>
+                    );
+                  })()}
                 </div>
+                {onInstantPurgeMedia && showActiveMediaPurge && (() => {
+                  const activeMediaMsgs = (chatMessages || [])
+                    .filter(
+                      (m) =>
+                        Boolean(m.media_url) &&
+                        !m.is_deleted &&
+                        !m._isUploading
+                    )
+                    .sort(
+                      (a, b) =>
+                        new Date(b.created_at).getTime() -
+                        new Date(a.created_at).getTime()
+                    )
+                    .slice(0, 12);
+                  return (
+                    <div className="mt-3 rounded-xl border border-red-200 bg-red-50/50 p-3 space-y-2">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-xs font-semibold text-red-900">
+                          Active Chat Media · 1-Tap Delete + Strike
+                        </span>
+                        <span className="text-[11px] text-red-700">
+                          Deletes from chat &amp; Supabase Storage immediately
+                        </span>
+                      </div>
+                      {activeMediaMsgs.length === 0 ? (
+                        <p className="text-xs text-[#4A6355]">
+                          No active unpurged media files found in loaded chats.
+                        </p>
+                      ) : (
+                        <div className="space-y-1.5 max-h-56 overflow-y-auto pr-1">
+                          {activeMediaMsgs.map((mediaMsg) => {
+                            const senderProf = profiles.find(
+                              (p) => p.id === mediaMsg.sender_id
+                            );
+                            const isBusy = purgingMediaKey === mediaMsg.id;
+                            const isImageLike = !/\.(mp4|mov|webm|ogg|m4a|mp3|wav|pdf)(\?|$)/i.test(
+                              mediaMsg.media_path || mediaMsg.media_url || ''
+                            );
+                            return (
+                              <div
+                                key={mediaMsg.id}
+                                className="flex items-center justify-between gap-2.5 bg-white border border-red-100 rounded-lg px-2.5 py-2"
+                              >
+                                <div className="flex items-center gap-2.5 min-w-0">
+                                  {isImageLike && mediaMsg.media_url ? (
+                                    <div className="w-10 h-10 rounded-md overflow-hidden bg-[#0F2419]/10 shrink-0 relative">
+                                      <img
+                                        src={mediaMsg.media_url}
+                                        alt="Quarantined preview"
+                                        className="w-full h-full object-cover blur-sm brightness-75"
+                                      />
+                                      <Lock className="w-3 h-3 text-white absolute inset-0 m-auto" />
+                                    </div>
+                                  ) : (
+                                    <div className="w-10 h-10 rounded-md bg-slate-100 flex items-center justify-center shrink-0">
+                                      <FileText className="w-4 h-4 text-slate-600" />
+                                    </div>
+                                  )}
+                                  <div className="min-w-0">
+                                    <p className="text-xs font-semibold text-[#0F2419] truncate">
+                                      {senderProf?.full_name || 'Family Member'}
+                                    </p>
+                                    <p className="text-[11px] text-[#4A6355] truncate">
+                                      {new Date(mediaMsg.created_at).toLocaleString()}
+                                    </p>
+                                  </div>
+                                </div>
+                                <button
+                                  type="button"
+                                  disabled={isBusy}
+                                  onClick={async () => {
+                                    setPurgingMediaKey(mediaMsg.id);
+                                    try {
+                                      await onInstantPurgeMedia({
+                                        messageId: mediaMsg.id,
+                                        mediaPath: mediaMsg.media_path,
+                                        mediaUrl: mediaMsg.media_url,
+                                        senderId: mediaMsg.sender_id,
+                                        reason: 'Super Admin Instant Media Purge',
+                                      });
+                                    } finally {
+                                      setPurgingMediaKey(null);
+                                    }
+                                  }}
+                                  className="min-h-[34px] px-2.5 py-1 rounded-lg bg-red-600 hover:bg-red-700 text-white text-[11px] font-semibold inline-flex items-center gap-1 shrink-0 disabled:opacity-60"
+                                >
+                                  <Trash2 className="w-3 h-3 shrink-0" />
+                                  {isBusy ? 'Purging...' : 'Delete + Strike'}
+                                </button>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })()}
               </div>
 
               {/* Log Filter */}
@@ -4284,6 +4416,71 @@ export const SuperAdminDashboardModal: React.FC<
                         {targetProfile && !isTargetProtected && (
                           <div className="pt-1 space-y-2">
                             <div className="flex flex-wrap items-center gap-1.5">
+                              {onInstantPurgeMedia && (() => {
+                                const logMeta = readLocalModerationLogMeta(log.id);
+                                const linkedMsgId =
+                                  logMeta?.messageId ||
+                                  extractMessageIdFromEvidencePath(
+                                    log.evidence_path
+                                  ) ||
+                                  null;
+                                const linkedMsg = linkedMsgId
+                                  ? (chatMessages || []).find(
+                                      (m) => m.id === linkedMsgId && !m.is_deleted
+                                    )
+                                  : (chatMessages || []).find(
+                                      (m) =>
+                                        m.sender_id === targetProfile.id &&
+                                        Boolean(m.media_url) &&
+                                        !m.is_deleted &&
+                                        Math.abs(
+                                          new Date(m.created_at).getTime() -
+                                            new Date(log.created_at).getTime()
+                                        ) <=
+                                          5 * 60 * 1000
+                                    );
+                                const shouldShowPurge =
+                                  Boolean(linkedMsg) ||
+                                  log.action_type === 'flagged';
+                                if (!shouldShowPurge) return null;
+                                const purgeKey = `log-${log.id}`;
+                                const isPurging = purgingMediaKey === purgeKey;
+                                return (
+                                  <button
+                                    type="button"
+                                    disabled={
+                                      isPurging ||
+                                      busyMemberId === targetProfile.id
+                                    }
+                                    onClick={async () => {
+                                      setPurgingMediaKey(purgeKey);
+                                      try {
+                                        await onInstantPurgeMedia({
+                                          messageId:
+                                            linkedMsg?.id || linkedMsgId,
+                                          mediaPath:
+                                            linkedMsg?.media_path || null,
+                                          mediaUrl:
+                                            linkedMsg?.media_url || null,
+                                          senderId: targetProfile.id,
+                                          reason:
+                                            log.rule_triggered ||
+                                            'Super Admin Instant Purge',
+                                          logId: log.id,
+                                        });
+                                      } finally {
+                                        setPurgingMediaKey(null);
+                                      }
+                                    }}
+                                    className="min-h-[36px] px-2.5 py-1 rounded-lg bg-red-700 hover:bg-red-800 text-white text-xs font-semibold inline-flex items-center gap-1 disabled:opacity-60"
+                                  >
+                                    <Trash2 className="w-3.5 h-3.5 shrink-0" />
+                                    {isPurging
+                                      ? 'Purging...'
+                                      : 'Purge Media & Strike'}
+                                  </button>
+                                );
+                              })()}
                               <button
                                 type="button"
                                 disabled={busyMemberId === targetProfile.id}

@@ -23,6 +23,7 @@ import {
   PhoneMissed,
   Play,
   Plus,
+  RefreshCw,
   Reply,
   Send,
   ShieldCheck,
@@ -156,6 +157,10 @@ interface ChatWindowProps {
   onBlockPeer: (peerId: string) => Promise<void>;
   onStartCall?: (callType: CallKind) => void;
   emergencyKillSwitchActive?: boolean;
+  safeVerifiedPhotoIds?: Record<string, true>;
+  photoScanStatusByMsgId?: Record<string, 'scanning' | 'safe' | 'failed'>;
+  onRetryPhotoScan?: (msg: ChatMessage) => Promise<void> | void;
+  onAdminInstantPurgeMedia?: (msg: ChatMessage) => Promise<void> | void;
 }
 
 const MAX_VOICE_NOTE_SECONDS = 120;
@@ -975,6 +980,10 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
   onBlockPeer,
   onStartCall,
   emergencyKillSwitchActive = false,
+  safeVerifiedPhotoIds,
+  photoScanStatusByMsgId,
+  onRetryPhotoScan,
+  onAdminInstantPurgeMedia,
 }) => {
   const activeTheme = getChatTheme(wallpaperId);
   const effectiveWallpaperClass = wallpaperId
@@ -2632,10 +2641,27 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
     singleSelectedMessage?.media_expires_at &&
       new Date(singleSelectedMessage.media_expires_at).getTime() <= linkNowMs
   );
+  const isSingleSelectedPhoto = Boolean(
+    singleSelectedMessage &&
+      !isSingleSelectedDeleted &&
+      !singleSelectedMessage._isUploading &&
+      singleSelectedMessage.media_url &&
+      !isVoiceNoteMedia(singleSelectedMessage) &&
+      !isPdfDocumentMedia(singleSelectedMessage) &&
+      !isVideoMedia(singleSelectedMessage)
+  );
+  const isSingleSelectedPhotoQuarantined = Boolean(
+    isSingleSelectedPhoto &&
+      singleSelectedMessage &&
+      safeVerifiedPhotoIds &&
+      !safeVerifiedPhotoIds[singleSelectedMessage.id] &&
+      photoScanStatusByMsgId?.[singleSelectedMessage.id] !== 'safe'
+  );
   const canDownloadSelected = Boolean(
     singleSelectedMessage &&
       !isSingleSelectedDeleted &&
       !singleSelectedMessage._isUploading &&
+      !isSingleSelectedPhotoQuarantined &&
       (Boolean(selectedCachedMedia?.objectUrl) ||
         (singleSelectedMessage.media_url &&
           !brokenMediaIds[singleSelectedMessage.id] &&
@@ -2750,6 +2776,27 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
                 <Download className="w-5 h-5" />
               </button>
             )}
+
+            {onAdminInstantPurgeMedia &&
+              singleSelectedMessage &&
+              !isSingleSelectedDeleted &&
+              !singleSelectedMessage._isUploading &&
+              Boolean(singleSelectedMessage.media_url) && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    const target = singleSelectedMessage;
+                    clearSelection();
+                    void onAdminInstantPurgeMedia(target);
+                  }}
+                  aria-label="Purge media and issue strike"
+                  title="Purge Media + Issue Strike"
+                  className="min-h-[44px] px-2.5 rounded-xl bg-red-600/90 hover:bg-red-700 text-white text-xs font-semibold inline-flex items-center gap-1 active:scale-95 transition-all"
+                >
+                  <ShieldOff className="w-4 h-4 shrink-0" />
+                  <span className="hidden sm:inline">Purge + Strike</span>
+                </button>
+              )}
 
             {onDeleteMessage && (
               <button
@@ -3431,10 +3478,21 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
                         msg._isUploading ? (
                           <div className="relative block rounded-xl overflow-hidden bg-black/10 select-none no-native-callout">
                             <img
-                              src={resolvedMediaUrl}
+                              key={
+                                cachedMediaByMsgId[msg.id]?.objectUrl ||
+                                msg.media_url ||
+                                msg.id
+                              }
+                              src={
+                                cachedMediaByMsgId[msg.id]?.objectUrl ||
+                                msg.media_url ||
+                                ''
+                              }
                               alt="Sending family photo"
+                              loading="eager"
+                              decoding="sync"
                               draggable={false}
-                              className="max-h-72 w-full object-cover rounded-xl select-none pointer-events-none"
+                              className="block max-h-72 w-full object-cover rounded-xl select-none pointer-events-none"
                             />
                             <div className="absolute inset-0 bg-black/45 backdrop-blur-[1px] flex flex-col items-center justify-center gap-1.5 text-white">
                               <Loader2 className="w-6 h-6 animate-spin" />
@@ -3443,54 +3501,183 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
                               </span>
                             </div>
                           </div>
-                        ) : (
-                          <div
-                            role="button"
-                            tabIndex={0}
-                            aria-label="View photo fullscreen"
-                            onClick={(e) => {
-                              if (longPressTriggeredRef.current) {
-                                e.preventDefault();
-                                return;
+                        ) : (() => {
+                          const hasQuarantineTracking = Boolean(
+                            safeVerifiedPhotoIds
+                          );
+                          const isPhotoVerifiedSafe =
+                            !hasQuarantineTracking ||
+                            Boolean(safeVerifiedPhotoIds?.[msg.id]) ||
+                            photoScanStatusByMsgId?.[msg.id] === 'safe';
+                          const scanStatus = isPhotoVerifiedSafe
+                            ? 'safe'
+                            : photoScanStatusByMsgId?.[msg.id] || 'scanning';
+
+                          return (
+                            <div
+                              role={isPhotoVerifiedSafe ? 'button' : 'group'}
+                              tabIndex={isPhotoVerifiedSafe ? 0 : -1}
+                              aria-label={
+                                isPhotoVerifiedSafe
+                                  ? 'View photo fullscreen'
+                                  : scanStatus === 'failed'
+                                    ? 'Photo locked until safety scan completes'
+                                    : 'Scanning photo for family safety'
                               }
-                              if (hasSelection) {
-                                e.preventDefault();
-                                e.stopPropagation();
-                                toggleMessageSelection(msg.id);
-                                return;
-                              }
-                              setLightboxMessage(msg);
-                            }}
-                            onKeyDown={(e) => {
-                              if (e.key === 'Enter' || e.key === ' ') {
-                                e.preventDefault();
+                              onClick={(e) => {
+                                if (longPressTriggeredRef.current) {
+                                  e.preventDefault();
+                                  return;
+                                }
+                                if (hasSelection) {
+                                  e.preventDefault();
+                                  e.stopPropagation();
+                                  toggleMessageSelection(msg.id);
+                                  return;
+                                }
+                                if (!isPhotoVerifiedSafe) {
+                                  e.preventDefault();
+                                  e.stopPropagation();
+                                  return;
+                                }
                                 setLightboxMessage(msg);
-                              }
-                            }}
-                            onContextMenu={(e) => {
-                              e.preventDefault();
-                              e.stopPropagation();
-                              openSelectionForMsg(msg.id, e.currentTarget);
-                            }}
-                            className="block rounded-xl overflow-hidden bg-black/5 cursor-zoom-in select-none no-native-callout"
-                          >
-                            <img
-                              src={resolvedMediaUrl}
-                              alt="Shared family photo"
-                              loading="lazy"
-                              draggable={false}
-                              onError={() => {
-                                if (!hasLocalCachedMedia) {
-                                  setBrokenMediaIds((prev) => ({
-                                    ...prev,
-                                    [msg.id]: true,
-                                  }));
+                              }}
+                              onKeyDown={(e) => {
+                                if (!isPhotoVerifiedSafe) return;
+                                if (e.key === 'Enter' || e.key === ' ') {
+                                  e.preventDefault();
+                                  setLightboxMessage(msg);
                                 }
                               }}
-                              className="max-h-72 w-full object-cover rounded-xl select-none pointer-events-none"
-                            />
-                          </div>
-                        )
+                              onContextMenu={(e) => {
+                                e.preventDefault();
+                                e.stopPropagation();
+                                openSelectionForMsg(msg.id, e.currentTarget);
+                              }}
+                              className={`relative block rounded-xl overflow-hidden bg-black/5 select-none no-native-callout ${
+                                isPhotoVerifiedSafe
+                                  ? 'cursor-zoom-in'
+                                  : 'cursor-default min-h-[168px]'
+                              }`}
+                            >
+                              <img
+                                key={
+                                  cachedMediaByMsgId[msg.id]?.objectUrl ||
+                                  msg.media_url ||
+                                  msg.id
+                                }
+                                src={
+                                  cachedMediaByMsgId[msg.id]?.objectUrl ||
+                                  msg.media_url ||
+                                  ''
+                                }
+                                alt={
+                                  isPhotoVerifiedSafe
+                                    ? 'Shared family photo'
+                                    : 'Quarantined photo awaiting safety scan'
+                                }
+                                loading="eager"
+                                decoding="sync"
+                                draggable={false}
+                                onError={(e) => {
+                                  const imgEl = e.currentTarget;
+                                  if (
+                                    hasLocalCachedMedia &&
+                                    msg.media_url &&
+                                    imgEl.dataset.fallbackApplied !== '1'
+                                  ) {
+                                    imgEl.dataset.fallbackApplied = '1';
+                                    imgEl.src = msg.media_url;
+                                    return;
+                                  }
+                                  if (!hasLocalCachedMedia) {
+                                    setBrokenMediaIds((prev) => ({
+                                      ...prev,
+                                      [msg.id]: true,
+                                    }));
+                                  }
+                                }}
+                                className={`block max-h-72 w-full object-cover rounded-xl select-none pointer-events-none transition-all duration-300 ${
+                                  isPhotoVerifiedSafe
+                                    ? ''
+                                    : 'blur-2xl scale-110 brightness-50 min-h-[168px]'
+                                }`}
+                              />
+                              {!isPhotoVerifiedSafe && (
+                                <div className="absolute inset-0 bg-[#0F2419]/65 backdrop-blur-md flex flex-col items-center justify-center gap-2 px-3.5 py-3 text-center text-white rounded-xl">
+                                  {scanStatus === 'failed' ? (
+                                    <>
+                                      <Lock className="w-5 h-5 text-amber-300 shrink-0" />
+                                      <span className="text-xs font-semibold leading-tight">
+                                        Locked · Safety scan pending
+                                      </span>
+                                      <span className="text-[10px] text-white/80 leading-snug max-w-[200px]">
+                                        Photo stays hidden until AI verifies it is safe.
+                                      </span>
+                                      <div className="flex flex-wrap items-center justify-center gap-1.5 pt-0.5">
+                                        {onRetryPhotoScan && (
+                                          <button
+                                            type="button"
+                                            onClick={(e) => {
+                                              e.preventDefault();
+                                              e.stopPropagation();
+                                              void onRetryPhotoScan(msg);
+                                            }}
+                                            className="px-2.5 py-1 rounded-lg bg-white/20 hover:bg-white/30 text-white text-[11px] font-semibold inline-flex items-center gap-1 active:scale-95"
+                                          >
+                                            <RefreshCw className="w-3 h-3 shrink-0" />
+                                            Retry Scan
+                                          </button>
+                                        )}
+                                        {onAdminInstantPurgeMedia && (
+                                          <button
+                                            type="button"
+                                            onClick={(e) => {
+                                              e.preventDefault();
+                                              e.stopPropagation();
+                                              void onAdminInstantPurgeMedia(msg);
+                                            }}
+                                            className="px-2.5 py-1 rounded-lg bg-red-600 hover:bg-red-700 text-white text-[11px] font-semibold inline-flex items-center gap-1 active:scale-95"
+                                          >
+                                            <Trash2 className="w-3 h-3 shrink-0" />
+                                            Purge + Strike
+                                          </button>
+                                        )}
+                                      </div>
+                                    </>
+                                  ) : (
+                                    <>
+                                      <div className="flex items-center gap-1.5">
+                                        <Loader2 className="w-4 h-4 animate-spin text-emerald-300 shrink-0" />
+                                        <Lock className="w-4 h-4 text-emerald-300 shrink-0" />
+                                      </div>
+                                      <span className="text-xs font-semibold leading-tight">
+                                        Scanning for Family Safety...
+                                      </span>
+                                      <span className="text-[10px] text-white/80 leading-snug max-w-[200px]">
+                                        Checking photo &amp; screenshot text
+                                      </span>
+                                      {onAdminInstantPurgeMedia && (
+                                        <button
+                                          type="button"
+                                          onClick={(e) => {
+                                            e.preventDefault();
+                                            e.stopPropagation();
+                                            void onAdminInstantPurgeMedia(msg);
+                                          }}
+                                          className="mt-0.5 px-2.5 py-1 rounded-lg bg-red-600/90 hover:bg-red-700 text-white text-[11px] font-semibold inline-flex items-center gap-1 active:scale-95"
+                                        >
+                                          <Trash2 className="w-3 h-3 shrink-0" />
+                                          Purge + Strike
+                                        </button>
+                                      )}
+                                    </>
+                                  )}
+                                </div>
+                              )}
+                            </div>
+                          );
+                        })()
                       )}
 
                       {!hasLocalCachedMedia &&

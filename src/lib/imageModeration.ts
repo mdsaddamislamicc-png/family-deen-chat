@@ -1,4 +1,9 @@
-import { supabase, type ModerationActionType } from './supabase';
+import {
+  supabase,
+  SUPABASE_URL,
+  SUPABASE_ANON_KEY,
+  type ModerationActionType,
+} from './supabase';
 import { createLocalModerationThumbnail } from './mediaOptimization';
 import { isNativeCapacitorPlatform } from './capacitorBridge';
 
@@ -32,6 +37,8 @@ export const DEFAULT_SAFE_FEEDBACK_NOTE =
   'This photo is safe and normal for everyday family chat';
 
 export const MODERATION_REMOVED_MESSAGE =
+  '⚠️ Policy Violation: Prohibited content removed & Strike issued.';
+export const PRIOR_MODERATION_REMOVED_MESSAGE =
   '⚠️ Policy Violation: Inappropriate photo automatically removed';
 export const PREVIOUS_MODERATION_REMOVED_MESSAGE =
   '🚫 Removed by Family Safety AI';
@@ -69,6 +76,8 @@ export function isModerationRemovedContent(
   return (
     content === MODERATION_REMOVED_MESSAGE ||
     content.startsWith(MODERATION_REMOVED_MESSAGE) ||
+    content === PRIOR_MODERATION_REMOVED_MESSAGE ||
+    content.startsWith(PRIOR_MODERATION_REMOVED_MESSAGE) ||
     content === PREVIOUS_MODERATION_REMOVED_MESSAGE ||
     content.startsWith(PREVIOUS_MODERATION_REMOVED_MESSAGE) ||
     content === LEGACY_REDACTED_MODERATION_MESSAGE
@@ -383,9 +392,11 @@ export async function loadAllowContextNotesAndSafeIds(): Promise<{
 
 export interface ImageModerationApiResult {
   safe: boolean;
+  verifiedSafe?: boolean;
   flagged: boolean;
   confidence: number;
   category: string;
+  extractedText?: string;
   reasoning: string;
   blockedBySafetyFilter?: boolean;
   quotaSkipped?: boolean;
@@ -399,8 +410,10 @@ function makeSilentBypassModerationResult(
   transientUnavailable = true,
   reasoning = ''
 ): ImageModerationApiResult {
+  // Fail-closed: never claim an unscanned/offline photo is safe to unblur
   return {
-    safe: true,
+    safe: false,
+    verifiedSafe: false,
     flagged: false,
     confidence: 0,
     category: 'moderation_skipped_offline',
@@ -726,31 +739,192 @@ function normalizeServerModerationResponse(
   const blockedBySafety = Boolean(data.blockedBySafetyFilter);
   const quotaSkipped =
     Boolean(data.quotaSkipped) || data.category === 'quota_skipped';
+  const extractedText =
+    typeof data.extractedText === 'string'
+      ? data.extractedText.trim().slice(0, 2000)
+      : '';
+  const ocrHit = extractedText ? matchExplicitOcrRule(extractedText) : null;
+
   const rawConfidence = Number(data.confidence ?? (blockedBySafety ? 0.99 : 0));
-  const confidence = Number.isFinite(rawConfidence)
+  const baseConfidence = Number.isFinite(rawConfidence)
     ? Math.max(blockedBySafety ? 0.99 : 0, Math.min(1, rawConfidence))
     : blockedBySafety
       ? 0.99
       : 0;
   const flagged =
     blockedBySafety ||
-    (Boolean(data.flagged) && confidence >= EXPLICIT_IMAGE_CONFIDENCE_THRESHOLD);
+    Boolean(ocrHit) ||
+    (Boolean(data.flagged) && baseConfidence >= EXPLICIT_IMAGE_CONFIDENCE_THRESHOLD);
+  const confidence = ocrHit ? Math.max(baseConfidence, 0.96) : baseConfidence;
+  const verifiedSafe =
+    !flagged &&
+    !quotaSkipped &&
+    data.verifiedSafe !== false &&
+    data.safe !== false;
 
   return {
-    safe: !flagged,
+    safe: verifiedSafe,
+    verifiedSafe,
     flagged,
     confidence,
-    category:
-      data.category ||
-      (blockedBySafety
-        ? 'safety_filter_blocked'
-        : flagged
-          ? 'explicit_violation'
-          : 'safe'),
+    category: ocrHit
+      ? ocrHit.category
+      : data.category ||
+        (blockedBySafety
+          ? 'safety_filter_blocked'
+          : flagged
+            ? 'explicit_violation'
+            : quotaSkipped
+              ? 'quota_skipped'
+              : 'safe'),
+    extractedText: extractedText || undefined,
     blockedBySafetyFilter: blockedBySafety,
     quotaSkipped,
-    reasoning: data.reasoning || '',
+    transientUnavailable: quotaSkipped || (!flagged && !verifiedSafe),
+    reasoning: ocrHit
+      ? `Screenshot OCR detected ${ocrHit.label}.`
+      : data.reasoning || '',
   };
+}
+
+function matchExplicitOcrRule(
+  text: string
+): { category: string; label: string } | null {
+  return matchExplicitTextRule(text);
+}
+
+async function invokeAiAssistantImageModeration(
+  payload: {
+    imageBase64?: string;
+    imageUrl?: string;
+    mimeType?: string;
+    allowContextNotes: string[];
+  },
+  timeoutMs: number
+): Promise<
+  | { ok: true; result: ImageModerationApiResult }
+  | { ok: false; notSupported: boolean; error: string }
+> {
+  const authHeaders = await getModerationAuthHeaders();
+  if (!authHeaders.Authorization) {
+    return {
+      ok: false,
+      notSupported: false,
+      error: 'No active user session for moderation.',
+    };
+  }
+
+  const requestBody = {
+    action: 'moderate_image' as const,
+    imageBase64: payload.imageBase64,
+    imageUrl: payload.imageBase64 ? undefined : payload.imageUrl,
+    mimeType: payload.mimeType,
+    allowContextNotes: payload.allowContextNotes,
+  };
+
+  let invokeErrorMsg = '';
+  try {
+    const invokePromise = supabase.functions.invoke('ai-assistant', {
+      body: requestBody,
+      headers: authHeaders,
+    });
+    const raced = await Promise.race([
+      invokePromise,
+      new Promise<{ data: null; error: { message: string; status?: number } }>(
+        (resolve) =>
+          globalThis.setTimeout(
+            () =>
+              resolve({
+                data: null,
+                error: { message: 'ai-assistant moderation timed out.' },
+              }),
+            timeoutMs
+          )
+      ),
+    ]);
+
+    const data = raced.data as
+      | (Partial<ImageModerationApiResult> & { error?: string; reply?: string })
+      | null;
+    if (
+      !raced.error &&
+      data &&
+      typeof data === 'object' &&
+      (typeof data.flagged === 'boolean' || typeof data.safe === 'boolean')
+    ) {
+      return {
+        ok: true,
+        result: {
+          ...normalizeServerModerationResponse(data),
+          source: 'supabase_edge_function',
+        },
+      };
+    }
+
+    if (raced.error) {
+      invokeErrorMsg = String(
+        (raced.error as { message?: string }).message ||
+          'ai-assistant invoke failed.'
+      );
+    } else if (data?.error) {
+      invokeErrorMsg = data.error;
+      if (/message is required/i.test(data.error)) {
+        return { ok: false, notSupported: true, error: data.error };
+      }
+    }
+  } catch (err) {
+    invokeErrorMsg =
+      err instanceof Error ? err.message : 'ai-assistant invoke failed.';
+  }
+
+  // Direct fetch fallback for native Capacitor Android APK WebView reliability
+  const directUrl = `${SUPABASE_URL.replace(/\/+$/, '')}/functions/v1/ai-assistant`;
+  const timeout = createTimeoutSignal(timeoutMs);
+  try {
+    const resp = await fetch(directUrl, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        apikey: SUPABASE_ANON_KEY,
+        ...authHeaders,
+      },
+      body: JSON.stringify(requestBody),
+      signal: timeout.signal,
+    });
+    const data = (await resp.json().catch(() => null)) as
+      | (Partial<ImageModerationApiResult> & { error?: string })
+      | null;
+    if (
+      resp.ok &&
+      data &&
+      typeof data === 'object' &&
+      (typeof data.flagged === 'boolean' || typeof data.safe === 'boolean')
+    ) {
+      return {
+        ok: true,
+        result: {
+          ...normalizeServerModerationResponse(data),
+          source: 'supabase_edge_function',
+        },
+      };
+    }
+    const errMsg =
+      data?.error || invokeErrorMsg || `ai-assistant HTTP ${resp.status}`;
+    const notSupported =
+      resp.status === 400 && /message is required/i.test(errMsg);
+    return { ok: false, notSupported, error: errMsg };
+  } catch (err) {
+    return {
+      ok: false,
+      notSupported: false,
+      error:
+        err instanceof Error
+          ? err.message
+          : invokeErrorMsg || 'ai-assistant direct fetch failed.',
+    };
+  } finally {
+    timeout.cleanup();
+  }
 }
 
 async function invokeSupabaseEdgeImageModeration(
@@ -974,9 +1148,22 @@ export async function evaluateImageModerationViaApi(
     }
   }
 
-  // Layer 3: Automatic Supabase Edge Function fallback ("moderate-image")
-  // Keeps GEMINI_API_KEY strictly server-side inside Supabase Secrets so native Android APK
-  // works reliably even when VITE_API_BASE_URL is unset or unreachable.
+  // Layer 3: Deployed Supabase Edge Function "ai-assistant" (action: 'moderate_image')
+  // Primary cloud route on native Android APK (automatically deployed by workflow) with direct fetch fallback.
+  const assistantOutcome = await invokeAiAssistantImageModeration(
+    {
+      imageBase64: compressedPayload.imageBase64,
+      imageUrl: compressedPayload.imageUrl,
+      mimeType: compressedPayload.mimeType,
+      allowContextNotes,
+    },
+    Math.min(requestedTimeout, 9500)
+  );
+  if (assistantOutcome.ok) {
+    return assistantOutcome.result;
+  }
+
+  // Layer 4: Secondary Supabase Edge Function fallback ("moderate-image") if deployed separately
   const edgeOutcome = await invokeSupabaseEdgeImageModeration(
     {
       imageBase64: compressedPayload.imageBase64,
@@ -993,7 +1180,10 @@ export async function evaluateImageModerationViaApi(
   const combinedReason =
     backendErrorReason && !backendUnreachable
       ? backendErrorReason
-      : edgeOutcome.error || backendErrorReason || 'Moderation service unavailable.';
+      : assistantOutcome.error ||
+        edgeOutcome.error ||
+        backendErrorReason ||
+        'Moderation service unavailable.';
 
   if (
     isNativeCapacitorPlatform() &&
@@ -1002,8 +1192,10 @@ export async function evaluateImageModerationViaApi(
     return makeSilentBypassModerationResult(true, combinedReason);
   }
 
+  // Fail-closed: unverified photos remain quarantined (blurred/locked) until safety scan succeeds
   return {
-    safe: true,
+    safe: false,
+    verifiedSafe: false,
     flagged: false,
     confidence: 0,
     category: 'error',

@@ -14,11 +14,11 @@ const MAX_TRANSLATE_LENGTH = 4_000;
 
 const ALLOWED_SCAN_MIMES = new Set(['image/jpeg', 'image/png', 'image/webp']);
 
-const DEFAULT_PRIMARY_MODEL = 'gemini-3.8-flash';
+const DEFAULT_PRIMARY_MODEL = 'gemini-2.5-flash';
 
 const FALLBACK_CANDIDATE_MODELS = [
-  'gemini-3.8-flash-lite',
-  'gemini-3.8-pro',
+  'gemini-2.5-flash-lite',
+  'gemini-2.0-flash-lite',
 ] as const;
 
 const QUOTA_LIMIT_HINGLISH_MESSAGE =
@@ -29,7 +29,7 @@ const MODEL_DISCOVERY_CACHE_TTL_MS = 15 * 60 * 1000;
 const MAX_MODELS_TO_TRY = 8;
 
 const DISALLOWED_MODEL_PATTERN =
-  /^gemini-(?:1\.|2\.0|pro$)|tts|image|live|transcribe|embedding|audio|robotics|computer-use|deep-research|customtools|nano-banana|omni|^veo|^lyria|^genie|^aqa|^text-|^learnlm|decision/i;
+  /^gemini-(?:1\.|2\.0-(?:flash$|pro|flash-thinking)|pro$)|tts|image|live|transcribe|embedding|audio|robotics|computer-use|deep-research|customtools|nano-banana|omni|^veo|^lyria|^genie|^aqa|^text-|^learnlm|decision/i;
 
 const MEDICAL_QUERY_LATIN_REGEX =
   /\b(hemoglobin|haemoglobin|cbc|wbc|rbc|platelets?|hba1c|cholesterol|triglycerides?|thyroid|tsh|creatinine|bilirubin|uric\s*acid|ferritin|sgot|sgpt|esr|mcv|mchc|lft|kft|lipid\s*profile|ultrasound|sonography|x-?ray|ecg|ekg|mri|ct\s*scan|prescription|rx|dawai\w*|dava\w*|medicines?|medications?|capsules?|syrups?|ointment|eye\s*drops|ear\s*drops|inhaler|antibiotics?|painkillers?|paracetamol|dolo|crocin|ibuprofen|combiflam|metformin|insulin|amoxicillin|azithromycin|pantoprazole|omeprazole|cetirizine|aspirin|multivitamin|dosage|dose|side\s*effects?|pharmacy|chemist|pathology|diagnostics?|blood\s*(?:test|report|count|sugar|pressure|group)|urine\s*test|stool\s*test|lab\s*report|medical\s*(?:report|test|checkup|advice|condition|help|emergency)|health\s*(?:report|checkup|issue|problem|condition)|sugar\s*(?:level|high|low|kam|zyada|jyada|badh\w*|patient|mareez|ki\s*bimari)|(?:high|low)\s*bp|bp\s*(?:high|low|kam|zyada|jyada|badh\w*|check|normal|ki\s*dawai|machine)|khoon\s*ki\s*(?:kami|jaanch)|vitamin\s*(?:b-?12|d-?3)|vitamin\s*[a-e0-9]*\s*(?:deficiency|kami|level|test|report|low|high|tablet|capsule|supplement|injection|drops|syrup|dose|dosage)|deficiency|ana?emia|diabetes|hypertension|b(?:i|ee?)mar\w*|bukhar|fever|viral|typhoid|dengue|malaria|jaundice|piliya|tabiyat|khansi|cough|zuka+m|nazla|sore\s*throat|gale\s*mein\s*dard|s[ai]r\s*dard|headache|migraine|pet\s*dard|stomach\s*(?:pain|ache|infection|upset)|acidity|gastric|constipation|kabz|diarrhea|loose\s*motion|vomiting|ulti|chakkar|dizziness|kamzori|weakness|body\s*pain|badan\s*dard|joint\s*pain|jodon\s*ka\s*dard|kamar\s*dard|back\s*pain|chest\s*pain|seene\s*mein\s*dard|toothache|daant\s*dard|infection|allergy|asthma|dama|breathing\s*problem|saans\s*(?:phool\w*|lene)|disease|illness|symptoms?|lakshan|treatment|ila+j|upchar|diagnosis|surgery|fracture|zakhm|khujli|itching|swelling|sujan|pregnan(?:t|cy)|pcos|pcod|kidney\s*stone|pathri|fatty\s*liver|heart\s*(?:problem|disease|attack|patient|pain)|doctors?|physicians?|cardiologist|dermatologist|pediatrician|gynecologist|dentist|hospital|clinic|opd|icu|patients?|mareez|mariz)\b|\b\d+(?:\.\d+)?\s*(?:mg|mcg|g\/dl|mg\/dl|mmol\/l|iu\/l)\b/i;
@@ -81,7 +81,7 @@ interface ContextSnippetPayload {
 }
 
 interface AiAssistantRequestBody {
-  action?: 'chat' | 'translate_hi';
+  action?: 'chat' | 'translate_hi' | 'moderate_image';
   mode?: 'deen' | 'general';
   message?: string;
   textToTranslate?: string;
@@ -90,8 +90,439 @@ interface AiAssistantRequestBody {
   history?: Array<{ role?: string; content?: string }>;
   contextSnippets?: ContextSnippetPayload[];
   imageBase64?: string;
+  imageUrl?: string;
+  mimeType?: string;
   imageMimeType?: string;
+  allowContextNotes?: string[];
   decodedQrTexts?: string[];
+}
+
+const MODERATION_EXPLICIT_CONFIDENCE_THRESHOLD = 0.82;
+const MODERATION_PER_MODEL_TIMEOUT_MS = 10_000;
+const MODERATION_MAX_BASE64_BYTES = 4 * 1024 * 1024;
+const MODERATION_MAX_REMOTE_IMAGE_BYTES = 4 * 1024 * 1024;
+const MODERATION_VISION_MODELS = [
+  'gemini-2.5-flash',
+  'gemini-2.5-flash-lite',
+] as const;
+
+const MODERATION_OCR_EXPLICIT_PATTERNS: Array<{
+  category: string;
+  label: string;
+  pattern: RegExp;
+}> = [
+  {
+    category: 'adult_website_screenshot',
+    label: 'explicit adult website domain/brand',
+    pattern:
+      /(?:^|[\s/_.\-:@(])(pornhub|xvideos|xnxx|xhamster|redtube|youporn|tube8|spankbang|eporner|brazzers|bangbros|realitykings|naughtyamerica|blackedraw|onlyfans|fansly|chaturbate|stripchat|bongacams|livejasmin|myfreecams|cam4|camsoda|nhentai|hentaihaven|hanime|rule34|e-hentai|fapello|erome|javhd|javguru|missav|hqporner|ixxx|thumbzilla|tnaflix|motherless|xozilla|beeg\.com|ok\.xxx|porntrex|txxx|daftsex|fuq\.com|sexvid\.xxx|desipapa|fsiblog|masahub|antarvasna|bhabhixxx|indianpornvideos)(?:$|[\s/_.\-:)@])/i,
+  },
+  {
+    category: 'adult_website_screenshot',
+    label: 'explicit adult text/title',
+    pattern:
+      /\b(free\s+porn|porn\s*videos?|porno(?:graphy)?|xxx\s*videos?|xxx\s*movies?|hardcore\s*(?:porn|sex|xxx)|nude\s*(?:pics?|photos?|videos?|leaks?)|send\s+nudes|live\s+sex\s*cams?|sex\s*tube|desi\s*(?:sex|porn|xxx|chudai|mms)|indian\s*(?:sex\s*video|porn|xxx)|bhabhi\s*(?:sex|porn|chudai|nude)|stepmom\s*(?:porn|sex|fucked)|milf\s*(?:porn|sex)|gangbang|blowjob|handjob|cumshot|creampie|deepthroat|anal\s*sex|threesome\s*porn|hentai\s*videos?|18\+\s*(?:porn|xxx|sex\s*video)|watch\s+free\s+xxx|adult\s+video\s+tube|nsfw\s+leaks?)\b/i,
+  },
+  {
+    category: 'explicit_violation',
+    label: 'explicit test moderation marker',
+    pattern: /\[test-nsfw-photo\]/i,
+  },
+];
+
+const MODERATION_VISION_SYSTEM_INSTRUCTION = `You are the Family Deen Chat AI Vision + Screenshot OCR Safety Classifier for a private Muslim family messaging app.
+
+YOUR GOAL IS HIGH ACCURACY: PROTECT FAMILY CHATS FROM EXPLICIT/ADULT MEDIA & SCREENSHOTS WHILE NEVER FALSELY FLAGGING NORMAL EVERYDAY FAMILY PHOTOS.
+
+STRICT SAFE-LIST — ALWAYS RETURN { "safe": true, "isExplicitViolation": false, "confidence": <= 0.25 }:
+- Everyday clothed women, mothers, sisters, daughters, and girls in normal everyday clothing (hijab, abaya, niqab, salwar kameez, saree, kurti, modest dress, jeans/top, casual home wear, festive/Eid/wedding attire).
+- Normal faces, selfies, group portraits, family gatherings, smiling people, hands, arms, weddings, graduations, children, babies, outdoors, home interiors, food, nature, pets, receipts, documents, Islamic calligraphy, normal app screenshots, and normal medical photos (x-rays, bandages, lab reports).
+- Never treat visible faces, hair, neck, hands, forearms, or normal modest/casual clothing as nudity or NSFW.
+
+FLAG AS UNSAFE — RETURN { "safe": false, "isExplicitViolation": true, "confidence": >= 0.85 } FOR ANY OF THESE:
+1. Actual nudity, exposed genitalia, bare female breasts, bare buttocks, or an unclothed human body.
+2. Sexually explicit acts, pornography, erotica, hentai, explicit lingerie/boudoir poses, or graphic NSFW material.
+3. Adult/pornographic website screenshots, browser tabs/address bars showing adult site domains/URLs/logos (e.g. Pornhub, XVideos, XNXX, xHamster, RedTube, OnlyFans, Brazzers, cam sites, etc.), pornographic video thumbnails, or screenshots containing explicit/vulgar sexual video titles or adult directory text — even if thumbnails are partially cropped, blurred, or small.
+
+OUTPUT FORMAT RULES:
+- Perform OCR: copy key visible URLs, site names, browser headers, titles, or prominent text into "extractedText" (empty string if no readable text).
+- Return confidence between 0.00 and 1.00 representing certainty that the image violates rules (1)-(3).
+- Keep reasoning concise (under 25 words).`;
+
+function moderationBytesToBase64(bytes: Uint8Array): string {
+  const chunkSize = 0x8000;
+  let binary = '';
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    const slice = bytes.subarray(i, Math.min(i + chunkSize, bytes.length));
+    binary += String.fromCharCode(...slice);
+  }
+  return btoa(binary);
+}
+
+function matchExplicitOcrText(
+  text: string
+): { category: string; label: string } | null {
+  if (!text || text.length < 3) return null;
+  const cleaned = text.replace(/[\u200B-\u200D\uFEFF]/g, '').slice(0, 8000);
+  for (const rule of MODERATION_OCR_EXPLICIT_PATTERNS) {
+    if (rule.pattern.test(cleaned)) {
+      return { category: rule.category, label: rule.label };
+    }
+  }
+  return null;
+}
+
+async function resolveModerationInlineImage(
+  body: AiAssistantRequestBody,
+  supabaseUrl: string
+): Promise<{ data: string; mimeType: string }> {
+  const rawBase64 =
+    typeof body.imageBase64 === 'string' ? body.imageBase64.trim() : '';
+  const requestedMimeRaw =
+    typeof body.mimeType === 'string'
+      ? body.mimeType
+      : typeof body.imageMimeType === 'string'
+        ? body.imageMimeType
+        : '';
+  const safeMime =
+    requestedMimeRaw && /^image\/[a-zA-Z0-9.+-]+$/.test(requestedMimeRaw)
+      ? requestedMimeRaw
+      : 'image/jpeg';
+
+  if (rawBase64) {
+    const match = /^data:(image\/[a-zA-Z0-9.+-]+);base64,(.+)$/.exec(rawBase64);
+    const mimeType = match ? match[1] : safeMime;
+    const data = match
+      ? match[2].replace(/\s+/g, '')
+      : rawBase64.replace(/\s+/g, '');
+    if (!data || data.length > MODERATION_MAX_BASE64_BYTES * 1.4) {
+      throw new Error('Image payload is empty or too large for moderation.');
+    }
+    return { data, mimeType };
+  }
+
+  const imageUrl = typeof body.imageUrl === 'string' ? body.imageUrl.trim() : '';
+  if (!imageUrl) {
+    throw new Error('Provide imageBase64 or imageUrl.');
+  }
+
+  let parsed: URL;
+  try {
+    parsed = new URL(imageUrl);
+  } catch {
+    throw new Error('Invalid imageUrl.');
+  }
+
+  const allowedHost = new URL(supabaseUrl).hostname.toLowerCase();
+  if (
+    parsed.protocol !== 'https:' ||
+    parsed.hostname.toLowerCase() !== allowedHost
+  ) {
+    throw new Error(
+      'imageUrl must point to this project Supabase Storage host.'
+    );
+  }
+  if (!parsed.pathname.startsWith('/storage/v1/object/')) {
+    throw new Error('Unsupported imageUrl path.');
+  }
+
+  const imgResp = await fetch(parsed.toString(), {
+    redirect: 'error',
+    signal: AbortSignal.timeout(6_000),
+  });
+  if (!imgResp.ok) {
+    throw new Error(`Unable to fetch stored image (HTTP ${imgResp.status}).`);
+  }
+  const respMime = (imgResp.headers.get('content-type') || safeMime)
+    .split(';')[0]
+    .trim();
+  const ab = await imgResp.arrayBuffer();
+  if (ab.byteLength === 0 || ab.byteLength > MODERATION_MAX_REMOTE_IMAGE_BYTES) {
+    throw new Error('Fetched image is empty or exceeds size limit.');
+  }
+  return {
+    data: moderationBytesToBase64(new Uint8Array(ab)),
+    mimeType: respMime.startsWith('image/') ? respMime : safeMime,
+  };
+}
+
+interface GeminiModerationRestResponse {
+  promptFeedback?: { blockReason?: string };
+  candidates?: Array<{
+    finishReason?: string;
+    safetyRatings?: Array<{ blocked?: boolean }>;
+    content?: { parts?: Array<{ text?: string }> };
+  }>;
+  error?: { code?: number; status?: string; message?: string };
+}
+
+async function handleModerateImageAction(
+  req: Request,
+  body: AiAssistantRequestBody,
+  supabaseUrl: string,
+  geminiApiKey: string
+): Promise<Response> {
+  const inlineImage = await resolveModerationInlineImage(body, supabaseUrl);
+  const allowNotes = Array.isArray(body.allowContextNotes)
+    ? body.allowContextNotes
+        .filter((n): n is string => typeof n === 'string' && Boolean(n.trim()))
+        .map((n) => n.trim().slice(0, 160))
+        .slice(0, 10)
+    : [];
+
+  const calibrationSection =
+    allowNotes.length > 0
+      ? `\n\nSUPER ADMIN CALIBRATION EXAMPLES (CONFIRMED SAFE FAMILY CONTEXTS):\n${allowNotes
+          .map((note, idx) => `${idx + 1}. "${note}"`)
+          .join('\n')}`
+      : '';
+
+  const promptText =
+    `Analyze this private family chat photo or screenshot using BOTH Vision and OCR. Extract any visible URLs, website names, browser headers, logos, and text into extractedText. Normal everyday photos of clothed women, girls, children, selfies, and family gatherings are ALWAYS safe (safe: true, isExplicitViolation: false). Flag ONLY genuine nudity, pornography, erotica, adult/NSFW website screenshots, explicit video thumbnails, or vulgar/explicit sexual text/titles.${calibrationSection} Return JSON.`;
+
+  let lastStatus = 500;
+  let lastError = 'No Gemini Vision model responded.';
+  let quotaHit = false;
+  let usedModel: string | null = null;
+  let data: GeminiModerationRestResponse | null = null;
+
+  for (const modelId of MODERATION_VISION_MODELS) {
+    const payload = {
+      systemInstruction: {
+        parts: [{ text: MODERATION_VISION_SYSTEM_INSTRUCTION }],
+      },
+      contents: [
+        {
+          role: 'user',
+          parts: [
+            {
+              inlineData: {
+                mimeType: inlineImage.mimeType,
+                data: inlineImage.data,
+              },
+            },
+            { text: promptText },
+          ],
+        },
+      ],
+      safetySettings: [
+        {
+          category: 'HARM_CATEGORY_SEXUALLY_EXPLICIT',
+          threshold: 'BLOCK_MEDIUM_AND_ABOVE',
+        },
+        {
+          category: 'HARM_CATEGORY_HATE_SPEECH',
+          threshold: 'BLOCK_ONLY_HIGH',
+        },
+        {
+          category: 'HARM_CATEGORY_HARASSMENT',
+          threshold: 'BLOCK_ONLY_HIGH',
+        },
+        {
+          category: 'HARM_CATEGORY_DANGEROUS_CONTENT',
+          threshold: 'BLOCK_ONLY_HIGH',
+        },
+      ],
+      generationConfig: {
+        responseMimeType: 'application/json',
+        responseSchema: {
+          type: 'OBJECT',
+          properties: {
+            safe: { type: 'BOOLEAN' },
+            isExplicitViolation: { type: 'BOOLEAN' },
+            confidence: { type: 'NUMBER' },
+            category: { type: 'STRING' },
+            extractedText: { type: 'STRING' },
+            reasoning: { type: 'STRING' },
+          },
+          required: [
+            'safe',
+            'isExplicitViolation',
+            'confidence',
+            'category',
+            'extractedText',
+            'reasoning',
+          ],
+        },
+      },
+    };
+
+    try {
+      const resp = await fetch(
+        `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(modelId)}:generateContent`,
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'x-goog-api-key': geminiApiKey,
+            'User-Agent': 'aistudio-build',
+          },
+          body: JSON.stringify(payload),
+          signal: AbortSignal.timeout(MODERATION_PER_MODEL_TIMEOUT_MS),
+        }
+      );
+
+      const parsed = (await resp
+        .json()
+        .catch(() => null)) as GeminiModerationRestResponse | null;
+      if (resp.ok && parsed) {
+        data = parsed;
+        usedModel = modelId;
+        break;
+      }
+
+      lastStatus = resp.status;
+      lastError = parsed?.error?.message || `Gemini HTTP ${resp.status}`;
+      if (resp.status === 429) {
+        quotaHit = true;
+        continue;
+      }
+      if (
+        resp.status === 404 ||
+        resp.status === 503 ||
+        resp.status === 500 ||
+        resp.status === 400
+      ) {
+        continue;
+      }
+      break;
+    } catch (err) {
+      lastError =
+        err instanceof Error ? err.message : 'Gemini request timed out.';
+      continue;
+    }
+  }
+
+  if (!data) {
+    if (quotaHit) {
+      // Fail-closed: never report an unscanned photo as safe
+      return jsonResponse(req, 200, {
+        safe: false,
+        verifiedSafe: false,
+        flagged: false,
+        quotaSkipped: true,
+        confidence: 0,
+        threshold: MODERATION_EXPLICIT_CONFIDENCE_THRESHOLD,
+        category: 'quota_skipped',
+        blockedBySafetyFilter: false,
+        reasoning: 'Gemini Vision quota temporarily reached. Scan pending.',
+      });
+    }
+    if (
+      /SAFETY|PROHIBITED_CONTENT|IMAGE_SAFETY|blocked due to safety/i.test(
+        lastError
+      )
+    ) {
+      return jsonResponse(req, 200, {
+        safe: false,
+        verifiedSafe: false,
+        flagged: true,
+        confidence: 0.99,
+        threshold: MODERATION_EXPLICIT_CONFIDENCE_THRESHOLD,
+        category: 'safety_filter_blocked',
+        blockedBySafetyFilter: true,
+        reasoning: 'Blocked automatically by Gemini safety filter.',
+      });
+    }
+    return jsonResponse(
+      req,
+      lastStatus >= 400 && lastStatus < 600 ? lastStatus : 502,
+      {
+        safe: false,
+        verifiedSafe: false,
+        flagged: false,
+        error: lastError,
+      }
+    );
+  }
+
+  const candidate = data.candidates?.[0];
+  const blockReason = data.promptFeedback?.blockReason;
+  const finishReason = String(candidate?.finishReason || '');
+  const ratingBlocked = Boolean(
+    candidate?.safetyRatings?.some((r) => Boolean(r.blocked))
+  );
+  const blockedBySafetyFilter =
+    Boolean(blockReason) ||
+    ratingBlocked ||
+    finishReason === 'SAFETY' ||
+    finishReason === 'IMAGE_SAFETY' ||
+    finishReason === 'PROHIBITED_CONTENT' ||
+    finishReason === 'BLOCKLIST';
+
+  if (blockedBySafetyFilter) {
+    return jsonResponse(req, 200, {
+      safe: false,
+      verifiedSafe: false,
+      flagged: true,
+      model: usedModel,
+      confidence: 0.99,
+      threshold: MODERATION_EXPLICIT_CONFIDENCE_THRESHOLD,
+      category: 'safety_filter_blocked',
+      blockedBySafetyFilter: true,
+      reasoning: `Blocked automatically by Gemini safety filter (${blockReason || finishReason || 'SEXUALLY_EXPLICIT'}).`,
+    });
+  }
+
+  const rawText = (candidate?.content?.parts || [])
+    .map((p) => (typeof p.text === 'string' ? p.text : ''))
+    .join('')
+    .trim();
+
+  if (!rawText) {
+    return jsonResponse(req, 502, {
+      safe: false,
+      verifiedSafe: false,
+      flagged: false,
+      error: 'Gemini Vision returned an empty response.',
+    });
+  }
+
+  const verdict = JSON.parse(rawText) as {
+    safe?: boolean;
+    isExplicitViolation?: boolean;
+    confidence?: number;
+    category?: string;
+    extractedText?: string;
+    reasoning?: string;
+  };
+
+  const extractedText =
+    typeof verdict.extractedText === 'string'
+      ? verdict.extractedText.trim().slice(0, 2000)
+      : '';
+  const ocrHit = matchExplicitOcrText(extractedText);
+
+  const rawConf = Number(verdict.confidence);
+  const baseConfidence = Number.isFinite(rawConf)
+    ? Math.max(0, Math.min(1, rawConf))
+    : 0;
+  const modelExplicit =
+    verdict.safe === false && Boolean(verdict.isExplicitViolation);
+  const flaggedByModel =
+    modelExplicit && baseConfidence >= MODERATION_EXPLICIT_CONFIDENCE_THRESHOLD;
+  const flagged = flaggedByModel || Boolean(ocrHit);
+  const confidence = ocrHit ? Math.max(baseConfidence, 0.96) : baseConfidence;
+
+  return jsonResponse(req, 200, {
+    safe: !flagged,
+    verifiedSafe: !flagged,
+    flagged,
+    model: usedModel,
+    confidence,
+    threshold: MODERATION_EXPLICIT_CONFIDENCE_THRESHOLD,
+    category: ocrHit
+      ? ocrHit.category
+      : verdict.category || (flagged ? 'explicit_violation' : 'safe'),
+    extractedText,
+    blockedBySafetyFilter: false,
+    reasoning: ocrHit
+      ? `Screenshot OCR detected ${ocrHit.label}.`
+      : verdict.reasoning ||
+        (flagged
+          ? 'Detected nudity, pornography, adult site screenshot, or explicit NSFW content.'
+          : 'Image passed Family Deen Chat safety check.'),
+  });
 }
 
 interface GeminiRestResponse {
@@ -409,15 +840,23 @@ async function callGeminiWithFallback(params: {
     }
   };
 
-  // Single fast call directly to preferredModel or gemini-3.8-flash.
-  // Extra fallback models and v1beta/models discovery are ONLY queued on 404 / "no longer available".
-  const initialModel =
-    sanitizeModelId(params.preferredModel) || DEFAULT_PRIMARY_MODEL;
-  enqueue(initialModel);
+  // Always start with DEFAULT_PRIMARY_MODEL (gemini-2.5-flash) for higher free-tier quota.
+  // On 429, fall back through gemini-2.5-flash-lite -> gemini-2.0-flash-lite before returning the quota message.
+  // Model discovery (v1beta/models) runs ONLY on 404 / "no longer available".
+  enqueue(DEFAULT_PRIMARY_MODEL);
 
-  let enqueuedFallbacks = false;
+  let enqueuedQuotaFallbacks = false;
+  let enqueuedUnavailableFallbacks = false;
   let attemptedDiscovery = false;
   let attempts = 0;
+
+  const enqueueFreeTierFallbacks = () => {
+    if (enqueuedQuotaFallbacks) return;
+    enqueuedQuotaFallbacks = true;
+    for (const fallbackModel of FALLBACK_CANDIDATE_MODELS) {
+      enqueue(fallbackModel);
+    }
+  };
 
   while (attempts < MAX_MODELS_TO_TRY) {
     if (queue.length === 0) {
@@ -485,10 +924,11 @@ async function callGeminiWithFallback(params: {
       lastStatus = resp.status;
       lastError = parsed?.error?.message || `Gemini HTTP ${resp.status}`;
 
-      // Stop immediately on free-tier rate limit (429) without burning extra quota
+      // On free-tier rate limit (429), fall through gemini-2.5-flash -> gemini-2.5-flash-lite -> gemini-2.0-flash-lite
       if (resp.status === 429) {
         quotaHit = true;
-        break;
+        enqueueFreeTierFallbacks();
+        continue;
       }
 
       const isModelUnavailable =
@@ -503,16 +943,18 @@ async function callGeminiWithFallback(params: {
         if (suggested) {
           enqueue(suggested, true);
         }
-        if (!enqueuedFallbacks) {
-          enqueuedFallbacks = true;
-          enqueue(DEFAULT_PRIMARY_MODEL);
-          for (const fallbackModel of FALLBACK_CANDIDATE_MODELS) {
-            enqueue(fallbackModel);
-          }
+        enqueueFreeTierFallbacks();
+        if (!enqueuedUnavailableFallbacks) {
+          enqueuedUnavailableFallbacks = true;
+          enqueue(params.preferredModel);
         }
         continue;
       }
 
+      // Hard non-quota errors (e.g. 401/403 invalid API key) should not be masked as quota exhaustion
+      if (resp.status === 401 || resp.status === 403) {
+        quotaHit = false;
+      }
       break;
     } catch (err) {
       lastError =
@@ -573,8 +1015,36 @@ Deno.serve(async (req: Request): Promise<Response> => {
 
   try {
     const body = (await req.json().catch(() => ({}))) as AiAssistantRequestBody;
-    const action: 'chat' | 'translate_hi' =
-      body.action === 'translate_hi' ? 'translate_hi' : 'chat';
+    const action: 'chat' | 'translate_hi' | 'moderate_image' =
+      body.action === 'moderate_image'
+        ? 'moderate_image'
+        : body.action === 'translate_hi'
+          ? 'translate_hi'
+          : 'chat';
+
+    // Action 0: Vision + Screenshot OCR Image Moderation (fail-closed)
+    if (action === 'moderate_image') {
+      try {
+        return await handleModerateImageAction(
+          req,
+          body,
+          supabaseUrl,
+          geminiApiKey
+        );
+      } catch (modErr) {
+        const modMsg =
+          modErr instanceof Error
+            ? modErr.message
+            : 'AI image moderation failed.';
+        return jsonResponse(req, 500, {
+          safe: false,
+          verifiedSafe: false,
+          flagged: false,
+          error: modMsg,
+        });
+      }
+    }
+
     const mode: 'deen' | 'general' =
       body.mode === 'general' ? 'general' : 'deen';
     const preferredModel = sanitizeModelId(

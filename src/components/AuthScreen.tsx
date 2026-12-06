@@ -10,6 +10,7 @@ import {
   Eye,
   EyeOff,
   Image as ImageIcon,
+  Link2,
   Loader2,
   Lock,
   Mail,
@@ -70,9 +71,15 @@ interface AuthScreenProps {
 }
 
 type AuthMode = 'login' | 'signup';
+type SignupVerificationMethod = 'otp' | 'link';
+const SIGNUP_OTP_RESEND_COOLDOWN_SEC = 45;
 
 function isValidEmail(val: string): boolean {
   return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(val.trim());
+}
+
+function sanitizeSignupOtp(raw: string): string {
+  return raw.replace(/\D/g, '').slice(0, 8);
 }
 
 export const AuthScreen: React.FC<AuthScreenProps> = ({
@@ -83,10 +90,20 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
   const cameraInputRef = useRef<HTMLInputElement | null>(null);
   const emailInputRef = useRef<HTMLInputElement | null>(null);
   const phoneInputRef = useRef<HTMLInputElement | null>(null);
+  const signupOtpInputRef = useRef<HTMLInputElement | null>(null);
   const simAutoPromptedRef = useRef(false);
   const emailAutoPromptedRef = useRef(false);
 
   const [mode, setMode] = useState<AuthMode>('login');
+  const [signupVerifyMethod, setSignupVerifyMethod] =
+    useState<SignupVerificationMethod>('otp');
+  const [signupOtpStep, setSignupOtpStep] = useState(false);
+  const [signupOtpCode, setSignupOtpCode] = useState('');
+  const [verifyingSignupOtp, setVerifyingSignupOtp] = useState(false);
+  const [otpResendCooldown, setOtpResendCooldown] = useState(0);
+  const [pendingSignupDeviceId, setPendingSignupDeviceId] = useState<
+    string | null
+  >(null);
 
   const [email, setEmail] = useState('');
   const [nativeEmailAvailable] = useState<boolean>(() =>
@@ -168,6 +185,14 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
     }, 1000);
     return () => window.clearInterval(timer);
   }, [lockoutSeconds]);
+
+  useEffect(() => {
+    if (otpResendCooldown <= 0) return;
+    const timer = window.setInterval(() => {
+      setOtpResendCooldown((prev) => (prev <= 1 ? 0 : prev - 1));
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [otpResendCooldown]);
 
   const formatCountdown = (sec: number): string => {
     const mins = Math.floor(sec / 60);
@@ -272,9 +297,12 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
     setForgotPasswordOpen(true);
   };
 
-  const handleResendConfirmation = async () => {
+  const handleResendConfirmation = async (
+    targetMethod: SignupVerificationMethod = 'link'
+  ) => {
     const targetEmail = (pendingConfirmEmail || email).trim();
     if (!isValidEmail(targetEmail)) return;
+    if (targetMethod === 'otp' && otpResendCooldown > 0) return;
     setResending(true);
     setErrorMsg(null);
     try {
@@ -285,18 +313,231 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
           emailRedirectTo: window.location.origin,
         },
       });
-      if (error) throw error;
+      if (error) {
+        const lower = error.message.toLowerCase();
+        if (lower.includes('rate limit') || lower.includes('too many')) {
+          throw new Error(
+            'Email rate limit reached. Wait 60 seconds and check your Inbox or Spam folder for the latest code/link.'
+          );
+        }
+        throw error;
+      }
+      setOtpResendCooldown(SIGNUP_OTP_RESEND_COOLDOWN_SEC);
+      if (targetMethod === 'otp') {
+        setSignupOtpCode('');
+        setNoticeMsg(
+          `Fresh 6-digit verification code sent to ${targetEmail}. Check your Gmail Inbox (ya Spam folder) and enter the code below.`
+        );
+        window.setTimeout(() => {
+          signupOtpInputRef.current?.focus();
+        }, 80);
+      } else {
+        setSignupOtpStep(false);
+        setMode('login');
+        setNoticeMsg(
+          `Confirmation link re-sent to ${targetEmail}. Please check your inbox and spam folder.`
+        );
+      }
+    } catch (err) {
+      setErrorMsg(
+        err instanceof Error
+          ? err.message
+          : 'Could not resend verification email right now.'
+      );
+    } finally {
+      setResending(false);
+    }
+  };
+
+  const handleOpenSignupOtpEntry = (overrideEmail?: string) => {
+    const targetEmail = (overrideEmail || pendingConfirmEmail || email).trim();
+    setErrorMsg(null);
+    if (!isValidEmail(targetEmail)) {
+      setErrorMsg('Please enter your email address first so we can verify your 6-digit code.');
+      emailInputRef.current?.focus();
+      return;
+    }
+    setPendingConfirmEmail(targetEmail);
+    setEmail(targetEmail);
+    setMode('signup');
+    setSignupVerifyMethod('otp');
+    setSignupOtpCode('');
+    setSignupOtpStep(true);
+    setNoticeMsg(
+      `Enter the 6-digit verification code sent to ${targetEmail} (Inbox ya Spam folder check karein).`
+    );
+    window.setTimeout(() => {
+      signupOtpInputRef.current?.focus();
+    }, 80);
+  };
+
+  const handleVerifySignupOtp = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setErrorMsg(null);
+    setNoticeMsg(null);
+
+    if (ipBlockedReason) {
+      setErrorMsg(ipBlockedReason);
+      return;
+    }
+
+    const targetEmail = (pendingConfirmEmail || email).trim();
+    const cleanOtp = sanitizeSignupOtp(signupOtpCode);
+    if (!isValidEmail(targetEmail)) {
+      setErrorMsg('Please enter a valid email address.');
+      return;
+    }
+    if (cleanOtp.length < 6) {
+      setErrorMsg('Please enter the full 6-digit verification code from your email.');
+      signupOtpInputRef.current?.focus();
+      return;
+    }
+
+    const spamCheck = trackActionRateAndDetectSpam('signup_otp_verify', 8, 60_000);
+    if (spamCheck.isSpam) {
+      setErrorMsg('Too many verification attempts. Please wait a minute and try again.');
+      return;
+    }
+
+    setVerifyingSignupOtp(true);
+    try {
+      let verifiedRes = await supabase.auth.verifyOtp({
+        email: targetEmail,
+        token: cleanOtp,
+        type: 'signup',
+      });
+      if (verifiedRes.error) {
+        const fallbackRes = await supabase.auth.verifyOtp({
+          email: targetEmail,
+          token: cleanOtp,
+          type: 'email',
+        });
+        if (!fallbackRes.error) {
+          verifiedRes = fallbackRes;
+        }
+      }
+
+      if (verifiedRes.error) {
+        const lower = verifiedRes.error.message.toLowerCase();
+        if (lower.includes('expired')) {
+          throw new Error(
+            'This 6-digit code has expired. Tap "Resend 6-Digit OTP" below to get a fresh code.'
+          );
+        }
+        throw new Error(
+          'Invalid or expired 6-digit code. Please double-check the latest email in your Inbox/Spam folder.'
+        );
+      }
+
+      const verifiedUser = verifiedRes.data.user;
+      const verifiedSession = verifiedRes.data.session;
+      const trimmedName = fullName.trim();
+      const cleanPhone =
+        formatCombinedPhoneForSave(selectedCountry, phone) || '';
+      const cleanCustomTitle = customTitle.trim() || null;
+
+      let activeDeviceId = pendingSignupDeviceId;
+      if (!activeDeviceId) {
+        const fp = await getPersistentDeviceFingerprints().catch(() => null);
+        activeDeviceId = fp?.deviceId ?? null;
+      }
+
+      if (verifiedUser) {
+        let uploadedAvatarUrl: string | null = null;
+        if (avatarBlob && verifiedSession) {
+          try {
+            uploadedAvatarUrl = await uploadAvatarToSupabase(
+              verifiedUser.id,
+              avatarBlob
+            );
+            await supabase.auth
+              .updateUser({
+                data: {
+                  avatar_url: uploadedAvatarUrl,
+                  ...(cleanCustomTitle ? { custom_title: cleanCustomTitle } : {}),
+                },
+              })
+              .catch(() => undefined);
+          } catch {
+            uploadedAvatarUrl = null;
+          }
+        }
+
+        if (verifiedSession) {
+          await ensureUserProfile(verifiedUser, {
+            ...(trimmedName ? { full_name: trimmedName } : {}),
+            email: targetEmail,
+            ...(cleanPhone ? { phone: cleanPhone } : {}),
+            ...(uploadedAvatarUrl ? { avatar_url: uploadedAvatarUrl } : {}),
+            ...(trimmedName ? { family_relation: relation } : {}),
+            ...(cleanCustomTitle ? { custom_title: cleanCustomTitle } : {}),
+          });
+
+          if (activeDeviceId) {
+            await supabase
+              .from('profiles')
+              .update({
+                device_fingerprint: activeDeviceId,
+                hardware_fingerprint: null,
+              })
+              .eq('id', verifiedUser.id)
+              .then(() => undefined, () => undefined);
+          }
+        }
+
+        if (activeDeviceId) {
+          recordDeviceOwnerLocally({
+            deviceId: activeDeviceId,
+            deviceFingerprint: activeDeviceId,
+            email: targetEmail,
+            phone: cleanPhone || null,
+            userId: verifiedUser.id,
+            isApproved:
+              targetEmail.toLowerCase() === PROTECTED_SUPER_ADMIN_EMAIL,
+          });
+        }
+      }
+
+      setSignupOtpStep(false);
+      setSignupOtpCode('');
+      setPendingConfirmEmail(null);
+      setPendingSignupDeviceId(null);
+      setShowPassword(false);
+
+      if (verifiedSession) {
+        setNoticeMsg('Email verified! Opening your Family Deen Chat profile...');
+        await onAuthSuccess();
+        return;
+      }
+
+      if (password.length >= 6) {
+        const signInRes = await supabase.auth.signInWithPassword({
+          email: targetEmail,
+          password,
+        });
+        if (!signInRes.error && signInRes.data.session) {
+          if (signInRes.data.user) {
+            await ensureUserProfile(signInRes.data.user);
+          }
+          await onAuthSuccess();
+          return;
+        }
+      }
+
+      setMode('login');
       setNoticeMsg(
-        `Confirmation link re-sent to ${targetEmail}. Please check your inbox and spam folder.`
+        requireAdminApproval
+          ? 'Email verified via 6-digit OTP! Sign in now to enter the Super Admin approval queue.'
+          : 'Email verified via 6-digit OTP! Sign in now to open your family account.'
       );
     } catch (err) {
       setErrorMsg(
         err instanceof Error
           ? err.message
-          : 'Could not resend confirmation email right now.'
+          : 'Could not verify the 6-digit code. Please try again.'
       );
     } finally {
-      setResending(false);
+      setVerifyingSignupOtp(false);
     }
   };
 
@@ -515,7 +756,27 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
             },
           },
         });
-        if (error) throw error;
+        if (error) {
+          const lower = error.message.toLowerCase();
+          if (lower.includes('rate limit') || lower.includes('too many')) {
+            throw new Error(
+              'Email rate limit reached. Wait 60 seconds and check your Inbox or Spam folder for the latest code/link.'
+            );
+          }
+          throw error;
+        }
+
+        if (
+          !data.session &&
+          data.user &&
+          Array.isArray(data.user.identities) &&
+          data.user.identities.length === 0
+        ) {
+          setErrorMsg(
+            'This email is already registered. Please switch to Sign In (or use Forgot Password).'
+          );
+          return;
+        }
 
         // Track as unapproved until Super Admin approves / profile is verified so abandoned signups don't lock the phone
         recordDeviceOwnerLocally({
@@ -610,17 +871,32 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
         }
 
         setPendingConfirmEmail(trimmedEmail);
-        setNoticeMsg(
-          requireAdminApproval
-            ? avatarPreview
-              ? `Confirmation link sent to ${trimmedEmail}. Confirm your email, then sign back in on this same browser/app so your selected profile photo uploads automatically before Super Admin approval.`
-              : `Confirmation link sent to ${trimmedEmail}. Confirm your email first, then sign in to enter the Super Admin approval queue.`
-            : avatarPreview
-              ? `Confirmation link sent to ${trimmedEmail}. Confirm your email, then sign back in on this same browser/app so your selected profile photo uploads automatically and opens your account.`
-              : `Confirmation link sent to ${trimmedEmail}. Confirm your email first, then sign in directly to your family account.`
-        );
+        setPendingSignupDeviceId(cloneCheck.deviceId);
         setShowPassword(false);
-        setMode('login');
+
+        if (signupVerifyMethod === 'otp') {
+          setSignupOtpCode('');
+          setOtpResendCooldown(SIGNUP_OTP_RESEND_COOLDOWN_SEC);
+          setSignupOtpStep(true);
+          setNoticeMsg(
+            `6-digit verification code sent to ${trimmedEmail}. Gmail Inbox (ya Spam folder) check karke neeche code daalein — browser mein jaane ki zaroorat nahi.`
+          );
+          window.setTimeout(() => {
+            signupOtpInputRef.current?.focus();
+          }, 90);
+        } else {
+          setSignupOtpStep(false);
+          setNoticeMsg(
+            requireAdminApproval
+              ? avatarPreview
+                ? `Confirmation link sent to ${trimmedEmail}. Confirm your email, then sign back in on this same browser/app so your selected profile photo uploads automatically before Super Admin approval.`
+                : `Confirmation link sent to ${trimmedEmail}. Confirm your email first, then sign in to enter the Super Admin approval queue.`
+              : avatarPreview
+                ? `Confirmation link sent to ${trimmedEmail}. Confirm your email, then sign back in on this same browser/app so your selected profile photo uploads automatically and opens your account.`
+                : `Confirmation link sent to ${trimmedEmail}. Confirm your email first, then sign in directly to your family account.`
+          );
+          setMode('login');
+        }
       }
     } catch (err) {
       const msg =
@@ -716,6 +992,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
               type="button"
               onClick={() => {
                 setMode('login');
+                setSignupOtpStep(false);
                 setShowPassword(false);
                 setErrorMsg(null);
               }}
@@ -744,6 +1021,116 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
             </button>
           </div>
 
+          {mode === 'signup' && signupOtpStep ? (
+            <form onSubmit={handleVerifySignupOtp} className="space-y-4">
+              <div className="flex items-center justify-between gap-2 rounded-xl bg-[#FAFBF9] border border-[#E2EBE4] px-3.5 py-2.5">
+                <div className="min-w-0">
+                  <p className="text-[10px] uppercase tracking-wider text-[#6B8275] font-semibold">
+                    Verifying Email Address
+                  </p>
+                  <p className="text-xs sm:text-sm font-semibold text-[#0F2419] truncate">
+                    {pendingConfirmEmail || email}
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  disabled={verifyingSignupOtp}
+                  onClick={() => {
+                    setSignupOtpStep(false);
+                    setErrorMsg(null);
+                    setNoticeMsg(null);
+                  }}
+                  className="text-xs font-semibold text-[#15803D] hover:underline shrink-0 py-1 px-2 disabled:opacity-50"
+                >
+                  Change
+                </button>
+              </div>
+
+              <div>
+                <label
+                  htmlFor="signup-otp-input"
+                  className="block text-xs font-medium text-[#14532D] mb-1.5"
+                >
+                  6-Digit Email OTP Code
+                </label>
+                <input
+                  ref={signupOtpInputRef}
+                  id="signup-otp-input"
+                  name="one-time-code"
+                  type="text"
+                  inputMode="numeric"
+                  pattern="[0-9]*"
+                  autoComplete="one-time-code"
+                  required
+                  maxLength={8}
+                  value={signupOtpCode}
+                  onChange={(e) =>
+                    setSignupOtpCode(sanitizeSignupOtp(e.target.value))
+                  }
+                  placeholder="000000"
+                  className="w-full min-h-[48px] px-4 rounded-xl border border-[#E2EBE4] bg-[#FAFBF9] text-center font-mono text-lg font-bold tracking-[0.35em] tabular-nums text-[#0F2419] focus:outline-none focus:border-[#15803D] focus:bg-white"
+                />
+                <p className="mt-1 text-[11px] text-[#6B8275]">
+                  Gmail inbox se 6-digit numeric code copy karke paste karein (Spam / Promotions folder bhi check karein).
+                </p>
+              </div>
+
+              {errorMsg && (
+                <div className="rounded-xl bg-red-50 border border-red-200 px-3.5 py-2.5 text-xs sm:text-sm text-red-700 flex items-start gap-2">
+                  <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                  <span>{errorMsg}</span>
+                </div>
+              )}
+
+              {noticeMsg && (
+                <div className="rounded-xl bg-[#F2F6F3] border border-[#15803D]/25 px-3.5 py-2.5 text-xs sm:text-sm text-[#14532D] flex items-start gap-2">
+                  <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5 text-[#15803D]" />
+                  <span>{noticeMsg}</span>
+                </div>
+              )}
+
+              <button
+                type="submit"
+                disabled={verifyingSignupOtp || Boolean(ipBlockedReason)}
+                className="w-full min-h-[48px] px-6 py-3 rounded-xl bg-[#15803D] hover:bg-[#14532D] text-white font-semibold text-sm shadow-sm inline-flex items-center justify-center gap-2 active:scale-[0.99] transition-all disabled:opacity-60 disabled:cursor-not-allowed"
+              >
+                {verifyingSignupOtp ? (
+                  <>
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                    <span>Verifying 6-Digit Code...</span>
+                  </>
+                ) : (
+                  <span>Verify 6-Digit OTP &amp; Complete Signup</span>
+                )}
+              </button>
+
+              <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                <button
+                  type="button"
+                  disabled={resending || verifyingSignupOtp || otpResendCooldown > 0}
+                  onClick={() => void handleResendConfirmation('otp')}
+                  className="min-h-[36px] px-3 py-1.5 rounded-lg border border-[#15803D]/30 bg-white hover:bg-[#F2F6F3] text-xs font-semibold text-[#14532D] inline-flex items-center gap-1.5 disabled:opacity-50"
+                >
+                  <RefreshCw
+                    className={`w-3.5 h-3.5 ${resending ? 'animate-spin' : ''}`}
+                  />
+                  {resending
+                    ? 'Sending...'
+                    : otpResendCooldown > 0
+                      ? `Resend OTP in ${otpResendCooldown}s`
+                      : 'Resend 6-Digit OTP'}
+                </button>
+                <button
+                  type="button"
+                  disabled={resending || verifyingSignupOtp}
+                  onClick={() => void handleResendConfirmation('link')}
+                  className="text-xs font-semibold text-[#4A6355] hover:text-[#14532D] hover:underline py-1.5 disabled:opacity-50"
+                >
+                  Use Confirmation Link instead
+                </button>
+              </div>
+            </form>
+          ) : (
           <form onSubmit={handleSubmit} className="space-y-4">
             {/* Profile Photo + Full Name + Relation + Custom Title on Sign Up */}
             {mode === 'signup' && (
@@ -1150,6 +1537,77 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
               </div>
             )}
 
+            {mode === 'signup' && (
+              <div
+                className="grid grid-cols-1 gap-2.5"
+                role="radiogroup"
+                aria-label="Choose email verification method"
+              >
+                <p className="text-xs font-medium text-[#4A6355]">
+                  Email Verification Method
+                </p>
+                <button
+                  type="button"
+                  role="radio"
+                  aria-checked={signupVerifyMethod === 'otp'}
+                  onClick={() => setSignupVerifyMethod('otp')}
+                  className={`text-left rounded-xl border p-3 flex items-start gap-2.5 transition-all ${
+                    signupVerifyMethod === 'otp'
+                      ? 'border-[#15803D] bg-[#F2F6F3] ring-1 ring-[#15803D]/25'
+                      : 'border-[#E2EBE4] bg-[#FAFBF9] hover:bg-[#F2F6F3]/60'
+                  }`}
+                >
+                  <div
+                    className={`w-7 h-7 rounded-lg flex items-center justify-center shrink-0 mt-0.5 ${
+                      signupVerifyMethod === 'otp'
+                        ? 'bg-[#15803D] text-white'
+                        : 'bg-[#E7F3EA] text-[#14532D]'
+                    }`}
+                  >
+                    <ShieldCheck className="w-3.5 h-3.5" />
+                  </div>
+                  <div className="min-w-0 flex-1">
+                    <p className="text-xs font-semibold text-[#14532D]">
+                      Option A · 6-Digit Email OTP (Recommended)
+                    </p>
+                    <p className="text-[11px] text-[#4A6355] mt-0.5 leading-relaxed">
+                      Email par 6-digit code aayega — bina browser khole app ke andar hi verify karein.
+                    </p>
+                  </div>
+                </button>
+
+                <button
+                  type="button"
+                  role="radio"
+                  aria-checked={signupVerifyMethod === 'link'}
+                  onClick={() => setSignupVerifyMethod('link')}
+                  className={`text-left rounded-xl border p-3 flex items-start gap-2.5 transition-all ${
+                    signupVerifyMethod === 'link'
+                      ? 'border-[#15803D] bg-[#F2F6F3] ring-1 ring-[#15803D]/25'
+                      : 'border-[#E2EBE4] bg-[#FAFBF9] hover:bg-[#F2F6F3]/60'
+                  }`}
+                >
+                  <div
+                    className={`w-7 h-7 rounded-lg flex items-center justify-center shrink-0 mt-0.5 ${
+                      signupVerifyMethod === 'link'
+                        ? 'bg-[#15803D] text-white'
+                        : 'bg-[#E7F3EA] text-[#14532D]'
+                    }`}
+                  >
+                    <Link2 className="w-3.5 h-3.5" />
+                  </div>
+                  <div className="min-w-0 flex-1">
+                    <p className="text-xs font-semibold text-[#0F2419]">
+                      Option B · Email Confirmation Link
+                    </p>
+                    <p className="text-[11px] text-[#4A6355] mt-0.5 leading-relaxed">
+                      Email mein aaye confirmation link par click karke apna account verify karein.
+                    </p>
+                  </div>
+                </button>
+              </div>
+            )}
+
             {pendingConfirmEmail && (
               <div className="rounded-xl border border-[#E2EBE4] bg-[#FAFBF9] px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2">
                 <span className="text-xs text-[#4A6355]">
@@ -1158,17 +1616,28 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                     {pendingConfirmEmail}
                   </strong>
                 </span>
-                <button
-                  type="button"
-                  disabled={resending}
-                  onClick={handleResendConfirmation}
-                  className="min-h-[36px] px-3 py-1.5 rounded-lg border border-[#15803D]/30 bg-white hover:bg-[#F2F6F3] text-xs font-semibold text-[#14532D] inline-flex items-center gap-1.5 disabled:opacity-50"
-                >
-                  <RefreshCw
-                    className={`w-3.5 h-3.5 ${resending ? 'animate-spin' : ''}`}
-                  />
-                  {resending ? 'Sending...' : 'Resend Confirmation Email'}
-                </button>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <button
+                    type="button"
+                    disabled={resending}
+                    onClick={() => handleOpenSignupOtpEntry(pendingConfirmEmail)}
+                    className="min-h-[36px] px-3 py-1.5 rounded-lg border border-[#15803D] bg-[#F2F6F3] hover:bg-[#E7F3EA] text-xs font-semibold text-[#14532D] inline-flex items-center gap-1.5 disabled:opacity-50"
+                  >
+                    <ShieldCheck className="w-3.5 h-3.5 text-[#15803D]" />
+                    Enter 6-Digit OTP
+                  </button>
+                  <button
+                    type="button"
+                    disabled={resending}
+                    onClick={() => void handleResendConfirmation('link')}
+                    className="min-h-[36px] px-3 py-1.5 rounded-lg border border-[#15803D]/30 bg-white hover:bg-[#F2F6F3] text-xs font-semibold text-[#14532D] inline-flex items-center gap-1.5 disabled:opacity-50"
+                  >
+                    <RefreshCw
+                      className={`w-3.5 h-3.5 ${resending ? 'animate-spin' : ''}`}
+                    />
+                    {resending ? 'Sending...' : 'Resend Confirmation Email'}
+                  </button>
+                </div>
               </div>
             )}
 
@@ -1185,9 +1654,25 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                     ? 'Please wait...'
                     : mode === 'login'
                       ? 'Sign In to Family Deen Chat'
-                      : 'Create Profile & Send Email Verification'}
+                      : signupVerifyMethod === 'otp'
+                        ? 'Create Profile & Send 6-Digit OTP'
+                        : 'Create Profile & Send Email Verification'}
             </button>
+
+            {mode === 'signup' && (
+              <div className="text-center">
+                <button
+                  type="button"
+                  disabled={loading}
+                  onClick={() => handleOpenSignupOtpEntry()}
+                  className="text-xs font-semibold text-[#15803D] hover:underline py-1 disabled:opacity-50"
+                >
+                  Already have a 6-digit code? Enter OTP now
+                </button>
+              </div>
+            )}
           </form>
+          )}
         </section>
       </div>
 

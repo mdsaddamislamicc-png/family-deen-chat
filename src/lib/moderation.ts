@@ -37,7 +37,8 @@ const SAFETY_RULES: SafetyRule[] = [
   {
     name: 'Explicit Content Guard',
     reason: 'Inappropriate explicit content is blocked for family modesty.',
-    pattern: /\b(porn|xxx|nude\s+pics|send\s+nudes|onlyfans)\b/i,
+    pattern:
+      /\b(porn|pornhub|xvideos|xnxx|xhamster|redtube|youporn|brazzers|chaturbate|stripchat|xxx|xxx\s*videos?|hardcore\s*porn|nude\s*(?:pics?|photos?|videos?)|send\s+nudes|onlyfans|sex\s*video|live\s+sex\s*cam|desi\s*sex|chudai)\b/i,
   },
 ];
 

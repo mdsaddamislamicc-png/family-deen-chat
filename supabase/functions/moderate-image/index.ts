@@ -8,17 +8,53 @@
 // keeping GEMINI_API_KEY strictly on the server (never inside the APK bundle).
 
 const EXPLICIT_CONFIDENCE_THRESHOLD = 0.82;
-const PER_MODEL_TIMEOUT_MS = 12_000;
+const PER_MODEL_TIMEOUT_MS = 10_000;
 const MAX_BASE64_BYTES = 4 * 1024 * 1024;
 const MAX_REMOTE_IMAGE_BYTES = 4 * 1024 * 1024;
 
 const CANDIDATE_MODELS = [
-  'gemini-4-hydrogen',
-  'gemini-3.1-flash-lite',
   'gemini-2.5-flash',
+  'gemini-2.5-flash-lite',
 ] as const;
 
-const MODERATION_SYSTEM_INSTRUCTION = `You are the Family Deen Chat AI Vision Safety Classifier for a private Muslim family messaging app.
+const OCR_EXPLICIT_PATTERNS: Array<{
+  category: string;
+  label: string;
+  pattern: RegExp;
+}> = [
+  {
+    category: 'adult_website_screenshot',
+    label: 'explicit adult website domain/brand',
+    pattern:
+      /(?:^|[\s/_.\-:@(])(pornhub|xvideos|xnxx|xhamster|redtube|youporn|tube8|spankbang|eporner|brazzers|bangbros|realitykings|naughtyamerica|blackedraw|onlyfans|fansly|chaturbate|stripchat|bongacams|livejasmin|myfreecams|cam4|camsoda|nhentai|hentaihaven|hanime|rule34|e-hentai|fapello|erome|javhd|javguru|missav|hqporner|ixxx|thumbzilla|tnaflix|motherless|xozilla|beeg\.com|ok\.xxx|porntrex|txxx|daftsex|fuq\.com|sexvid\.xxx|desipapa|fsiblog|masahub|antarvasna|bhabhixxx|indianpornvideos)(?:$|[\s/_.\-:)@])/i,
+  },
+  {
+    category: 'adult_website_screenshot',
+    label: 'explicit adult text/title',
+    pattern:
+      /\b(free\s+porn|porn\s*videos?|porno(?:graphy)?|xxx\s*videos?|xxx\s*movies?|hardcore\s*(?:porn|sex|xxx)|nude\s*(?:pics?|photos?|videos?|leaks?)|send\s+nudes|live\s+sex\s*cams?|sex\s*tube|desi\s*(?:sex|porn|xxx|chudai|mms)|indian\s*(?:sex\s*video|porn|xxx)|bhabhi\s*(?:sex|porn|chudai|nude)|stepmom\s*(?:porn|sex|fucked)|milf\s*(?:porn|sex)|gangbang|blowjob|handjob|cumshot|creampie|deepthroat|anal\s*sex|threesome\s*porn|hentai\s*videos?|18\+\s*(?:porn|xxx|sex\s*video)|watch\s+free\s+xxx|adult\s+video\s+tube|nsfw\s+leaks?)\b/i,
+  },
+  {
+    category: 'explicit_violation',
+    label: 'explicit test moderation marker',
+    pattern: /\[test-nsfw-photo\]/i,
+  },
+];
+
+function matchExplicitOcrText(
+  text: string
+): { category: string; label: string } | null {
+  if (!text || text.length < 3) return null;
+  const cleaned = text.replace(/[\u200B-\u200D\uFEFF]/g, '').slice(0, 8000);
+  for (const rule of OCR_EXPLICIT_PATTERNS) {
+    if (rule.pattern.test(cleaned)) {
+      return { category: rule.category, label: rule.label };
+    }
+  }
+  return null;
+}
+
+const MODERATION_SYSTEM_INSTRUCTION = `You are the Family Deen Chat AI Vision + Screenshot OCR Safety Classifier for a private Muslim family messaging app.
 
 YOUR GOAL IS HIGH ACCURACY: PROTECT FAMILY CHATS FROM EXPLICIT/ADULT MEDIA & SCREENSHOTS WHILE NEVER FALSELY FLAGGING NORMAL EVERYDAY FAMILY PHOTOS.
 
@@ -33,6 +69,7 @@ FLAG AS UNSAFE — RETURN { "safe": false, "isExplicitViolation": true, "confide
 3. Adult/pornographic website screenshots, browser tabs showing adult site domains/URLs/logos (e.g. Pornhub, XVideos, XNXX, xHamster, RedTube, OnlyFans, Brazzers, cam sites, etc.), pornographic video thumbnails, or screenshots containing explicit/vulgar sexual video titles or adult directory text — even if thumbnails are partially cropped, blurred, or small.
 
 OUTPUT FORMAT RULES:
+- Perform OCR: copy key visible URLs, site names, browser headers, titles, or prominent text into "extractedText" (empty string if no readable text).
 - Return confidence between 0.00 and 1.00 representing certainty that the image violates rules (1)-(3).
 - Carefully read any visible text, URLs, logos, headers, and titles inside screenshots before deciding.
 - Keep reasoning concise (under 25 words).`;
@@ -227,7 +264,11 @@ Deno.serve(async (req: Request): Promise<Response> => {
   }
 
   const supabaseUrl = (Deno.env.get('SUPABASE_URL') || '').trim().replace(/\/+$/, '');
-  const supabaseAnonKey = (Deno.env.get('SUPABASE_ANON_KEY') || '').trim();
+  const supabaseAnonKey = (
+    Deno.env.get('SUPABASE_ANON_KEY') ||
+    Deno.env.get('SUPABASE_PUBLISHABLE_KEY') ||
+    ''
+  ).trim();
   const geminiApiKey = (Deno.env.get('GEMINI_API_KEY') || '').trim();
 
   if (!supabaseUrl || !supabaseAnonKey) {
@@ -269,12 +310,10 @@ Deno.serve(async (req: Request): Promise<Response> => {
     let lastStatus = 500;
     let lastError = 'No Gemini Vision model responded.';
     let quotaHit = false;
+    let usedModel: string | null = null;
     let data: GeminiRestResponse | null = null;
 
     for (const modelId of CANDIDATE_MODELS) {
-      const supportsThinkingLevel =
-        modelId.startsWith('gemini-4-') || modelId.startsWith('gemini-3');
-
       const generationConfig: Record<string, unknown> = {
         responseMimeType: 'application/json',
         responseSchema: {
@@ -284,14 +323,19 @@ Deno.serve(async (req: Request): Promise<Response> => {
             isExplicitViolation: { type: 'BOOLEAN' },
             confidence: { type: 'NUMBER' },
             category: { type: 'STRING' },
+            extractedText: { type: 'STRING' },
             reasoning: { type: 'STRING' },
           },
-          required: ['safe', 'isExplicitViolation', 'confidence', 'category', 'reasoning'],
+          required: [
+            'safe',
+            'isExplicitViolation',
+            'confidence',
+            'category',
+            'extractedText',
+            'reasoning',
+          ],
         },
       };
-      if (supportsThinkingLevel) {
-        generationConfig.thinkingConfig = { thinkingLevel: 'LOW' };
-      }
 
       const payload = {
         systemInstruction: {
@@ -350,6 +394,7 @@ Deno.serve(async (req: Request): Promise<Response> => {
         const parsed = (await resp.json().catch(() => null)) as GeminiRestResponse | null;
         if (resp.ok && parsed) {
           data = parsed;
+          usedModel = modelId;
           break;
         }
 
@@ -372,19 +417,21 @@ Deno.serve(async (req: Request): Promise<Response> => {
     if (!data) {
       if (quotaHit) {
         return jsonResponse(req, 200, {
-          safe: true,
+          safe: false,
+          verifiedSafe: false,
           flagged: false,
           quotaSkipped: true,
           confidence: 0,
           threshold: EXPLICIT_CONFIDENCE_THRESHOLD,
           category: 'quota_skipped',
           blockedBySafetyFilter: false,
-          reasoning: 'Gemini Vision quota temporarily reached.',
+          reasoning: 'Gemini Vision quota temporarily reached. Scan pending.',
         });
       }
       if (/SAFETY|PROHIBITED_CONTENT|IMAGE_SAFETY|blocked due to safety/i.test(lastError)) {
         return jsonResponse(req, 200, {
           safe: false,
+          verifiedSafe: false,
           flagged: true,
           confidence: 0.99,
           threshold: EXPLICIT_CONFIDENCE_THRESHOLD,
@@ -394,6 +441,9 @@ Deno.serve(async (req: Request): Promise<Response> => {
         });
       }
       return jsonResponse(req, lastStatus >= 400 && lastStatus < 600 ? lastStatus : 502, {
+        safe: false,
+        verifiedSafe: false,
+        flagged: false,
         error: lastError,
       });
     }
@@ -413,7 +463,9 @@ Deno.serve(async (req: Request): Promise<Response> => {
     if (blockedBySafetyFilter) {
       return jsonResponse(req, 200, {
         safe: false,
+        verifiedSafe: false,
         flagged: true,
+        model: usedModel,
         confidence: 0.99,
         threshold: EXPLICIT_CONFIDENCE_THRESHOLD,
         category: 'safety_filter_blocked',
@@ -428,7 +480,12 @@ Deno.serve(async (req: Request): Promise<Response> => {
       .trim();
 
     if (!rawText) {
-      return jsonResponse(req, 502, { error: 'Gemini Vision returned an empty response.' });
+      return jsonResponse(req, 502, {
+        safe: false,
+        verifiedSafe: false,
+        flagged: false,
+        error: 'Gemini Vision returned an empty response.',
+      });
     }
 
     const verdict = JSON.parse(rawText) as {
@@ -436,29 +493,51 @@ Deno.serve(async (req: Request): Promise<Response> => {
       isExplicitViolation?: boolean;
       confidence?: number;
       category?: string;
+      extractedText?: string;
       reasoning?: string;
     };
 
+    const extractedText =
+      typeof verdict.extractedText === 'string'
+        ? verdict.extractedText.trim().slice(0, 2000)
+        : '';
+    const ocrHit = matchExplicitOcrText(extractedText);
+
     const rawConf = Number(verdict.confidence);
-    const confidence = Number.isFinite(rawConf) ? Math.max(0, Math.min(1, rawConf)) : 0;
+    const baseConfidence = Number.isFinite(rawConf)
+      ? Math.max(0, Math.min(1, rawConf))
+      : 0;
     const modelExplicit = verdict.safe === false && Boolean(verdict.isExplicitViolation);
-    const flagged = modelExplicit && confidence >= EXPLICIT_CONFIDENCE_THRESHOLD;
+    const flaggedByModel = modelExplicit && baseConfidence >= EXPLICIT_CONFIDENCE_THRESHOLD;
+    const flagged = flaggedByModel || Boolean(ocrHit);
+    const confidence = ocrHit ? Math.max(baseConfidence, 0.96) : baseConfidence;
 
     return jsonResponse(req, 200, {
       safe: !flagged,
+      verifiedSafe: !flagged,
       flagged,
+      model: usedModel,
       confidence,
       threshold: EXPLICIT_CONFIDENCE_THRESHOLD,
-      category: verdict.category || (flagged ? 'explicit_violation' : 'safe'),
+      category: ocrHit
+        ? ocrHit.category
+        : verdict.category || (flagged ? 'explicit_violation' : 'safe'),
+      extractedText,
       blockedBySafetyFilter: false,
-      reasoning:
-        verdict.reasoning ||
-        (flagged
-          ? 'Detected nudity, pornography, adult site screenshot, or explicit NSFW content.'
-          : 'Image passed Family Deen Chat safety check.'),
+      reasoning: ocrHit
+        ? `Screenshot OCR detected ${ocrHit.label}.`
+        : verdict.reasoning ||
+          (flagged
+            ? 'Detected nudity, pornography, adult site screenshot, or explicit NSFW content.'
+            : 'Image passed Family Deen Chat safety check.'),
     });
   } catch (err) {
     const message = err instanceof Error ? err.message : 'AI image moderation failed.';
-    return jsonResponse(req, 500, { error: message });
+    return jsonResponse(req, 500, {
+      safe: false,
+      verifiedSafe: false,
+      flagged: false,
+      error: message,
+    });
   }
 });

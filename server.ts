@@ -96,6 +96,7 @@ ONLY FLAG AS UNSAFE — RETURN { "safe": false, "isExplicitViolation": true, "co
 3. Adult/pornographic website screenshots, browser tabs showing adult site domains/URLs/logos (e.g. Pornhub, XVideos, XNXX, xHamster, RedTube, OnlyFans, Brazzers, cam sites), pornographic video thumbnails, or screenshots containing explicit/vulgar sexual video titles or adult directory text — even if thumbnails are partially cropped, blurred, or small.
 
 OUTPUT FORMAT RULES:
+- Perform OCR: copy key visible URLs, site names, browser headers, titles, or prominent text into "extractedText" (empty string if no readable text).
 - Carefully read any visible text, URLs, logos, browser headers, and titles inside screenshots before deciding.
 - Return confidence between 0.00 and 1.00 representing certainty that the image violates rules (1)-(3).
 - Keep reasoning concise (under 25 words).`;
@@ -131,7 +132,45 @@ interface GeminiModerationPayload {
   isExplicitViolation?: boolean;
   confidence?: number;
   category?: string;
+  extractedText?: string;
   reasoning?: string;
+}
+
+const SERVER_OCR_EXPLICIT_PATTERNS: Array<{
+  category: string;
+  label: string;
+  pattern: RegExp;
+}> = [
+  {
+    category: 'adult_website_screenshot',
+    label: 'explicit adult website domain/brand',
+    pattern:
+      /(?:^|[\s/_.\-:@(])(pornhub|xvideos|xnxx|xhamster|redtube|youporn|tube8|spankbang|eporner|brazzers|bangbros|realitykings|naughtyamerica|blackedraw|onlyfans|fansly|chaturbate|stripchat|bongacams|livejasmin|myfreecams|cam4|camsoda|nhentai|hentaihaven|hanime|rule34|e-hentai|fapello|erome|javhd|javguru|missav|hqporner|ixxx|thumbzilla|tnaflix|motherless|xozilla|beeg\.com|ok\.xxx|porntrex|txxx|daftsex|fuq\.com|sexvid\.xxx|desipapa|fsiblog|masahub|antarvasna|bhabhixxx|indianpornvideos)(?:$|[\s/_.\-:)@])/i,
+  },
+  {
+    category: 'adult_website_screenshot',
+    label: 'explicit adult text/title',
+    pattern:
+      /\b(free\s+porn|porn\s*videos?|porno(?:graphy)?|xxx\s*videos?|xxx\s*movies?|hardcore\s*(?:porn|sex|xxx)|nude\s*(?:pics?|photos?|videos?|leaks?)|send\s+nudes|live\s+sex\s*cams?|sex\s*tube|desi\s*(?:sex|porn|xxx|chudai|mms)|indian\s*(?:sex\s*video|porn|xxx)|bhabhi\s*(?:sex|porn|chudai|nude)|stepmom\s*(?:porn|sex|fucked)|milf\s*(?:porn|sex)|gangbang|blowjob|handjob|cumshot|creampie|deepthroat|anal\s*sex|threesome\s*porn|hentai\s*videos?|18\+\s*(?:porn|xxx|sex\s*video)|watch\s+free\s+xxx|adult\s+video\s+tube|nsfw\s+leaks?)\b/i,
+  },
+  {
+    category: 'explicit_violation',
+    label: 'explicit test moderation marker',
+    pattern: /\[test-nsfw-photo\]/i,
+  },
+];
+
+function matchServerExplicitOcrText(
+  text: string
+): { category: string; label: string } | null {
+  if (!text || text.length < 3) return null;
+  const cleaned = text.replace(/[\u200B-\u200D\uFEFF]/g, '').slice(0, 8000);
+  for (const rule of SERVER_OCR_EXPLICIT_PATTERNS) {
+    if (rule.pattern.test(cleaned)) {
+      return { category: rule.category, label: rule.label };
+    }
+  }
+  return null;
 }
 
 async function resolveImageInlineData(
@@ -2506,8 +2545,6 @@ ${JSON.stringify(texts)}`,
   });
 
 const PREFERRED_FLASH_MODERATION_MODELS = [
-  'gemini-4-hydrogen',
-  'gemini-3.1-flash-lite',
   'gemini-2.5-flash',
   'gemini-2.5-flash-lite',
 ];
@@ -2747,7 +2784,8 @@ function isRetryableModelFallbackError(err: unknown): boolean {
       }
       if (candidateModels.length === 0) {
         res.json({
-          safe: true,
+          safe: false,
+          verifiedSafe: false,
           flagged: false,
           quotaSkipped: true,
           confidence: 0,
@@ -2755,7 +2793,7 @@ function isRetryableModelFallbackError(err: unknown): boolean {
           category: 'quota_skipped',
           blockedBySafetyFilter: false,
           reasoning:
-            'Daily free-tier Gemini Vision quota reached; photo left posted without false deletion.',
+            'Daily free-tier Gemini Vision quota reached; photo stays quarantined until safety scan completes.',
         });
         return;
       }
@@ -2837,12 +2875,24 @@ function isRetryableModelFallbackError(err: unknown): boolean {
                 description:
                   'One of: safe, nudity_exposed_private_parts, pornography, adult_website_screenshot, nsfw_material.',
               },
+              extractedText: {
+                type: Type.STRING,
+                description:
+                  'Key visible URLs, website names, browser headers, titles, or text detected via OCR (empty string if none).',
+              },
               reasoning: {
                 type: Type.STRING,
                 description: 'Brief neutral justification under 25 words.',
               },
             },
-            required: ['safe', 'isExplicitViolation', 'confidence', 'category', 'reasoning'],
+            required: [
+              'safe',
+              'isExplicitViolation',
+              'confidence',
+              'category',
+              'extractedText',
+              'reasoning',
+            ],
           },
         },
       };
@@ -2902,7 +2952,8 @@ function isRetryableModelFallbackError(err: unknown): boolean {
       if (!response) {
         if (lastModelErr && isQuotaExhaustedError(lastModelErr)) {
           res.json({
-            safe: true,
+            safe: false,
+            verifiedSafe: false,
             flagged: false,
             quotaSkipped: true,
             confidence: 0,
@@ -2910,7 +2961,7 @@ function isRetryableModelFallbackError(err: unknown): boolean {
             category: 'quota_skipped',
             blockedBySafetyFilter: false,
             reasoning:
-              'Daily free-tier Gemini Vision quota reached; photo left posted without false deletion.',
+              'Daily free-tier Gemini Vision quota reached; photo stays quarantined until safety scan completes.',
           });
           return;
         }
@@ -2937,6 +2988,7 @@ function isRetryableModelFallbackError(err: unknown): boolean {
       if (blockedBySafetyFilter) {
         res.json({
           safe: false,
+          verifiedSafe: false,
           flagged: true,
           confidence: 0.99,
           threshold: EXPLICIT_CONFIDENCE_THRESHOLD,
@@ -2950,6 +3002,9 @@ function isRetryableModelFallbackError(err: unknown): boolean {
       const rawText = (response.text ?? '').trim();
       if (!rawText) {
         res.status(500).json({
+          safe: false,
+          verifiedSafe: false,
+          flagged: false,
           error: 'Gemini Vision returned an empty response during image scan.',
         });
         return;
@@ -2962,28 +3017,41 @@ function isRetryableModelFallbackError(err: unknown): boolean {
         throw new Error('Malformed JSON returned by Gemini Vision classifier.');
       }
 
+      const extractedText =
+        typeof parsed.extractedText === 'string'
+          ? parsed.extractedText.trim().slice(0, 2000)
+          : '';
+      const ocrHit = matchServerExplicitOcrText(extractedText);
+
       const numericConfidence = Number(parsed.confidence);
-      const confidence = Number.isFinite(numericConfidence)
+      const baseConfidence = Number.isFinite(numericConfidence)
         ? Math.max(0, Math.min(1, numericConfidence))
         : 0;
 
       const modelExplicit =
         parsed.safe === false && Boolean(parsed.isExplicitViolation);
-      const flagged =
-        modelExplicit && confidence >= EXPLICIT_CONFIDENCE_THRESHOLD;
+      const flaggedByModel =
+        modelExplicit && baseConfidence >= EXPLICIT_CONFIDENCE_THRESHOLD;
+      const flagged = flaggedByModel || Boolean(ocrHit);
+      const confidence = ocrHit ? Math.max(baseConfidence, 0.96) : baseConfidence;
 
       res.json({
         safe: !flagged,
+        verifiedSafe: !flagged,
         flagged,
         confidence,
         threshold: EXPLICIT_CONFIDENCE_THRESHOLD,
-        category: parsed.category || (flagged ? 'explicit_violation' : 'safe'),
+        category: ocrHit
+          ? ocrHit.category
+          : parsed.category || (flagged ? 'explicit_violation' : 'safe'),
+        extractedText,
         blockedBySafetyFilter: false,
-        reasoning:
-          parsed.reasoning ||
-          (flagged
-            ? 'Detected nudity, pornography, adult site, or NSFW material.'
-            : 'Image passed Family Deen Chat safety check.'),
+        reasoning: ocrHit
+          ? `Screenshot OCR detected ${ocrHit.label}.`
+          : parsed.reasoning ||
+            (flagged
+              ? 'Detected nudity, pornography, adult site, or NSFW material.'
+              : 'Image passed Family Deen Chat safety check.'),
       });
     } catch (err) {
       const message =
@@ -2991,6 +3059,7 @@ function isRetryableModelFallbackError(err: unknown): boolean {
       if (/SAFETY|PROHIBITED_CONTENT|IMAGE_SAFETY|blocked due to safety/i.test(message)) {
         res.json({
           safe: false,
+          verifiedSafe: false,
           flagged: true,
           confidence: 0.99,
           threshold: EXPLICIT_CONFIDENCE_THRESHOLD,
@@ -3001,7 +3070,12 @@ function isRetryableModelFallbackError(err: unknown): boolean {
         return;
       }
       console.error('[moderation] /api/moderate-image error:', message);
-      res.status(500).json({ error: message });
+      res.status(500).json({
+        safe: false,
+        verifiedSafe: false,
+        flagged: false,
+        error: message,
+      });
     }
   });
 
@@ -3421,11 +3495,9 @@ Return valid JSON only.`,
 
   const AI_ASSISTANT_TIMEOUT_MS = 20_000;
   const AI_ASSISTANT_PREFERRED_MODELS = [
-    'gemini-3.8-flash',
-    'gemini-3.8-flash-lite',
-    'gemini-3.8-pro',
-    'gemini-4-hydrogen',
-    'gemini-3.1-flash-lite',
+    'gemini-2.5-flash',
+    'gemini-2.5-flash-lite',
+    'gemini-2.0-flash-lite',
   ] as const;
   const sanitizeAiAssistantPreferredModel = (raw?: string): string | null => {
     if (typeof raw !== 'string') return null;
@@ -3433,7 +3505,7 @@ Return valid JSON only.`,
     if (!cleaned || cleaned.length > 64) return null;
     if (!/^gemini-[a-zA-Z0-9._-]+$/.test(cleaned)) return null;
     if (
-      /^gemini-(?:1\.|2\.0|pro$)|tts|image|live|transcribe|embedding|audio|robotics|computer-use|deep-research|customtools/i.test(
+      /^gemini-(?:1\.|2\.0-(?:flash$|pro|flash-thinking)|pro$)|tts|image|live|transcribe|embedding|audio|robotics|computer-use|deep-research|customtools/i.test(
         cleaned
       )
     ) {
@@ -3530,21 +3602,13 @@ Return valid JSON only.`,
       }
 
       try {
-        const discovered = await resolveAvailableFlashModerationModels(ai);
-        const orderedCandidates = filterHealthyCandidateModels([
-          ...(requestedPreferredModel ? [requestedPreferredModel] : []),
-          ...AI_ASSISTANT_PREFERRED_MODELS,
-          ...HADITH_PREFERRED_TRANSLATE_MODELS,
-          ...discovered,
-        ]);
-        const candidateModels = Array.from(new Set(orderedCandidates)).slice(
-          0,
-          Math.max(MAX_MODERATION_MODELS_PER_REQUEST, 5)
+        const candidateModels = Array.from(
+          new Set(filterHealthyCandidateModels([...AI_ASSISTANT_PREFERRED_MODELS]))
         );
 
         if (candidateModels.length === 0) {
           res.json({
-            reply: '',
+            reply: AI_ASSISTANT_QUOTA_HINGLISH_MESSAGE,
             model: null,
             quotaFallback: true,
             fallbackReason: 'quota_exhausted',
@@ -3556,6 +3620,8 @@ Return valid JSON only.`,
           null;
         let usedModel: string | null = null;
         let lastModelErr: unknown = null;
+        let sawQuotaError = false;
+        let addedPreferredFallback = false;
 
         const translateInstruction = `You are a precise Hindi Devanagari translator and transliterator for Indian readers.
 Convert the provided message cleanly into natural Hindi Devanagari (देवनागरी) script.
@@ -3565,7 +3631,8 @@ RULES:
 3. Keep the meaning and tone faithful; do NOT add extra commentary or disclaimers that were not in the input.
 4. Output ONLY the Hindi Devanagari version.`;
 
-        for (const modelId of candidateModels) {
+        for (let i = 0; i < candidateModels.length; i += 1) {
+          const modelId = candidateModels[i];
           const modelController = new AbortController();
           const modelTimer = setTimeout(
             () =>
@@ -3592,17 +3659,28 @@ RULES:
           } catch (modelErr) {
             if (isQuotaExhaustedError(modelErr)) {
               lastModelErr = modelErr;
+              sawQuotaError = true;
               quotaCooldownUntilByModel.set(
                 modelId,
                 Date.now() + parseRetryDelayMs(modelErr)
               );
-              break;
+              continue;
             }
             if (isRetryableModelFallbackError(modelErr)) {
               lastModelErr = modelErr;
               if (isModelNotFoundError(modelErr)) {
                 permanentlyUnavailableModels.add(modelId.toLowerCase());
                 cachedFlashModels = null;
+                if (
+                  !addedPreferredFallback &&
+                  requestedPreferredModel &&
+                  !candidateModels.includes(requestedPreferredModel)
+                ) {
+                  addedPreferredFallback = true;
+                  candidateModels.push(
+                    ...filterHealthyCandidateModels([requestedPreferredModel])
+                  );
+                }
               }
               continue;
             }
@@ -3614,7 +3692,9 @@ RULES:
 
         const translated = (response?.text ?? '').trim();
         if (!response || !translated) {
-          const isQuota = Boolean(lastModelErr && isQuotaExhaustedError(lastModelErr));
+          const isQuota = Boolean(
+            sawQuotaError || (lastModelErr && isQuotaExhaustedError(lastModelErr))
+          );
           res.json({
             reply: isQuota ? AI_ASSISTANT_QUOTA_HINGLISH_MESSAGE : '',
             model: null,
@@ -3767,16 +3847,8 @@ RULES:
     }
 
     try {
-      const discovered = await resolveAvailableFlashModerationModels(ai);
-      const orderedCandidates = filterHealthyCandidateModels([
-        ...(requestedPreferredModel ? [requestedPreferredModel] : []),
-        ...AI_ASSISTANT_PREFERRED_MODELS,
-        ...HADITH_PREFERRED_TRANSLATE_MODELS,
-        ...discovered,
-      ]);
-      const candidateModels = Array.from(new Set(orderedCandidates)).slice(
-        0,
-        Math.max(MAX_MODERATION_MODELS_PER_REQUEST, 5)
+      const candidateModels = Array.from(
+        new Set(filterHealthyCandidateModels([...AI_ASSISTANT_PREFERRED_MODELS]))
       );
 
       if (candidateModels.length === 0) {
@@ -3898,8 +3970,11 @@ HELPFULNESS RULES:
         null;
       let usedModel: string | null = null;
       let lastModelErr: unknown = null;
+      let sawQuotaError = false;
+      let addedPreferredFallback = false;
 
-      for (const modelId of candidateModels) {
+      for (let i = 0; i < candidateModels.length; i += 1) {
+        const modelId = candidateModels[i];
         const modelController = new AbortController();
         const modelTimer = setTimeout(
           () =>
@@ -3926,17 +4001,28 @@ HELPFULNESS RULES:
         } catch (modelErr) {
           if (isQuotaExhaustedError(modelErr)) {
             lastModelErr = modelErr;
+            sawQuotaError = true;
             quotaCooldownUntilByModel.set(
               modelId,
               Date.now() + parseRetryDelayMs(modelErr)
             );
-            break;
+            continue;
           }
           if (isRetryableModelFallbackError(modelErr)) {
             lastModelErr = modelErr;
             if (isModelNotFoundError(modelErr)) {
               permanentlyUnavailableModels.add(modelId.toLowerCase());
               cachedFlashModels = null;
+              if (
+                !addedPreferredFallback &&
+                requestedPreferredModel &&
+                !candidateModels.includes(requestedPreferredModel)
+              ) {
+                addedPreferredFallback = true;
+                candidateModels.push(
+                  ...filterHealthyCandidateModels([requestedPreferredModel])
+                );
+              }
             }
             continue;
           }
@@ -3948,7 +4034,7 @@ HELPFULNESS RULES:
 
       if (!response) {
         const reason =
-          lastModelErr && isQuotaExhaustedError(lastModelErr)
+          sawQuotaError || (lastModelErr && isQuotaExhaustedError(lastModelErr))
             ? 'quota_exhausted'
             : 'model_unavailable';
         res.json({
