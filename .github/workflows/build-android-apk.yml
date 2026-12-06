@@ -422,6 +422,7 @@ jobs:
           fi
           export SUPABASE_ACCESS_TOKEN="${TOKEN}"
           supabase functions deploy ai-assistant \
-            --project-ref "${PROJECT_REF}" \
-            --no-verify-jwt
+            --remote="${PROJECT_REF}" \
+            --no-verify-jwt \
+            --yes
 
