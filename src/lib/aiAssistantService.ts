@@ -667,6 +667,7 @@ type AiTransportAttemptResult =
     };
 
 const AI_EDGE_FN_NAME = 'ai-assistant';
+export const PREFERRED_GEMINI_MODEL = 'gemini-3.8-flash';
 const AI_EDGE_NOT_FOUND_COOLDOWN_MS = 60_000;
 let aiEdgeUnavailableUntilMs = 0;
 
@@ -681,6 +682,23 @@ function isRawNetworkErrorMessage(msg: string): boolean {
   return /failed to fetch|load failed|networkerror|network request failed|unable to send a request to the edge function/i.test(
     msg
   );
+}
+
+export function isDeprecatedModelErrorMessage(msg?: string | null): boolean {
+  if (!msg) return false;
+  return /no longer available|please update your code to use models\/|deprecated model|models\/gemini-[a-z0-9._-]+.*(?:not found|not supported|deprecated|unavailable)|is not supported for generatecontent/i.test(
+    msg
+  );
+}
+
+export function extractSuggestedGeminiModel(msg?: string | null): string | null {
+  if (!msg) return null;
+  const match =
+    /use\s+(?:models\/)?(gemini-[a-zA-Z0-9][a-zA-Z0-9._-]{1,60})/i.exec(msg);
+  if (!match) return null;
+  const candidate = match[1].replace(/[.,;:!?)'"]+$/, '');
+  if (/^gemini-(?:1\.|2\.0|pro$)/i.test(candidate)) return null;
+  return candidate;
 }
 
 async function callHostedAiAssistantApi(params: {
@@ -747,7 +765,7 @@ async function callHostedAiAssistantApi(params: {
           error: json.error || 'AI service API key is not configured on the server.',
         };
       }
-      if (resp.status === 404) {
+      if (resp.status === 404 && !isDeprecatedModelErrorMessage(json.error)) {
         return {
           ok: false,
           kind: 'not_deployed',
@@ -876,6 +894,20 @@ async function callSupabaseAiAssistantEdgeFunction(params: {
           error: serverMsg || 'Session expired. Please sign in again.',
         };
       }
+      const isDeprecatedModelErr =
+        fallbackReason === 'model_deprecated' ||
+        isDeprecatedModelErrorMessage(combinedMsg);
+      if (isDeprecatedModelErr) {
+        return {
+          ok: false,
+          kind: 'http',
+          status: status || 400,
+          error:
+            serverMsg ||
+            combinedMsg ||
+            `Model unavailable. Retry with ${PREFERRED_GEMINI_MODEL}.`,
+        };
+      }
       if (
         status === 404 ||
         /requested function was not found|function not found|\b404\b/i.test(
@@ -947,7 +979,11 @@ async function callSupabaseAiAssistantEdgeFunction(params: {
     const data = (raced.data || {}) as Partial<SendAiAssistantResult> & {
       error?: string;
     };
-    if (data.error && !data.reply) {
+    if (
+      (data.error && !data.reply) ||
+      (typeof data.reply === 'string' &&
+        isDeprecatedModelErrorMessage(data.reply))
+    ) {
       return {
         ok: false,
         kind:
@@ -956,7 +992,7 @@ async function callSupabaseAiAssistantEdgeFunction(params: {
             : data.fallbackReason === 'quota_exhausted'
               ? 'quota'
               : 'http',
-        error: data.error,
+        error: data.error || data.reply || 'AI model unavailable.',
       };
     }
 
@@ -978,6 +1014,38 @@ async function callSupabaseAiAssistantEdgeFunction(params: {
   }
 }
 
+async function invokeEdgeWithModelHintFallback(params: {
+  accessToken: string;
+  body: Record<string, unknown>;
+  timeoutMs: number;
+  signal?: AbortSignal;
+  bypassCooldown?: boolean;
+}): Promise<AiTransportAttemptResult> {
+  const firstRes = await callSupabaseAiAssistantEdgeFunction(params);
+  if (firstRes.ok || !isDeprecatedModelErrorMessage(firstRes.error)) {
+    return firstRes;
+  }
+  const suggestedModel =
+    extractSuggestedGeminiModel(firstRes.error) || PREFERRED_GEMINI_MODEL;
+  const currentHint =
+    typeof params.body.preferredModel === 'string'
+      ? params.body.preferredModel
+      : '';
+  const nextModelHint =
+    suggestedModel && suggestedModel !== currentHint
+      ? suggestedModel
+      : PREFERRED_GEMINI_MODEL;
+  return callSupabaseAiAssistantEdgeFunction({
+    ...params,
+    bypassCooldown: true,
+    body: {
+      ...params.body,
+      preferredModel: nextModelHint,
+      model: nextModelHint,
+    },
+  });
+}
+
 async function dispatchAiAssistantPayload(params: {
   accessToken: string;
   body: Record<string, unknown>;
@@ -986,11 +1054,19 @@ async function dispatchAiAssistantPayload(params: {
 }): Promise<AiTransportAttemptResult> {
   const hostedUrl = buildBackendApiUrl('/api/ai-assistant');
   const isNative = isNativeCapacitorPlatform();
+  const bodyWithPreferredModel: Record<string, unknown> = {
+    preferredModel: PREFERRED_GEMINI_MODEL,
+    ...params.body,
+  };
+  const enrichedParams = {
+    ...params,
+    body: bodyWithPreferredModel,
+  };
 
   if (isNative) {
     // Native Android APK: call Supabase Edge Function directly first (zero localhost dependency)
-    const edgeRes = await callSupabaseAiAssistantEdgeFunction({
-      ...params,
+    const edgeRes = await invokeEdgeWithModelHintFallback({
+      ...enrichedParams,
       // Always try again if no hosted fallback is configured
       bypassCooldown: !hostedUrl,
     });
@@ -1002,7 +1078,7 @@ async function dispatchAiAssistantPayload(params: {
     if (hostedUrl) {
       const apiRes = await callHostedAiAssistantApi({
         url: hostedUrl,
-        ...params,
+        ...enrichedParams,
       });
       if (apiRes.ok) {
         return apiRes;
@@ -1018,10 +1094,22 @@ async function dispatchAiAssistantPayload(params: {
 
   // Web / PWA: try Express /api/ai-assistant first, fall back to Supabase Edge Function if unreachable
   if (hostedUrl) {
-    const apiRes = await callHostedAiAssistantApi({
+    let apiRes = await callHostedAiAssistantApi({
       url: hostedUrl,
-      ...params,
+      ...enrichedParams,
     });
+    if (!apiRes.ok && isDeprecatedModelErrorMessage(apiRes.error)) {
+      const nextHint =
+        extractSuggestedGeminiModel(apiRes.error) || PREFERRED_GEMINI_MODEL;
+      apiRes = await callHostedAiAssistantApi({
+        url: hostedUrl,
+        ...enrichedParams,
+        body: {
+          ...bodyWithPreferredModel,
+          preferredModel: nextHint,
+        },
+      });
+    }
     if (apiRes.ok || apiRes.kind === 'auth') {
       return apiRes;
     }
@@ -1029,9 +1117,10 @@ async function dispatchAiAssistantPayload(params: {
       apiRes.kind === 'network' ||
       apiRes.kind === 'not_deployed' ||
       apiRes.kind === 'missing_key' ||
+      isDeprecatedModelErrorMessage(apiRes.error) ||
       (apiRes.status && apiRes.status >= 500)
     ) {
-      const edgeRes = await callSupabaseAiAssistantEdgeFunction(params);
+      const edgeRes = await invokeEdgeWithModelHintFallback(enrichedParams);
       if (edgeRes.ok) {
         return edgeRes;
       }
@@ -1040,8 +1129,8 @@ async function dispatchAiAssistantPayload(params: {
     return apiRes;
   }
 
-  return callSupabaseAiAssistantEdgeFunction({
-    ...params,
+  return invokeEdgeWithModelHintFallback({
+    ...enrichedParams,
     bypassCooldown: true,
   });
 }
@@ -1066,6 +1155,9 @@ function buildFriendlyAiUnavailableError(
   }
   if (attempt.kind === 'network') {
     return 'AI service se abhi connect nahi ho paaya. Internet check karein ya thodi der baad dubara koshish karein.';
+  }
+  if (isDeprecatedModelErrorMessage(attempt.error)) {
+    return `Live AI Edge Function mein purana model deployed hai. Admin ko updated "ai-assistant" function (${PREFERRED_GEMINI_MODEL}) redeploy karni hogi.`;
   }
   return attempt.error && !isRawNetworkErrorMessage(attempt.error)
     ? attempt.error
@@ -1217,6 +1309,7 @@ export async function sendAiAssistantMessage(params: {
   const requestBody: Record<string, unknown> = {
     mode: params.mode,
     message: params.message,
+    preferredModel: PREFERRED_GEMINI_MODEL,
     history: compactHistory,
     contextSnippets:
       params.mode === 'deen' ? params.contextSnippets || [] : [],
@@ -1348,6 +1441,7 @@ export async function translateAiReplyToHindiDevanagari(params: {
     body: {
       action: 'translate_hi',
       textToTranslate: cleanText,
+      preferredModel: PREFERRED_GEMINI_MODEL,
     },
     timeoutMs: 25_000,
     signal: params.signal,

@@ -14,10 +14,21 @@ const MAX_TRANSLATE_LENGTH = 4_000;
 
 const ALLOWED_SCAN_MIMES = new Set(['image/jpeg', 'image/png', 'image/webp']);
 
-const CANDIDATE_MODELS = [
-  'gemini-2.5-flash',
-  'gemini-2.5-flash-lite',
+const PRIMARY_CANDIDATE_MODELS = [
+  'gemini-3.8-flash',
+  'gemini-3.8-flash-lite',
+  'gemini-3.8-pro',
 ] as const;
+
+const MODEL_DISCOVERY_TIMEOUT_MS = 6_000;
+const MODEL_DISCOVERY_CACHE_TTL_MS = 15 * 60 * 1000;
+const MAX_MODELS_TO_TRY = 8;
+
+const DISALLOWED_MODEL_PATTERN =
+  /^gemini-(?:1\.|2\.0|pro$)|tts|image|live|transcribe|embedding|audio|robotics|computer-use|deep-research|customtools|nano-banana|omni|^veo|^lyria|^genie|^aqa|^text-|^learnlm|decision/i;
+
+let cachedDiscoveredModels: string[] | null = null;
+let cachedDiscoveredAtMs = 0;
 
 declare const Deno: {
   env: { get(key: string): string | undefined };
@@ -36,6 +47,8 @@ interface AiAssistantRequestBody {
   mode?: 'deen' | 'general';
   message?: string;
   textToTranslate?: string;
+  preferredModel?: string;
+  model?: string;
   history?: Array<{ role?: string; content?: string }>;
   contextSnippets?: ContextSnippetPayload[];
   imageBase64?: string;
@@ -151,8 +164,102 @@ async function verifyCallerJwt(
   }
 }
 
+function sanitizeModelId(raw?: string | null): string | null {
+  if (typeof raw !== 'string') return null;
+  const cleaned = raw.trim().replace(/^models\//i, '').trim();
+  if (!cleaned || cleaned.length > 64) return null;
+  if (!/^[a-zA-Z0-9][a-zA-Z0-9._-]*$/.test(cleaned)) return null;
+  if (!/^gemini-/i.test(cleaned)) return null;
+  if (DISALLOWED_MODEL_PATTERN.test(cleaned)) return null;
+  return cleaned;
+}
+
+function extractSuggestedReplacementModel(errorMsg?: string | null): string | null {
+  if (!errorMsg) return null;
+  const match =
+    /use\s+(?:models\/)?(gemini-[a-zA-Z0-9][a-zA-Z0-9._-]{1,60})/i.exec(errorMsg);
+  return match ? sanitizeModelId(match[1]) : null;
+}
+
+function scoreDiscoveredModel(modelId: string): number {
+  const id = modelId.toLowerCase();
+  let score = 0;
+  const verMatch = /^gemini-(\d+)(?:\.(\d+))?/.exec(id);
+  if (verMatch) {
+    const major = Number(verMatch[1]) || 0;
+    const minor = Number(verMatch[2]) || 0;
+    score += major * 1000 + minor * 50;
+  }
+  if (id.includes('flash') && !id.includes('lite')) score += 40;
+  else if (id.includes('hydrogen')) score += 38;
+  else if (id.includes('flash-lite') || id.includes('lite')) score += 30;
+  else if (id.includes('pro') || id.includes('neon')) score += 20;
+  if (id.includes('preview') || id.includes('exp')) score -= 10;
+  return score;
+}
+
+async function discoverActiveGenerateContentModels(
+  apiKey: string,
+  forceRefresh = false
+): Promise<string[]> {
+  const now = Date.now();
+  if (
+    !forceRefresh &&
+    cachedDiscoveredModels &&
+    cachedDiscoveredModels.length > 0 &&
+    now - cachedDiscoveredAtMs < MODEL_DISCOVERY_CACHE_TTL_MS
+  ) {
+    return cachedDiscoveredModels;
+  }
+
+  const trimmedKey = apiKey.trim();
+  if (!trimmedKey) return [];
+
+  try {
+    const resp = await fetch(
+      'https://generativelanguage.googleapis.com/v1beta/models?pageSize=100',
+      {
+        method: 'GET',
+        headers: {
+          'x-goog-api-key': trimmedKey,
+          'User-Agent': 'aistudio-build',
+        },
+        signal: AbortSignal.timeout(MODEL_DISCOVERY_TIMEOUT_MS),
+      }
+    );
+    if (!resp.ok) return cachedDiscoveredModels || [];
+    const json = (await resp.json().catch(() => null)) as {
+      models?: Array<{
+        name?: string;
+        supportedGenerationMethods?: string[];
+      }>;
+    } | null;
+
+    const active = (Array.isArray(json?.models) ? json.models : [])
+      .filter(
+        (m) =>
+          Array.isArray(m.supportedGenerationMethods) &&
+          m.supportedGenerationMethods.includes('generateContent')
+      )
+      .map((m) => sanitizeModelId(m.name))
+      .filter((id): id is string => Boolean(id));
+
+    const uniqueSorted = Array.from(new Set(active)).sort(
+      (a, b) => scoreDiscoveredModel(b) - scoreDiscoveredModel(a)
+    );
+    if (uniqueSorted.length > 0) {
+      cachedDiscoveredModels = uniqueSorted;
+      cachedDiscoveredAtMs = now;
+    }
+    return uniqueSorted;
+  } catch {
+    return cachedDiscoveredModels || [];
+  }
+}
+
 async function callGeminiWithFallback(params: {
   apiKey: string;
+  preferredModel?: string | null;
   systemInstruction: string;
   contents: Array<{
     role: 'user' | 'model';
@@ -162,22 +269,71 @@ async function callGeminiWithFallback(params: {
   }>;
 }): Promise<
   | { ok: true; text: string; model: string }
-  | { ok: false; status: number; quotaHit: boolean; error: string }
+  | {
+      ok: false;
+      status: number;
+      quotaHit: boolean;
+      deprecatedHit: boolean;
+      error: string;
+    }
 > {
+  const trimmedKey = params.apiKey.trim();
   let lastStatus = 502;
   let lastError = 'No Gemini model responded.';
   let quotaHit = false;
+  let deprecatedHit = false;
 
-  for (const modelId of CANDIDATE_MODELS) {
+  const queue: string[] = [];
+  const seen = new Set<string>();
+  const enqueue = (raw?: string | null, front = false) => {
+    const id = sanitizeModelId(raw);
+    if (!id) return;
+    const key = id.toLowerCase();
+    if (seen.has(key)) return;
+    seen.add(key);
+    if (front) {
+      queue.unshift(id);
+    } else {
+      queue.push(id);
+    }
+  };
+
+  enqueue(params.preferredModel);
+  for (const m of PRIMARY_CANDIDATE_MODELS) {
+    enqueue(m);
+  }
+
+  let attemptedDiscovery = false;
+  let attempts = 0;
+
+  while (attempts < MAX_MODELS_TO_TRY) {
+    if (queue.length === 0) {
+      if (attemptedDiscovery) break;
+      attemptedDiscovery = true;
+      const discovered = await discoverActiveGenerateContentModels(
+        trimmedKey,
+        deprecatedHit
+      );
+      for (const m of discovered) {
+        enqueue(m);
+      }
+      if (queue.length === 0) break;
+    }
+
+    const modelId = queue.shift()!;
+    attempts += 1;
+
+    const isGemini4 = /^gemini-4-/i.test(modelId);
+    const generationConfig: Record<string, unknown> = isGemini4
+      ? { maxOutputTokens: 4096 }
+      : { temperature: 0.4, maxOutputTokens: 3072 };
+
     const payload: Record<string, unknown> = {
       systemInstruction: {
         parts: [{ text: params.systemInstruction }],
       },
       contents: params.contents,
-      generationConfig: {
-        temperature: 0.4,
-        maxOutputTokens: 2048,
-      },
+      generationConfig,
     };
 
     try {
@@ -189,7 +345,7 @@ async function callGeminiWithFallback(params: {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
-            'x-goog-api-key': params.apiKey,
+            'x-goog-api-key': trimmedKey,
             'User-Agent': 'aistudio-build',
           },
           body: JSON.stringify(payload),
@@ -215,6 +371,19 @@ async function callGeminiWithFallback(params: {
 
       lastStatus = resp.status;
       lastError = parsed?.error?.message || `Gemini HTTP ${resp.status}`;
+
+      if (
+        /no longer available|deprecated|not found|not supported for generatecontent/i.test(
+          lastError
+        )
+      ) {
+        deprecatedHit = true;
+        const suggested = extractSuggestedReplacementModel(lastError);
+        if (suggested) {
+          enqueue(suggested, true);
+        }
+      }
+
       if (resp.status === 429) {
         quotaHit = true;
         continue;
@@ -235,7 +404,13 @@ async function callGeminiWithFallback(params: {
     }
   }
 
-  return { ok: false, status: lastStatus, quotaHit, error: lastError };
+  return {
+    ok: false,
+    status: lastStatus,
+    quotaHit,
+    deprecatedHit,
+    error: lastError,
+  };
 }
 
 Deno.serve(async (req: Request): Promise<Response> => {
@@ -281,6 +456,13 @@ Deno.serve(async (req: Request): Promise<Response> => {
       body.action === 'translate_hi' ? 'translate_hi' : 'chat';
     const mode: 'deen' | 'general' =
       body.mode === 'general' ? 'general' : 'deen';
+    const preferredModel = sanitizeModelId(
+      typeof body.preferredModel === 'string'
+        ? body.preferredModel
+        : typeof body.model === 'string'
+          ? body.model
+          : null
+    );
 
     // Action 1: Hindi Devanagari translation of an existing AI reply
     if (action === 'translate_hi') {
@@ -305,6 +487,7 @@ RULES:
 
       const result = await callGeminiWithFallback({
         apiKey: geminiApiKey,
+        preferredModel,
         systemInstruction: translateInstruction,
         contents: [{ role: 'user', parts: [{ text: textToTranslate }] }],
       });
@@ -430,9 +613,10 @@ RULES:
 
     const sameScriptInstruction = `STRICT LANGUAGE & SCRIPT MIRRORING RULE (HIGHEST PRIORITY):
 - You MUST mirror the exact language AND exact writing script of the user's latest message:
-  1. If the user writes in Romanized Hindi / Hinglish (using Latin letters, e.g., "Jummah ki namaz mein kitni rakat hoti hai?"), reply 100% in natural Romanized Hindi (Latin script) — NEVER switch to Hindi Devanagari script unless the user explicitly asks for Devanagari. (Even if local context snippets contain Devanagari or English, express them in natural Romanized Hindi.)
+  1. If the user writes in Romanized Hindi / Hinglish (using Latin letters, e.g., "Jummah ki namaz mein kitni rakat hoti hai?"), reply 100% in natural Romanized Hindi (Latin script) — NEVER switch to Hindi Devanagari or Urdu script unless the user explicitly asks for it. (Even if local context snippets contain Devanagari or English, express them in natural Romanized Hindi.)
   2. If the user writes in Hindi Devanagari script (e.g., "जुम्मा की नमाज़ में कितनी रकअत होती है?"), reply 100% in clean Hindi Devanagari script.
-  3. If the user writes in English, reply 100% in natural Indian English.`;
+  3. If the user writes in Urdu script (اردو، e.g., "جمعہ کی نماز میں کتنی رکعت ہوتی ہیں؟"), reply 100% in clean, natural, polite Urdu (اردو) script.
+  4. If the user writes in English, reply 100% in natural Indian English.`;
 
     const lensInstruction =
       inlineScanImage || safeQrTexts.length > 0
@@ -533,6 +717,7 @@ ${generalMedicalReassuranceRules}`;
 
     const result = await callGeminiWithFallback({
       apiKey: geminiApiKey,
+      preferredModel,
       systemInstruction,
       contents,
     });
@@ -551,7 +736,9 @@ ${generalMedicalReassuranceRules}`;
             : 'AI service abhi respond nahi kar pa rahi hai. Kripya thodi der baad dubara koshish karein.',
           fallbackReason: result.quotaHit
             ? 'quota_exhausted'
-            : 'model_unavailable',
+            : result.deprecatedHit
+              ? 'model_deprecated'
+              : 'model_unavailable',
         }
       );
     }

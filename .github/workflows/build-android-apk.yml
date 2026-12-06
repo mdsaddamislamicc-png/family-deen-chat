@@ -394,3 +394,34 @@ jobs:
               --latest
           fi
           rm -f "$NOTES_FILE"
+
+  deploy-ai-assistant:
+    name: Deploy Supabase AI Edge Function
+    runs-on: ubuntu-latest
+    env:
+      SUPABASE_ACCESS_TOKEN: ${{ secrets.SUPABASE_ACCESS_TOKEN }}
+      SUPABASE_PROJECT_REF: ${{ secrets.SUPABASE_PROJECT_REF || 'phwjkqscarbeykadtsyj' }}
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Set up Supabase CLI
+        uses: supabase/setup-cli@v1
+        with:
+          version: latest
+
+      - name: Deploy ai-assistant Edge Function
+        run: |
+          set -euo pipefail
+          TOKEN="$(printf '%s' "${SUPABASE_ACCESS_TOKEN:-}" | tr -d '[:space:]')"
+          PROJECT_REF="$(printf '%s' "${SUPABASE_PROJECT_REF:-}" | tr -d '[:space:]')"
+          if [ -z "${TOKEN}" ]; then
+            echo "SUPABASE_ACCESS_TOKEN secret is not set — skipping ai-assistant Edge Function deploy."
+            exit 0
+          fi
+          export SUPABASE_ACCESS_TOKEN="${TOKEN}"
+          supabase functions deploy ai-assistant \
+            --project-ref "${PROJECT_REF}" \
+            --no-verify-jwt
+

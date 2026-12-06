@@ -3410,6 +3410,8 @@ Return valid JSON only.`,
     mode?: 'deen' | 'general';
     message?: string;
     textToTranslate?: string;
+    preferredModel?: string;
+    model?: string;
     history?: AiAssistantHistoryTurnPayload[];
     contextSnippets?: AiAssistantContextSnippetPayload[];
     imageBase64?: string;
@@ -3418,6 +3420,27 @@ Return valid JSON only.`,
   }
 
   const AI_ASSISTANT_TIMEOUT_MS = 20_000;
+  const AI_ASSISTANT_PREFERRED_MODELS = [
+    'gemini-3.8-flash',
+    'gemini-3.8-flash-lite',
+    'gemini-3.8-pro',
+    'gemini-4-hydrogen',
+    'gemini-3.1-flash-lite',
+  ] as const;
+  const sanitizeAiAssistantPreferredModel = (raw?: string): string | null => {
+    if (typeof raw !== 'string') return null;
+    const cleaned = raw.trim().replace(/^models\//i, '').trim();
+    if (!cleaned || cleaned.length > 64) return null;
+    if (!/^gemini-[a-zA-Z0-9._-]+$/.test(cleaned)) return null;
+    if (
+      /^gemini-(?:1\.|2\.0|pro$)|tts|image|live|transcribe|embedding|audio|robotics|computer-use|deep-research|customtools/i.test(
+        cleaned
+      )
+    ) {
+      return null;
+    }
+    return cleaned;
+  };
 
   const buildAiAssistantFallbackReply = (
     mode: 'deen' | 'general',
@@ -3445,6 +3468,9 @@ Return valid JSON only.`,
       body.action === 'translate_hi' ? 'translate_hi' : 'chat';
     const mode: 'deen' | 'general' =
       body.mode === 'general' ? 'general' : 'deen';
+    const requestedPreferredModel = sanitizeAiAssistantPreferredModel(
+      body.preferredModel || body.model
+    );
 
     if (action === 'translate_hi') {
       const textToTranslate =
@@ -3471,12 +3497,14 @@ Return valid JSON only.`,
       try {
         const discovered = await resolveAvailableFlashModerationModels(ai);
         const orderedCandidates = filterHealthyCandidateModels([
+          ...(requestedPreferredModel ? [requestedPreferredModel] : []),
+          ...AI_ASSISTANT_PREFERRED_MODELS,
           ...HADITH_PREFERRED_TRANSLATE_MODELS,
           ...discovered,
         ]);
         const candidateModels = Array.from(new Set(orderedCandidates)).slice(
           0,
-          MAX_MODERATION_MODELS_PER_REQUEST
+          Math.max(MAX_MODERATION_MODELS_PER_REQUEST, 5)
         );
 
         if (candidateModels.length === 0) {
@@ -3705,16 +3733,15 @@ RULES:
 
     try {
       const discovered = await resolveAvailableFlashModerationModels(ai);
-      const basePreferred = inlineScanImage
-        ? [...SOS_PREFERRED_TRIAGE_MODELS, ...HADITH_PREFERRED_TRANSLATE_MODELS]
-        : HADITH_PREFERRED_TRANSLATE_MODELS;
       const orderedCandidates = filterHealthyCandidateModels([
-        ...basePreferred,
+        ...(requestedPreferredModel ? [requestedPreferredModel] : []),
+        ...AI_ASSISTANT_PREFERRED_MODELS,
+        ...HADITH_PREFERRED_TRANSLATE_MODELS,
         ...discovered,
       ]);
       const candidateModels = Array.from(new Set(orderedCandidates)).slice(
         0,
-        MAX_MODERATION_MODELS_PER_REQUEST
+        Math.max(MAX_MODERATION_MODELS_PER_REQUEST, 5)
       );
 
       if (candidateModels.length === 0) {
@@ -3729,9 +3756,10 @@ RULES:
 
       const sameScriptInstruction = `STRICT LANGUAGE & SCRIPT MIRRORING RULE (HIGHEST PRIORITY):
 - You MUST mirror the exact language AND exact writing script of the user's latest message:
-  1. If the user writes in Romanized Hindi / Hinglish (using Latin letters, e.g., "Jummah ki namaz mein kitni rakat hoti hai?"), reply 100% in natural Romanized Hindi (Latin script) — NEVER switch to Hindi Devanagari script unless the user explicitly asks for Devanagari. (Even if local context snippets contain Devanagari or English, express them in natural Romanized Hindi.)
+  1. If the user writes in Romanized Hindi / Hinglish (using Latin letters, e.g., "Jummah ki namaz mein kitni rakat hoti hai?"), reply 100% in natural Romanized Hindi (Latin script) — NEVER switch to Hindi Devanagari or Urdu script unless the user explicitly asks for it. (Even if local context snippets contain Devanagari or English, express them in natural Romanized Hindi.)
   2. If the user writes in Hindi Devanagari script (e.g., "जुम्मा की नमाज़ में कितनी रकअत होती है?"), reply 100% in clean Hindi Devanagari script.
-  3. If the user writes in English, reply 100% in natural Indian English.`;
+  3. If the user writes in Urdu script (اردو، e.g., "جمعہ کی نماز میں کتنی رکعت ہوتی ہیں؟"), reply 100% in clean, natural, polite Urdu (اردو) script.
+  4. If the user writes in English, reply 100% in natural Indian English.`;
 
       const lensInstruction =
         inlineScanImage || safeQrTexts.length > 0
