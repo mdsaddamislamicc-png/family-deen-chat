@@ -18,7 +18,12 @@ import {
   ProphetStory,
   QASAS_UL_AMBIYA_STORIES,
 } from '../data/qasasUlAmbiya';
-import { useBackHandler } from '../lib/backNavigation';
+import {
+  popNavStep,
+  pushUniqueNavStep,
+  resolveReaderDrawerBackAction,
+  useBackHandler,
+} from '../lib/backNavigation';
 import {
   isNativeTtsAvailable,
   setNativeBackgroundSession,
@@ -388,19 +393,58 @@ export const QasasUlAmbiyaModal: React.FC<QasasUlAmbiyaModalProps> = ({
     }
   }, [isOpen, speechSupported]);
 
-  useBackHandler(
-    isOpen && mobileDrawerOpen,
-    () => setMobileDrawerOpen(false),
-    32
-  );
-  useBackHandler(
-    isOpen && !mobileDrawerOpen,
-    () => {
-      stopNarration();
-      onClose();
-    },
-    28
-  );
+  const mobileDrawerOpenRef = useRef(mobileDrawerOpen);
+  mobileDrawerOpenRef.current = mobileDrawerOpen;
+  const storyHistoryRef = useRef<string[]>([]);
+  const canStepBackToStoryListRef = useRef(false);
+  const closeOnDrawerBackRef = useRef(false);
+
+  const handleCloseModal = useCallback(() => {
+    stopNarration();
+    storyHistoryRef.current = [];
+    canStepBackToStoryListRef.current = false;
+    closeOnDrawerBackRef.current = false;
+    setMobileDrawerOpen(false);
+    onClose();
+  }, [onClose, stopNarration]);
+
+  const handleStepBack = useCallback(() => {
+    const action = resolveReaderDrawerBackAction({
+      drawerOpen: mobileDrawerOpenRef.current,
+      canStepBackToList: canStepBackToStoryListRef.current,
+      closeOnDrawerBack: closeOnDrawerBackRef.current,
+      historyLength: storyHistoryRef.current.length,
+    });
+
+    if (action === 'close_drawer') {
+      closeOnDrawerBackRef.current = false;
+      setMobileDrawerOpen(false);
+      return;
+    }
+    if (action === 'open_list') {
+      canStepBackToStoryListRef.current = false;
+      closeOnDrawerBackRef.current = true;
+      setMobileDrawerOpen(true);
+      return;
+    }
+    if (action === 'pop_history') {
+      const { popped, next } = popNavStep(storyHistoryRef.current);
+      storyHistoryRef.current = next;
+      if (popped && popped !== selectedStoryId) {
+        stopNarration();
+        resumeTargetRef.current = { storyId: popped, segmentIdx: 0 };
+        setSelectedStoryId(popped);
+        if (contentScrollRef.current) {
+          contentScrollRef.current.scrollTop = 0;
+        }
+        return;
+      }
+    }
+    handleCloseModal();
+  }, [handleCloseModal, selectedStoryId, stopNarration]);
+
+  useBackHandler(isOpen && mobileDrawerOpen, handleStepBack, 32);
+  useBackHandler(isOpen && !mobileDrawerOpen, handleStepBack, 28);
 
   const filteredStories = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
@@ -697,6 +741,16 @@ export const QasasUlAmbiyaModal: React.FC<QasasUlAmbiyaModalProps> = ({
   };
 
   const handleSelectStory = useCallback((storyId: string) => {
+    const cameFromDrawer = mobileDrawerOpenRef.current;
+    if (cameFromDrawer) {
+      canStepBackToStoryListRef.current = true;
+      closeOnDrawerBackRef.current = false;
+    } else if (storyId !== selectedStoryId) {
+      storyHistoryRef.current = pushUniqueNavStep(
+        storyHistoryRef.current,
+        selectedStoryId
+      );
+    }
     stopNarration();
     resumeTargetRef.current = { storyId, segmentIdx: 0 };
     setSelectedStoryId(storyId);
@@ -704,7 +758,7 @@ export const QasasUlAmbiyaModal: React.FC<QasasUlAmbiyaModalProps> = ({
     if (contentScrollRef.current) {
       contentScrollRef.current.scrollTop = 0;
     }
-  }, [stopNarration]);
+  }, [selectedStoryId, stopNarration]);
 
   const handleMediaStepSection = useCallback(
     (direction: -1 | 1) => {
@@ -1093,11 +1147,8 @@ export const QasasUlAmbiyaModal: React.FC<QasasUlAmbiyaModalProps> = ({
           <div className="flex items-center gap-2 min-w-0">
             <button
               type="button"
-              onClick={() => {
-                stopNarration();
-                onClose();
-              }}
-              aria-label="Back to chat"
+              onClick={handleStepBack}
+              aria-label="Back from Qasas-ul-Ambiya"
               className="min-h-[40px] min-w-[40px] flex items-center justify-center rounded-xl hover:bg-white/10 transition-colors shrink-0"
             >
               <ArrowLeft className="w-5 h-5" />
@@ -1105,7 +1156,10 @@ export const QasasUlAmbiyaModal: React.FC<QasasUlAmbiyaModalProps> = ({
 
             <button
               type="button"
-              onClick={() => setMobileDrawerOpen((v) => !v)}
+              onClick={() => {
+                closeOnDrawerBackRef.current = false;
+                setMobileDrawerOpen((v) => !v);
+              }}
               aria-label="Open Prophet stories index"
               className="lg:hidden min-h-[40px] px-2.5 rounded-xl bg-[#14532D] text-[#E6C675] hover:bg-[#166534] text-xs font-semibold flex items-center gap-1.5 shrink-0"
             >
@@ -1329,7 +1383,13 @@ export const QasasUlAmbiyaModal: React.FC<QasasUlAmbiyaModalProps> = ({
                   </span>
                   <button
                     type="button"
-                    onClick={() => setMobileDrawerOpen(false)}
+                    onClick={() => {
+                      if (closeOnDrawerBackRef.current) {
+                        handleCloseModal();
+                      } else {
+                        setMobileDrawerOpen(false);
+                      }
+                    }}
                     aria-label="Close stories drawer"
                     className="p-1.5 rounded-lg hover:bg-white/10"
                   >
@@ -1343,7 +1403,10 @@ export const QasasUlAmbiyaModal: React.FC<QasasUlAmbiyaModalProps> = ({
               <button
                 type="button"
                 aria-label="Close drawer backdrop"
-                onClick={() => setMobileDrawerOpen(false)}
+                onClick={() => {
+                  closeOnDrawerBackRef.current = false;
+                  setMobileDrawerOpen(false);
+                }}
                 className="flex-1 bg-black/40"
               />
             </div>

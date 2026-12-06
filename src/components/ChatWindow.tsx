@@ -1367,6 +1367,11 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
     () => setDeleteDialogMessages([]),
     30
   );
+  useBackHandler(
+    Boolean(pendingPdf) && !uploadingPdf,
+    () => setPendingPdf(null),
+    26
+  );
   useBackHandler(Boolean(lightboxMessage), () => setLightboxMessage(null), 25);
   useBackHandler(
     Boolean(reactionPickerMsgId || hasSelection),

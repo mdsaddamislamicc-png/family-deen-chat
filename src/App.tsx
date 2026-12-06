@@ -309,10 +309,23 @@ import {
   registerCapacitorAppStateChange,
   registerCapacitorBackButton,
   registerNativeAppUrlOpenListener,
+  showNativeMessageNotification,
+  stopNativeEmergencySiren,
   subscribeNativeAndroidPushEvents,
   subscribeNativeIncomingCall,
   syncNativeCallWatcherSession,
 } from './lib/capacitorBridge';
+import {
+  clearNativeAuthSessionBackup,
+  isExplicitSignOutActive,
+  markExplicitSignOut,
+  restoreNativeAuthSessionBackup,
+} from './lib/authPersistence';
+import {
+  buildMessageNotificationPreview,
+  buildMessageNotificationTag,
+  claimMessageNotificationId,
+} from './lib/notificationDedup';
 import {
   consumePasswordRecoveryUrl,
   isInlineOtpResetInProgress,
@@ -365,10 +378,35 @@ import { KidsDressUpModal } from './components/KidsDressUpModal';
 import {
   BackLayerEntry,
   BackNavigationProvider,
+  MAX_NAV_STACK_DEPTH,
   dispatchTopBackLayer,
+  popNavStep,
+  pushReturnStep,
+  pushUniqueNavStep,
+  removeNavStep,
 } from './lib/backNavigation';
 
 type HomeTab = 'chats' | 'requests';
+
+type AppModalKey =
+  | 'settings'
+  | 'quran'
+  | 'hadith'
+  | 'qasas'
+  | 'ai_assistant'
+  | 'app_guide'
+  | 'kids_canvas'
+  | 'kids_dressup'
+  | 'theme_picker'
+  | 'safety'
+  | 'super_admin'
+  | 'push_diagnostics'
+  | 'security_vault'
+  | 'security_audit'
+  | 'sos'
+  | 'new_request'
+  | 'safe_checkin'
+  | 'video_verification';
 
 interface VideoTarget {
   requestId?: string | null;
@@ -1744,10 +1782,14 @@ export default function App() {
         await unregisterFcmTokenForUser(uid).catch(() => undefined);
       }
       clearUserLocalCaches(uid);
+      markExplicitSignOut(true);
+      await clearNativeAuthSessionBackup();
       try {
         await supabase.auth.signOut({ scope: 'local' });
       } catch {
         // ignore
+      } finally {
+        markExplicitSignOut(false);
       }
       setSessionUserId(null);
       setCurrentUser(null);
@@ -1844,6 +1886,25 @@ export default function App() {
         schemaMissing: false,
         rlsBlocked: false,
       };
+    }
+
+    if (!session?.user && !isExplicitSignOutActive()) {
+      const recovery = await restoreNativeAuthSessionBackup(supabase.auth);
+      if (recovery.restored) {
+        const refreshed = await supabase.auth.getSession().catch(() => null);
+        session = refreshed?.data?.session ?? null;
+      } else if (
+        currentUserRef.current &&
+        (recovery.offline || !recovery.permanentlyRevoked)
+      ) {
+        // Stay signed in on cached family workspace during offline / transient network drops
+        setInitializing(false);
+        return {
+          profile: currentUserRef.current,
+          schemaMissing: false,
+          rlsBlocked: false,
+        };
+      }
     }
 
     if (!session?.user) {
@@ -2994,9 +3055,34 @@ export default function App() {
         return;
       }
       if (event === 'SIGNED_OUT') {
+        if (!isExplicitSignOutActive() && currentUserRef.current) {
+          // Never auto-logout on transient refresh / network errors — restore from mirrored backup instead.
+          void restoreNativeAuthSessionBackup(supabase.auth).then((res) => {
+            if (res.restored) {
+              void supabase.auth.getSession().then(({ data }) => {
+                if (data.session?.access_token) {
+                  void reconnectSupabaseRealtime({
+                    accessToken: data.session.access_token,
+                    force: true,
+                  });
+                  syncNativeWatcherFromAuthSession(data.session);
+                }
+              });
+            } else if (res.permanentlyRevoked) {
+              markExplicitSignOut(true);
+              void clearNativeAuthSessionBackup().finally(() => {
+                void syncSupabaseRealtimeAuth(null);
+                syncNativeWatcherFromAuthSession(null);
+                void loadAppData().finally(() => markExplicitSignOut(false));
+              });
+            }
+          });
+          return;
+        }
         void syncSupabaseRealtimeAuth(null);
         syncNativeWatcherFromAuthSession(null);
       } else if (event === 'SIGNED_IN' || event === 'TOKEN_REFRESHED') {
+        markExplicitSignOut(false);
         void reconnectSupabaseRealtime({
           accessToken: session?.access_token ?? null,
           force: true,
@@ -3215,12 +3301,84 @@ export default function App() {
             }
 
             if (isCurrentlyOpen) {
+              claimMessageNotificationId(incoming.id);
               void markMessagesReadByIds([incoming.id]);
-            } else if (
-              isIncomingToMe &&
-              resolveMessageStatus(incoming) === 'sent'
-            ) {
-              void markMessagesDelivered([incoming.id]);
+            } else if (isIncomingToMe) {
+              if (resolveMessageStatus(incoming) === 'sent') {
+                void markMessagesDelivered([incoming.id]);
+              }
+              // Fire guaranteed per-message local/native notification for every distinct Photo,
+              // Voice Note, PDF, Video, or Text when minimized/backgrounded or viewing another chat.
+              if (
+                !isDeletedMessage(incoming) &&
+                !isModerationRemovedContent(incoming.content) &&
+                claimMessageNotificationId(incoming.id)
+              ) {
+                const senderProfile = profilesRef.current.find(
+                  (p) => p.id === incoming.sender_id
+                );
+                const senderLabel =
+                  senderProfile?.full_name?.trim() || 'Family Member';
+                const parsedCall = parseCallHistoryContent(incoming.content);
+                if (!parsedCall || parsedCall.outcome === 'missed') {
+                  const previewText = parsedCall
+                    ? `Missed ${parsedCall.callType === 'voice' ? 'voice' : 'video'} call`
+                    : isPdfDocumentMedia(incoming)
+                      ? 'Sent a PDF document'
+                      : isVoiceNoteMedia(incoming)
+                        ? 'Sent a voice note'
+                        : isVideoMedia(incoming)
+                          ? 'Sent a video'
+                          : incoming.media_url
+                            ? 'Sent a photo'
+                            : buildMessageNotificationPreview({
+                                content: incoming.content,
+                              });
+                  if (isNativeAndroidApk()) {
+                    void showNativeMessageNotification({
+                      messageId: incoming.id,
+                      title: senderLabel,
+                      body: previewText,
+                      senderId: incoming.sender_id,
+                      eventType: 'message',
+                    });
+                  } else if (
+                    !isTabVisible &&
+                    typeof Notification !== 'undefined' &&
+                    Notification.permission === 'granted'
+                  ) {
+                    try {
+                      const notifOpts: NotificationOptions & {
+                        renotify?: boolean;
+                      } = {
+                        body: previewText,
+                        icon: '/pwa-192x192.png',
+                        badge: '/notification-badge.png',
+                        tag: buildMessageNotificationTag(
+                          incoming.id,
+                          incoming.sender_id
+                        ),
+                        renotify: true,
+                        silent: false,
+                      };
+                      const webNotif = new Notification(senderLabel, notifOpts);
+                      webNotif.onclick = () => {
+                        try {
+                          window.focus();
+                          webNotif.close();
+                        } catch {
+                          // ignore
+                        }
+                        setActiveChatPeerId(incoming.sender_id);
+                      };
+                    } catch {
+                      // ignore restricted Notification API error
+                    }
+                  } else if (isTabVisible) {
+                    showToast(`${senderLabel}: ${previewText}`);
+                  }
+                }
+              }
             }
 
             // Auto-Reply / Answering Machine smart triggers
@@ -4173,7 +4331,15 @@ export default function App() {
 
     const handleResumeOrReconnect = () => {
       if (disposed) return;
-      void reconnectSupabaseRealtime({ force: true }).then(() => {
+      try {
+        void supabase.auth.startAutoRefresh();
+      } catch {
+        // ignore if unsupported
+      }
+      void restoreNativeAuthSessionBackup(supabase.auth)
+        .catch(() => undefined)
+        .then(() => reconnectSupabaseRealtime({ force: true }))
+        .then(() => {
         if (disposed) return;
         const uid = currentUserRef.current?.id;
         if (uid) {
@@ -6009,9 +6175,15 @@ export default function App() {
 
         if (eventType === 'safe_checkin') {
           void fetchSafeCheckIns();
+          if (data.urgentAlarm === 'true') {
+            playSafeCheckChime('overdue');
+          }
           showToast(`${title}: ${body}`);
           return;
         }
+
+        const pushMessageId =
+          typeof data.messageId === 'string' ? data.messageId.trim() : '';
 
         if (
           eventType !== 'sos_emergency' &&
@@ -6019,7 +6191,16 @@ export default function App() {
           activeChatPeerIdRef.current === senderId &&
           document.visibilityState === 'visible'
         ) {
+          if (pushMessageId) {
+            claimMessageNotificationId(pushMessageId);
+          }
           return;
+        }
+
+        if (eventType === 'message' && pushMessageId) {
+          if (!claimMessageNotificationId(pushMessageId)) {
+            return;
+          }
         }
         showToast(`${title}: ${body}`);
       });
@@ -7572,6 +7753,7 @@ export default function App() {
       stopSosSirenRef.current();
       stopSosSirenRef.current = null;
     }
+    void stopNativeEmergencySiren();
     setIsSosSirenRinging(false);
   }, []);
 
@@ -7607,13 +7789,23 @@ export default function App() {
       }
     }
 
-    const triggerAlertSiren = (stageKey: string) => {
+    const triggerAlertSiren = (stageKey: string, alert?: SosAlertRecord) => {
       if (sosSirenFiredStagesRef.current.has(stageKey)) return;
       sosSirenFiredStagesRef.current.add(stageKey);
       stopActiveSosSiren();
       setIsSosSirenRinging(true);
+      const senderProf = alert
+        ? profilesRef.current.find((p) => p.id === alert.sender_id)
+        : undefined;
+      const alertSenderName =
+        senderProf?.full_name?.trim() || 'Family Member';
       stopSosSirenRef.current = startSosSirenRingtone({
-        maxDurationMs: 45_000,
+        maxDurationMs: 120_000,
+        title: `SOS Emergency: ${alertSenderName}`,
+        body:
+          alert?.emergency_text?.trim() ||
+          'Triggered an emergency SOS alert with live GPS! Tap immediately.',
+        kind: 'sos',
         onAutoStop: () => {
           stopSosSirenRef.current = null;
           setIsSosSirenRinging(false);
@@ -7628,7 +7820,7 @@ export default function App() {
       // Initial ring on arrival (or if opened within 2 hours while still unacknowledged)
       if (!sosSirenFiredStagesRef.current.has(`${alert.id}:initial`)) {
         if (ageMs < 2 * 60 * 60 * 1000) {
-          triggerAlertSiren(`${alert.id}:initial`);
+          triggerAlertSiren(`${alert.id}:initial`, alert);
         } else {
           sosSirenFiredStagesRef.current.add(`${alert.id}:initial`);
         }
@@ -7650,7 +7842,7 @@ export default function App() {
             const tId = window.setTimeout(() => {
               const latest = sosAlertsRef.current.find((a) => a.id === alert.id);
               if (latest && latest.status === 'active' && !latest.acknowledged_by) {
-                triggerAlertSiren(stageKey);
+                triggerAlertSiren(stageKey, latest);
               }
             }, waitMs);
             timers.push(tId);
@@ -8401,6 +8593,16 @@ export default function App() {
     [showToast, stopActiveSosSiren]
   );
 
+  const modalReturnStackRef = useRef<AppModalKey[]>([]);
+  const activeModalOrderRef = useRef<AppModalKey[]>([]);
+  const tabHistoryRef = useRef<HomeTab[]>([]);
+
+  const clearAllNavStacks = useCallback(() => {
+    modalReturnStackRef.current = [];
+    activeModalOrderRef.current = [];
+    tabHistoryRef.current = [];
+  }, []);
+
   // Handlers
   const handleSignOut = async () => {
     const uidToClear = currentUser?.id;
@@ -8416,6 +8618,8 @@ export default function App() {
     } catch {
       // ignore
     }
+    markExplicitSignOut(true);
+    await clearNativeAuthSessionBackup();
     await supabase.auth.signOut({ scope: 'local' });
     setDeviceSecurityLockState({
       locked: false,
@@ -8423,6 +8627,7 @@ export default function App() {
       previousDevice: null,
       videoSubmitted: false,
     });
+    clearAllNavStacks();
     setSafetyModalOpen(false);
     setSafetyEditMode(false);
     setSuperAdminModalOpen(false);
@@ -8454,6 +8659,7 @@ export default function App() {
     setActiveChatPeerId(null);
     setCachedAcceptedChats([]);
     await loadAppData();
+    markExplicitSignOut(false);
   };
 
   const handleDeleteOwnAccount = async (
@@ -8567,6 +8773,8 @@ export default function App() {
       // ignore
     }
 
+    markExplicitSignOut(true);
+    await clearNativeAuthSessionBackup();
     try {
       await supabase.auth.signOut({ scope: 'local' });
     } catch {
@@ -8592,6 +8800,7 @@ export default function App() {
     setVerificationVideos([]);
     setCachedAcceptedChats([]);
     await loadAppData();
+    markExplicitSignOut(false);
     showToast('Your account has been permanently deleted.');
   };
 
@@ -10687,7 +10896,10 @@ export default function App() {
         summary: `${currentUser.full_name} → ${peerName} (${auditKindLabel})`,
       });
 
-      if (!onlineUserIds[activeChatPeerId]) {
+      // Always dispatch high-priority FCM push with exact messageId (never skip based on lingering
+      // online presence when recipient just minimized/locked screen). Recipient deduplicates strictly
+      // by exact message.id and stays quiet if actively viewing this chat in the foreground.
+      {
         const trimmedContent = content.trim();
         const isModeratedPreview =
           Boolean(saved.is_deleted) ||
@@ -10727,6 +10939,7 @@ export default function App() {
           title: currentUser.full_name,
           body: pushPreview,
           eventType: 'message',
+          messageId: saved.id,
         });
       }
     }
@@ -13375,10 +13588,365 @@ export default function App() {
   const activeWallpaperClass = activeTheme.wallpaperClass;
 
   const backLayersRef = useRef<BackLayerEntry[]>([]);
+  const prevModalOpenMapRef = useRef<Record<AppModalKey, boolean> | null>(null);
+  const historyPushedCountRef = useRef<number>(0);
+  const prevNavDepthRef = useRef<number>(0);
   const lastBackExitAttemptAtRef = useRef<number>(0);
+  const lastBackDispatchedAtRef = useRef<number>(0);
+  const lastBackSourceRef = useRef<'native' | 'popstate' | null>(null);
   const allowExitPopRef = useRef<boolean>(false);
   const sentinelArmedWithActivationRef = useRef<boolean>(false);
   const resolveTopmostBackActionRef = useRef<(() => boolean) | null>(null);
+
+  const isVerifiedHomeUnlocked = Boolean(
+    currentUser &&
+      isVerifiedUser &&
+      !isRegularMemberBlocked &&
+      !isNewDeviceLocked
+  );
+
+  const pushHistoryTrapStep = useCallback((forceRootSentinel = false) => {
+    if (typeof window === 'undefined' || !window.history) return;
+    if (allowExitPopRef.current) return;
+    // Never mutate browser history before the user's first gesture (zero startup overhead)
+    if (!forceRootSentinel && !sentinelArmedWithActivationRef.current) {
+      return;
+    }
+    if (!forceRootSentinel && historyPushedCountRef.current >= MAX_NAV_STACK_DEPTH) {
+      return;
+    }
+    try {
+      const nextCount = historyPushedCountRef.current + 1;
+      window.history.pushState(
+        { __fdcTrap: true, __fdcDepth: nextCount },
+        '',
+        window.location.href
+      );
+      historyPushedCountRef.current = nextCount;
+      sentinelArmedWithActivationRef.current = true;
+    } catch {
+      // Ignore restricted history API contexts
+    }
+  }, []);
+
+  const setModalOpenByKey = useCallback((key: AppModalKey, open: boolean) => {
+    switch (key) {
+      case 'settings':
+        setSettingsModalOpen(open);
+        if (!open) setSettingsFocusSection(null);
+        break;
+      case 'quran':
+        setQuranModalOpen(open);
+        break;
+      case 'hadith':
+        setHadithModalOpen(open);
+        break;
+      case 'qasas':
+        setQasasModalOpen(open);
+        break;
+      case 'ai_assistant':
+        setAiAssistantModalOpen(open);
+        break;
+      case 'app_guide':
+        setAppGuideModalOpen(open);
+        break;
+      case 'kids_canvas':
+        setKidsCanvasModalOpen(open);
+        break;
+      case 'kids_dressup':
+        setKidsDressUpModalOpen(open);
+        break;
+      case 'theme_picker':
+        setThemePickerOpen(open);
+        break;
+      case 'safety':
+        setSafetyModalOpen(open);
+        if (!open) setSafetyEditMode(false);
+        break;
+      case 'super_admin':
+        setSuperAdminModalOpen(open);
+        break;
+      case 'push_diagnostics':
+        setPushDiagnosticsOpen(open);
+        break;
+      case 'security_vault':
+        setSecurityVaultOpen(open);
+        break;
+      case 'security_audit':
+        setSecurityAuditModalOpen(open);
+        break;
+      case 'sos':
+        setSosModalOpen(open);
+        break;
+      case 'new_request':
+        setNewRequestModalOpen(open);
+        break;
+      case 'safe_checkin':
+        setSafeCheckInModalOpen(open);
+        if (!open) {
+          setSafeCheckInAutoOpenCamera(false);
+          setSafeCheckInPreselectedGuardianId(null);
+          setSafeCheckInInitialTab(null);
+          setSafeCheckInInitialMineMode(null);
+          setSafeCheckInPreselectedDest(null);
+        }
+        break;
+      case 'video_verification':
+        setVideoModalTarget(open ? { requestId: null } : null);
+        break;
+    }
+  }, []);
+
+  const canRestoreModalKey = useCallback(
+    (key: AppModalKey): boolean => {
+      if (!currentUser) return false;
+      switch (key) {
+        case 'settings':
+        case 'ai_assistant':
+        case 'sos':
+        case 'new_request':
+        case 'safe_checkin':
+        case 'security_audit':
+          return isVerifiedHomeUnlocked;
+        case 'quran':
+        case 'hadith':
+        case 'qasas':
+        case 'app_guide':
+        case 'kids_canvas':
+        case 'kids_dressup':
+          return !isRegularMemberBlocked;
+        case 'super_admin':
+          return canModerateNormalMembers && !isSuperAdminFullGateLocked;
+        case 'security_vault':
+          return canOpenSuperAdminDashboard && !isSuperAdminFullGateLocked;
+        case 'push_diagnostics':
+          return canAccessPushDiagnostics;
+        case 'safety':
+        case 'theme_picker':
+        case 'video_verification':
+          return true;
+      }
+    },
+    [
+      canAccessPushDiagnostics,
+      canModerateNormalMembers,
+      canOpenSuperAdminDashboard,
+      currentUser,
+      isRegularMemberBlocked,
+      isSuperAdminFullGateLocked,
+      isVerifiedHomeUnlocked,
+    ]
+  );
+
+  const navigateToModal = useCallback(
+    (target: AppModalKey, fromModal?: AppModalKey) => {
+      if (fromModal && fromModal !== target) {
+        modalReturnStackRef.current = pushReturnStep(
+          modalReturnStackRef.current,
+          fromModal,
+          target
+        );
+        activeModalOrderRef.current = removeNavStep(
+          activeModalOrderRef.current,
+          fromModal
+        );
+        setModalOpenByKey(fromModal, false);
+      } else {
+        modalReturnStackRef.current = removeNavStep(
+          modalReturnStackRef.current,
+          target
+        );
+      }
+      activeModalOrderRef.current = pushUniqueNavStep(
+        activeModalOrderRef.current,
+        target
+      );
+      setModalOpenByKey(target, true);
+    },
+    [setModalOpenByKey]
+  );
+
+  const closeModalStepBack = useCallback(
+    (target: AppModalKey) => {
+      activeModalOrderRef.current = removeNavStep(
+        activeModalOrderRef.current,
+        target
+      );
+      setModalOpenByKey(target, false);
+
+      let stack = modalReturnStackRef.current;
+      while (stack.length > 0) {
+        const { popped, next } = popNavStep(stack);
+        stack = next;
+        if (popped && popped !== target && canRestoreModalKey(popped)) {
+          modalReturnStackRef.current = stack;
+          activeModalOrderRef.current = pushUniqueNavStep(
+            activeModalOrderRef.current,
+            popped
+          );
+          setModalOpenByKey(popped, true);
+          return;
+        }
+      }
+      modalReturnStackRef.current = [];
+    },
+    [canRestoreModalKey, setModalOpenByKey]
+  );
+
+  const handleSelectMainTab = useCallback(
+    (nextTab: HomeTab) => {
+      if (nextTab === activeTab) return;
+      if (nextTab === 'chats') {
+        tabHistoryRef.current = [];
+      } else {
+        tabHistoryRef.current = pushUniqueNavStep(
+          tabHistoryRef.current,
+          activeTab
+        );
+      }
+      setActiveTab(nextTab);
+    },
+    [activeTab]
+  );
+
+  // Clear return/history stacks ONLY on hard lock / block / signed-out transitions
+  useEffect(() => {
+    if (!currentUser || isRegularMemberBlocked || isSuperAdminFullGateLocked) {
+      clearAllNavStacks();
+    }
+  }, [
+    clearAllNavStacks,
+    currentUser,
+    isRegularMemberBlocked,
+    isSuperAdminFullGateLocked,
+  ]);
+
+  // Keep activeModalOrderRef synced even for modals opened via standalone setters,
+  // and push real user-activated history entries whenever navigation depth grows.
+  const currentModalOpenMap: Record<AppModalKey, boolean> = useMemo(
+    () => ({
+      settings: isVerifiedHomeUnlocked && settingsModalOpen,
+      quran: Boolean(currentUser && !isRegularMemberBlocked && quranModalOpen),
+      hadith: Boolean(currentUser && !isRegularMemberBlocked && hadithModalOpen),
+      qasas: Boolean(currentUser && !isRegularMemberBlocked && qasasModalOpen),
+      ai_assistant: isVerifiedHomeUnlocked && aiAssistantModalOpen,
+      app_guide: Boolean(
+        currentUser && !isRegularMemberBlocked && appGuideModalOpen
+      ),
+      kids_canvas: Boolean(
+        currentUser && !isRegularMemberBlocked && kidsCanvasModalOpen
+      ),
+      kids_dressup: Boolean(
+        currentUser && !isRegularMemberBlocked && kidsDressUpModalOpen
+      ),
+      theme_picker: Boolean(currentUser && themePickerOpen),
+      safety: safetyModalOpen,
+      super_admin: Boolean(
+        canModerateNormalMembers &&
+          superAdminModalOpen &&
+          !isSuperAdminFullGateLocked
+      ),
+      push_diagnostics: Boolean(pushDiagnosticsOpen && canAccessPushDiagnostics),
+      security_vault: Boolean(
+        canOpenSuperAdminDashboard &&
+          securityVaultOpen &&
+          !isSuperAdminFullGateLocked
+      ),
+      security_audit: isVerifiedHomeUnlocked && securityAuditModalOpen,
+      sos: isVerifiedHomeUnlocked && sosModalOpen,
+      new_request: isVerifiedHomeUnlocked && newRequestModalOpen,
+      safe_checkin: isVerifiedHomeUnlocked && safeCheckInModalOpen,
+      video_verification: Boolean(currentUser && videoModalTarget !== null),
+    }),
+    [
+      aiAssistantModalOpen,
+      appGuideModalOpen,
+      canAccessPushDiagnostics,
+      canModerateNormalMembers,
+      canOpenSuperAdminDashboard,
+      currentUser,
+      hadithModalOpen,
+      isRegularMemberBlocked,
+      isSuperAdminFullGateLocked,
+      isVerifiedHomeUnlocked,
+      kidsCanvasModalOpen,
+      kidsDressUpModalOpen,
+      newRequestModalOpen,
+      pushDiagnosticsOpen,
+      qasasModalOpen,
+      quranModalOpen,
+      safeCheckInModalOpen,
+      safetyModalOpen,
+      securityAuditModalOpen,
+      securityVaultOpen,
+      settingsModalOpen,
+      sosModalOpen,
+      superAdminModalOpen,
+      themePickerOpen,
+      videoModalTarget,
+    ]
+  );
+
+  useEffect(() => {
+    try {
+      const prev = prevModalOpenMapRef.current;
+      const keys = Object.keys(currentModalOpenMap) as AppModalKey[];
+      let openCount = 0;
+
+      for (const key of keys) {
+        const isNowOpen = currentModalOpenMap[key];
+        if (isNowOpen) openCount += 1;
+        const wasOpen = prev ? prev[key] : false;
+        if (isNowOpen && !wasOpen) {
+          activeModalOrderRef.current = pushUniqueNavStep(
+            activeModalOrderRef.current,
+            key
+          );
+        } else if (!isNowOpen && wasOpen) {
+          activeModalOrderRef.current = removeNavStep(
+            activeModalOrderRef.current,
+            key
+          );
+        }
+      }
+      prevModalOpenMapRef.current = currentModalOpenMap;
+
+      const extrasCount =
+        (isVerifiedHomeUnlocked && Boolean(pendingResolveAlertRecord) ? 1 : 0) +
+        (isVerifiedHomeUnlocked && sosConfirmModalOpen ? 1 : 0) +
+        (passwordRecoveryOpen ? 1 : 0) +
+        (isVerifiedHomeUnlocked && activeChatPeerId !== null ? 1 : 0) +
+        (isVerifiedHomeUnlocked && activeTab !== 'chats' ? 1 : 0);
+
+      const totalDepth =
+        openCount + modalReturnStackRef.current.length + extrasCount;
+
+      if (totalDepth > prevNavDepthRef.current) {
+        pushHistoryTrapStep();
+      }
+      prevNavDepthRef.current = totalDepth;
+    } catch {
+      // Keep navigation tracking strictly non-blocking and crash-free
+    }
+  }, [
+    activeChatPeerId,
+    activeTab,
+    currentModalOpenMap,
+    isVerifiedHomeUnlocked,
+    passwordRecoveryOpen,
+    pendingResolveAlertRecord,
+    pushHistoryTrapStep,
+    sosConfirmModalOpen,
+  ]);
+
+  const handleBackLayerDepthChange = useCallback(
+    (_depth: number, delta: 1 | -1) => {
+      if (delta === 1) {
+        pushHistoryTrapStep();
+      }
+    },
+    [pushHistoryTrapStep]
+  );
 
   resolveTopmostBackActionRef.current = () => {
     // When full-app stealth gate is active, no verified home screens/modals are accessible
@@ -13386,19 +13954,12 @@ export default function App() {
       return dispatchTopBackLayer(backLayersRef.current);
     }
 
-    // 1) Highest-priority active registered child overlay (useBackHandler list)
+    // 1) Highest-priority active registered child overlay (useBackHandler LIFO list)
     if (dispatchTopBackLayer(backLayersRef.current)) {
       return true;
     }
 
-    // 2) App-level modals in exact z-order
-    const isVerifiedHomeUnlocked = Boolean(
-      currentUser &&
-        isVerifiedUser &&
-        !isRegularMemberBlocked &&
-        !isNewDeviceLocked
-    );
-
+    // 2) Urgent alert/confirmation overlays above regular modals
     if (isVerifiedHomeUnlocked && Boolean(pendingResolveAlertRecord)) {
       handleCancelResolveSosAlert();
       return true;
@@ -13412,68 +13973,62 @@ export default function App() {
       setRecoveryError(null);
       return true;
     }
-    if (
-      canOpenSuperAdminDashboard &&
-      securityVaultOpen &&
-      !isSuperAdminFullGateLocked
-    ) {
-      setSecurityVaultOpen(false);
-      return true;
-    }
-    if (isVerifiedHomeUnlocked && sosModalOpen) {
-      setSosModalOpen(false);
-      return true;
-    }
-    if (currentUser && videoModalTarget !== null) {
-      setVideoModalTarget(null);
-      return true;
-    }
-    if (securityAuditModalOpen) {
-      setSecurityAuditModalOpen(false);
-      return true;
-    }
-    if (pushDiagnosticsOpen && canAccessPushDiagnostics) {
-      setPushDiagnosticsOpen(false);
-      return true;
-    }
-    if (currentUser && themePickerOpen) {
-      setThemePickerOpen(false);
-      return true;
-    }
-    if (isVerifiedHomeUnlocked && newRequestModalOpen) {
-      setNewRequestModalOpen(false);
-      return true;
-    }
-    if (isVerifiedHomeUnlocked && aiAssistantModalOpen) {
-      setAiAssistantModalOpen(false);
-      return true;
-    }
-    if (
-      canModerateNormalMembers &&
-      superAdminModalOpen &&
-      !isSuperAdminFullGateLocked
-    ) {
-      setSuperAdminModalOpen(false);
-      return true;
-    }
-    if (safetyModalOpen) {
-      setSafetyModalOpen(false);
-      setSafetyEditMode(false);
-      return true;
-    }
-    if (isVerifiedHomeUnlocked && settingsModalOpen) {
-      setSettingsModalOpen(false);
-      return true;
+
+    // 3) Most recently opened app-level modal (strict LIFO order + return-stack restore)
+    const order = activeModalOrderRef.current;
+    for (let i = order.length - 1; i >= 0; i--) {
+      const key = order[i];
+      if (currentModalOpenMap[key]) {
+        closeModalStepBack(key);
+        return true;
+      }
     }
 
-    // 3) Active 1-to-1 chat
+    // Fallback safety check for any open modal not present in order ref
+    const fallbackOrder: AppModalKey[] = [
+      'security_vault',
+      'sos',
+      'video_verification',
+      'security_audit',
+      'push_diagnostics',
+      'safe_checkin',
+      'theme_picker',
+      'new_request',
+      'quran',
+      'hadith',
+      'qasas',
+      'app_guide',
+      'kids_canvas',
+      'kids_dressup',
+      'ai_assistant',
+      'super_admin',
+      'safety',
+      'settings',
+    ];
+    for (const key of fallbackOrder) {
+      if (currentModalOpenMap[key]) {
+        closeModalStepBack(key);
+        return true;
+      }
+    }
+
+    // 4) Active 1-to-1 chat room -> return to previous list view
     if (isVerifiedHomeUnlocked && activeChatPeerId !== null) {
       setActiveChatPeerId(null);
       return true;
     }
 
-    // 4) Non-home tab -> return to My Chats
+    // 5) Previous main tab from history stack -> return step-by-step to My Chats
+    if (isVerifiedHomeUnlocked && tabHistoryRef.current.length > 0) {
+      const { popped, next } = popNavStep(tabHistoryRef.current);
+      tabHistoryRef.current = next;
+      if (popped && popped !== activeTab) {
+        setActiveTab(popped);
+        return true;
+      }
+    }
     if (isVerifiedHomeUnlocked && activeTab !== 'chats') {
+      tabHistoryRef.current = [];
       setActiveTab('chats');
       return true;
     }
@@ -13484,60 +14039,83 @@ export default function App() {
   useEffect(() => {
     if (typeof window === 'undefined' || !window.history) return;
 
-    const pushTrapEntry = () => {
-      try {
-        window.history.pushState(
-          { __fdcTrap: true },
-          '',
-          window.location.href
-        );
-        sentinelArmedWithActivationRef.current = true;
-      } catch {
-        // Ignore restricted history API contexts
-      }
-    };
-
     const armSentinelOnUserGesture = () => {
       if (sentinelArmedWithActivationRef.current || allowExitPopRef.current) {
         return;
       }
-      pushTrapEntry();
+      pushHistoryTrapStep(true);
     };
 
     const handlePopState = () => {
-      if (allowExitPopRef.current) {
-        return;
-      }
-
-      const handledLayer = resolveTopmostBackActionRef.current?.() ?? false;
-      if (handledLayer) {
-        lastBackExitAttemptAtRef.current = 0;
-        pushTrapEntry();
-        return;
-      }
-
-      const now = Date.now();
-      if (now - lastBackExitAttemptAtRef.current <= 2000) {
-        lastBackExitAttemptAtRef.current = 0;
-        sentinelArmedWithActivationRef.current = false;
-        if (toastTimerRef.current !== null) {
-          window.clearTimeout(toastTimerRef.current);
-          toastTimerRef.current = null;
+      try {
+        if (allowExitPopRef.current) {
+          return;
         }
-        setToastMessage(null);
-        allowExitPopRef.current = true;
-        window.setTimeout(() => {
-          allowExitPopRef.current = false;
-        }, 400);
-        if (window.history.length > 1) {
-          window.history.back();
-        }
-        return;
-      }
 
-      lastBackExitAttemptAtRef.current = now;
-      pushTrapEntry();
-      showToast('Press back again to exit', 2000);
+        historyPushedCountRef.current = Math.max(
+          0,
+          historyPushedCountRef.current - 1
+        );
+
+        // Deduplicate if native Capacitor backButton already handled this exact press
+        const now = Date.now();
+        if (
+          lastBackSourceRef.current === 'native' &&
+          now - lastBackDispatchedAtRef.current < 120
+        ) {
+          return;
+        }
+        lastBackSourceRef.current = 'popstate';
+        lastBackDispatchedAtRef.current = now;
+
+        const handledLayer = resolveTopmostBackActionRef.current?.() ?? false;
+        if (handledLayer) {
+          lastBackExitAttemptAtRef.current = 0;
+          if (historyPushedCountRef.current === 0) {
+            pushHistoryTrapStep(true);
+          }
+          return;
+        }
+
+        if (now - lastBackExitAttemptAtRef.current <= 2000) {
+          lastBackExitAttemptAtRef.current = 0;
+          sentinelArmedWithActivationRef.current = false;
+          if (toastTimerRef.current !== null) {
+            window.clearTimeout(toastTimerRef.current);
+            toastTimerRef.current = null;
+          }
+          setToastMessage(null);
+          if (isNativeCapacitorPlatform()) {
+            exitCapacitorApp();
+            return;
+          }
+          const stepsBack = Math.min(
+            historyPushedCountRef.current + 1,
+            Math.max(1, window.history.length - 1)
+          );
+          historyPushedCountRef.current = 0;
+          allowExitPopRef.current = true;
+          window.setTimeout(() => {
+            allowExitPopRef.current = false;
+          }, 400);
+          if (window.history.length > 1) {
+            if (stepsBack > 1) {
+              window.history.go(-stepsBack);
+            } else {
+              window.history.back();
+            }
+          }
+          return;
+        }
+
+        lastBackExitAttemptAtRef.current = now;
+        if (historyPushedCountRef.current === 0) {
+          pushHistoryTrapStep(true);
+        }
+        showToast('Press back again to exit', 2000);
+      } catch {
+        // Never allow popstate errors to crash the app
+      }
     };
 
     window.addEventListener('pointerdown', armSentinelOnUserGesture, {
@@ -13558,7 +14136,7 @@ export default function App() {
       });
       window.removeEventListener('popstate', handlePopState);
     };
-  }, [showToast]);
+  }, [pushHistoryTrapStep, showToast]);
 
   useEffect(() => {
     if (!isNativeCapacitorPlatform()) return;
@@ -13568,13 +14146,22 @@ export default function App() {
     const handleNativeBackButton = () => {
       if (disposed) return;
 
+      const now = Date.now();
+      if (
+        lastBackSourceRef.current === 'popstate' &&
+        now - lastBackDispatchedAtRef.current < 120
+      ) {
+        return;
+      }
+      lastBackSourceRef.current = 'native';
+      lastBackDispatchedAtRef.current = now;
+
       const handledLayer = resolveTopmostBackActionRef.current?.() ?? false;
       if (handledLayer) {
         lastBackExitAttemptAtRef.current = 0;
         return;
       }
 
-      const now = Date.now();
       if (now - lastBackExitAttemptAtRef.current <= 2000) {
         lastBackExitAttemptAtRef.current = 0;
         if (toastTimerRef.current !== null) {
@@ -13647,7 +14234,10 @@ export default function App() {
   }
 
   return (
-    <BackNavigationProvider layersRef={backLayersRef}>
+    <BackNavigationProvider
+      layersRef={backLayersRef}
+      onDepthChange={handleBackLayerDepthChange}
+    >
       <div
       className={`${
         activeChatPeerId &&
@@ -14832,7 +15422,7 @@ export default function App() {
                 <div className={`grid grid-cols-2 gap-1 p-1 ${activeTheme.sidebarTabTrackClass} rounded-xl flex-1`}>
                   <button
                     type="button"
-                    onClick={() => setActiveTab('chats')}
+                    onClick={() => handleSelectMainTab('chats')}
                     className={`min-h-[44px] px-3 rounded-lg text-xs sm:text-sm font-semibold transition-colors whitespace-nowrap tabular-nums flex items-center justify-center gap-1.5 ${
                       activeTab === 'chats'
                         ? activeTheme.sidebarActiveTabClass
@@ -14850,7 +15440,7 @@ export default function App() {
                   </button>
                   <button
                     type="button"
-                    onClick={() => setActiveTab('requests')}
+                    onClick={() => handleSelectMainTab('requests')}
                     className={`min-h-[44px] px-3 rounded-lg text-xs sm:text-sm font-semibold transition-colors whitespace-nowrap tabular-nums ${
                       activeTab === 'requests'
                         ? activeTheme.sidebarActiveTabClass
@@ -15005,7 +15595,7 @@ export default function App() {
                           </span>
                           <button
                             type="button"
-                            onClick={() => setActiveTab('requests')}
+                            onClick={() => handleSelectMainTab('requests')}
                             className="text-[11px] font-semibold text-[#15803D] hover:underline"
                           >
                             Review All
@@ -15514,7 +16104,7 @@ export default function App() {
         >
           <button
             type="button"
-            onClick={() => setActiveTab('chats')}
+            onClick={() => handleSelectMainTab('chats')}
             className={`relative h-full flex flex-col items-center justify-center gap-0.5 ${
               activeTab === 'chats'
                 ? activeTheme.bottomNavActiveClass
@@ -15534,7 +16124,7 @@ export default function App() {
 
           <button
             type="button"
-            onClick={() => setActiveTab('requests')}
+            onClick={() => handleSelectMainTab('requests')}
             className={`relative h-full flex flex-col items-center justify-center gap-0.5 ${
               activeTab === 'requests'
                 ? activeTheme.bottomNavActiveClass
@@ -15575,10 +16165,7 @@ export default function App() {
       {/* Safety Shield & Supabase Setup Modal */}
       <SafetyShieldModal
         isOpen={safetyModalOpen}
-        onClose={() => {
-          setSafetyModalOpen(false);
-          setSafetyEditMode(false);
-        }}
+        onClose={() => closeModalStepBack('safety')}
         currentUser={currentUser}
         pendingProfiles={profiles}
         schemaMissing={schemaMissing}
@@ -15587,7 +16174,7 @@ export default function App() {
         wallpaperId={wallpaperId}
         onStartOwnVerification={
           currentUser
-            ? () => setVideoModalTarget({ requestId: null })
+            ? () => navigateToModal('video_verification', 'safety')
             : undefined
         }
         onReviewProfile={handleReviewMemberProfile}
@@ -15606,7 +16193,9 @@ export default function App() {
           currentUser ? handleEnablePushNotifications : undefined
         }
         onOpenPushDiagnostics={
-          canAccessPushDiagnostics ? () => setPushDiagnosticsOpen(true) : undefined
+          canAccessPushDiagnostics
+            ? () => navigateToModal('push_diagnostics', 'safety')
+            : undefined
         }
         allowMemberPushDiagnostics={allowMemberPushDiagnostics}
         isHelperAdmin={isHelperAdmin}
@@ -15624,10 +16213,7 @@ export default function App() {
         }
         onOpenHelperAdminPanel={
           isHelperAdmin
-            ? () => {
-                setSafetyModalOpen(false);
-                setSuperAdminModalOpen(true);
-              }
+            ? () => navigateToModal('super_admin', 'safety')
             : undefined
         }
         canInstallApp={Boolean(deferredInstallPrompt)}
@@ -15718,7 +16304,7 @@ export default function App() {
       {/* Push & Service Worker Diagnostics Modal (Super Admin Only by Default) */}
       <PushDiagnosticsModal
         isOpen={pushDiagnosticsOpen && canAccessPushDiagnostics}
-        onClose={() => setPushDiagnosticsOpen(false)}
+        onClose={() => closeModalStepBack('push_diagnostics')}
         userId={currentUser?.id ?? null}
         senderName={currentUser?.full_name || 'Family Member'}
         canAccess={canAccessPushDiagnostics}
@@ -15731,7 +16317,7 @@ export default function App() {
       {canModerateNormalMembers && (
         <SuperAdminDashboardModal
           isOpen={superAdminModalOpen && !isSuperAdminFullGateLocked}
-          onClose={() => setSuperAdminModalOpen(false)}
+          onClose={() => closeModalStepBack('super_admin')}
           currentUser={currentUser}
           profiles={profiles}
           helperAdminIds={helperAdminIds}
@@ -15838,7 +16424,12 @@ export default function App() {
           }
           onOpenSecurityVault={
             canOpenSuperAdminDashboard
-              ? requestOpenSecurityVault
+              ? () => {
+                  if (!canOpenSuperAdminDashboard || isSuperAdminFullGateLocked) {
+                    return;
+                  }
+                  navigateToModal('security_vault', 'super_admin');
+                }
               : undefined
           }
           intrusionLogsCount={
@@ -15852,7 +16443,7 @@ export default function App() {
           onUnblockChatConnection={handleReconnectOrUnblockPeer}
           onOpenHadith={
             canOpenSuperAdminDashboard
-              ? () => setHadithModalOpen(true)
+              ? () => navigateToModal('hadith', 'super_admin')
               : undefined
           }
         />
@@ -15862,7 +16453,7 @@ export default function App() {
       {canOpenSuperAdminDashboard && (
         <SuperAdminSecurityVaultModal
           isOpen={securityVaultOpen && !isSuperAdminFullGateLocked}
-          onClose={() => setSecurityVaultOpen(false)}
+          onClose={() => closeModalStepBack('security_vault')}
           currentUser={currentUser}
           logs={securityIntrusionLogs}
           blockedTargets={securityBlockedTargets}
@@ -15889,7 +16480,7 @@ export default function App() {
         !isNewDeviceLocked && (
         <NewRequestModal
           isOpen={newRequestModalOpen}
-          onClose={() => setNewRequestModalOpen(false)}
+          onClose={() => closeModalStepBack('new_request')}
           currentUserId={currentUser.id}
           profiles={profiles}
           existingPeerIds={existingPeerIds}
@@ -15916,8 +16507,10 @@ export default function App() {
               ? 'Record a quick 5-second live front-camera video so the Super Admin can confirm this new device belongs to you.'
               : undefined
           }
-          onClose={() => setVideoModalTarget(null)}
-          onOpenSafetyShield={() => setSafetyModalOpen(true)}
+          onClose={() => closeModalStepBack('video_verification')}
+          onOpenSafetyShield={() =>
+            navigateToModal('safety', 'video_verification')
+          }
           onSubmitted={handleVideoSubmitted}
         />
       )}
@@ -16147,7 +16740,7 @@ export default function App() {
       {currentUser && (
         <ChatThemePickerModal
           isOpen={themePickerOpen}
-          onClose={() => setThemePickerOpen(false)}
+          onClose={() => closeModalStepBack('theme_picker')}
           activeThemeId={wallpaperId}
           onSelectTheme={handleChangeWallpaper}
         />
@@ -16162,10 +16755,7 @@ export default function App() {
           isOpen={settingsModalOpen}
           initialTab={settingsInitialTab}
           focusSection={settingsFocusSection}
-          onClose={() => {
-            setSettingsModalOpen(false);
-            setSettingsFocusSection(null);
-          }}
+          onClose={() => closeModalStepBack('settings')}
           currentUser={currentUser}
           profiles={profiles}
           trustedContactIds={myTrustedSosContacts}
@@ -16176,18 +16766,18 @@ export default function App() {
           onAcknowledgeSosAlert={handleAcknowledgeSosAlert}
           onResolveSosAlert={handleResolveSosAlert}
           onRetryQueuedSosNow={handleRetryQueuedSosNow}
-          onOpenThemePicker={() => setThemePickerOpen(true)}
-          onOpenQuran={() => setQuranModalOpen(true)}
-          onOpenHadith={() => setHadithModalOpen(true)}
-          onOpenQasas={() => setQasasModalOpen(true)}
-          onOpenAppGuide={() => setAppGuideModalOpen(true)}
-          onOpenKidsCanvas={() => setKidsCanvasModalOpen(true)}
-          onOpenKidsDressUp={() => setKidsDressUpModalOpen(true)}
+          onOpenThemePicker={() => navigateToModal('theme_picker', 'settings')}
+          onOpenQuran={() => navigateToModal('quran', 'settings')}
+          onOpenHadith={() => navigateToModal('hadith', 'settings')}
+          onOpenQasas={() => navigateToModal('qasas', 'settings')}
+          onOpenAppGuide={() => navigateToModal('app_guide', 'settings')}
+          onOpenKidsCanvas={() => navigateToModal('kids_canvas', 'settings')}
+          onOpenKidsDressUp={() => navigateToModal('kids_dressup', 'settings')}
           autoReplyConfig={autoReplyConfig}
           onSaveAutoReplyConfig={handleSaveAutoReplyConfig}
           onOpenSafetyShield={() => {
             setSafetyEditMode(false);
-            setSafetyModalOpen(true);
+            navigateToModal('safety', 'settings');
           }}
         />
       )}
@@ -16196,7 +16786,7 @@ export default function App() {
       {currentUser && !isRegularMemberBlocked && (
         <QuranReaderModal
           isOpen={quranModalOpen}
-          onClose={() => setQuranModalOpen(false)}
+          onClose={() => closeModalStepBack('quran')}
           onNotifyToast={showToast}
         />
       )}
@@ -16205,7 +16795,7 @@ export default function App() {
       {currentUser && !isRegularMemberBlocked && (
         <HadithReaderModal
           isOpen={hadithModalOpen}
-          onClose={() => setHadithModalOpen(false)}
+          onClose={() => closeModalStepBack('hadith')}
           onNotifyToast={showToast}
           currentUser={currentUser}
           isSuperAdmin={canOpenSuperAdminDashboard}
@@ -16217,7 +16807,7 @@ export default function App() {
       {currentUser && !isRegularMemberBlocked && (
         <QasasUlAmbiyaModal
           isOpen={qasasModalOpen}
-          onClose={() => setQasasModalOpen(false)}
+          onClose={() => closeModalStepBack('qasas')}
           onNotifyToast={showToast}
         />
       )}
@@ -16229,9 +16819,9 @@ export default function App() {
         !isNewDeviceLocked && (
           <AiAssistantModal
             isOpen={aiAssistantModalOpen}
-            onClose={() => setAiAssistantModalOpen(false)}
-            onOpenQuran={() => setQuranModalOpen(true)}
-            onOpenHadith={() => setHadithModalOpen(true)}
+            onClose={() => closeModalStepBack('ai_assistant')}
+            onOpenQuran={() => navigateToModal('quran', 'ai_assistant')}
+            onOpenHadith={() => navigateToModal('hadith', 'ai_assistant')}
           />
         )}
 
@@ -16239,17 +16829,17 @@ export default function App() {
       {currentUser && !isRegularMemberBlocked && (
         <AppGuideModal
           isOpen={appGuideModalOpen}
-          onClose={() => setAppGuideModalOpen(false)}
-          onOpenQuran={() => setQuranModalOpen(true)}
+          onClose={() => closeModalStepBack('app_guide')}
+          onOpenQuran={() => navigateToModal('quran', 'app_guide')}
           onOpenSafetyShield={() => {
             setSafetyEditMode(false);
-            setSafetyModalOpen(true);
+            navigateToModal('safety', 'app_guide');
           }}
           onOpenSettings={
             isVerifiedUser && !isNewDeviceLocked
               ? () => {
                   setSettingsInitialTab('general');
-                  setSettingsModalOpen(true);
+                  navigateToModal('settings', 'app_guide');
                 }
               : undefined
           }
@@ -16260,7 +16850,7 @@ export default function App() {
       {currentUser && !isRegularMemberBlocked && (
         <KidsTouchCanvasModal
           isOpen={kidsCanvasModalOpen}
-          onClose={() => setKidsCanvasModalOpen(false)}
+          onClose={() => closeModalStepBack('kids_canvas')}
         />
       )}
 
@@ -16268,7 +16858,7 @@ export default function App() {
       {currentUser && !isRegularMemberBlocked && (
         <KidsDressUpModal
           isOpen={kidsDressUpModalOpen}
-          onClose={() => setKidsDressUpModalOpen(false)}
+          onClose={() => closeModalStepBack('kids_dressup')}
         />
       )}
 
@@ -16355,7 +16945,7 @@ export default function App() {
         !isNewDeviceLocked && (
         <SosEmergencyModal
           isOpen={sosModalOpen}
-          onClose={() => setSosModalOpen(false)}
+          onClose={() => closeModalStepBack('sos')}
           currentUser={currentUser}
           profiles={profiles}
           trustedContactIds={myTrustedSosContacts}
@@ -16393,14 +16983,7 @@ export default function App() {
         !isNewDeviceLocked && (
         <SafeCheckInModal
           isOpen={safeCheckInModalOpen}
-          onClose={() => {
-            setSafeCheckInModalOpen(false);
-            setSafeCheckInAutoOpenCamera(false);
-            setSafeCheckInPreselectedGuardianId(null);
-            setSafeCheckInInitialTab(null);
-            setSafeCheckInInitialMineMode(null);
-            setSafeCheckInPreselectedDest(null);
-          }}
+          onClose={() => closeModalStepBack('safe_checkin')}
           currentUser={currentUser}
           profiles={profiles}
           acceptedContactIds={acceptedSafeCheckInContactIds}
@@ -16540,7 +17123,7 @@ export default function App() {
         !isNewDeviceLocked && (
         <SecurityAuditModal
           isOpen={securityAuditModalOpen}
-          onClose={() => setSecurityAuditModalOpen(false)}
+          onClose={() => closeModalStepBack('security_audit')}
           isAuthenticated={Boolean(currentUser)}
           verificationStatus={currentUser?.verification_status ?? null}
           isSuperAdmin={canOpenSuperAdminDashboard}

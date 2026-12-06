@@ -15,8 +15,8 @@ const MAX_TRANSLATE_LENGTH = 4_000;
 const ALLOWED_SCAN_MIMES = new Set(['image/jpeg', 'image/png', 'image/webp']);
 
 const CANDIDATE_MODELS = [
-  'gemini-4-hydrogen',
-  'gemini-3.1-flash-lite',
+  'gemini-2.5-flash',
+  'gemini-2.5-flash-lite',
 ] as const;
 
 declare const Deno: {
@@ -59,7 +59,10 @@ function isAllowedOrigin(origin: string | null): string | null {
     const host = parsed.hostname.toLowerCase();
     const proto = parsed.protocol.toLowerCase();
     if (
-      (proto === 'https:' || proto === 'http:' || proto === 'capacitor:') &&
+      (proto === 'https:' ||
+        proto === 'http:' ||
+        proto === 'capacitor:' ||
+        proto === 'ionic:') &&
       (host === 'localhost' || host === '127.0.0.1')
     ) {
       return origin;
@@ -101,7 +104,7 @@ function buildCorsHeaders(req: Request): Record<string, string> {
   const headers: Record<string, string> = {
     'Access-Control-Allow-Methods': 'POST, OPTIONS',
     'Access-Control-Allow-Headers':
-      'authorization, x-client-info, apikey, content-type',
+      'authorization, x-client-info, apikey, content-type, x-supabase-client-platform, x-supabase-api-version',
     'Access-Control-Max-Age': '86400',
     Vary: 'Origin',
     'Content-Type': 'application/json; charset=utf-8',
@@ -172,7 +175,8 @@ async function callGeminiWithFallback(params: {
       },
       contents: params.contents,
       generationConfig: {
-        thinkingConfig: { thinkingLevel: 'LOW' },
+        temperature: 0.4,
+        maxOutputTokens: 2048,
       },
     };
 

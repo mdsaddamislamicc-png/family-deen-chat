@@ -261,7 +261,11 @@ export const SafetyShieldModal: React.FC<SafetyShieldModalProps> = ({
   const [deviceVaultInfo, setDeviceVaultInfo] =
     useState<CurrentDeviceVaultSnapshot | null>(null);
   const [imeiDraft, setImeiDraft] = useState('');
+  const [imei2Draft, setImei2Draft] = useState('');
   const [showSavedImei, setShowSavedImei] = useState(false);
+  const [copiedImeiSlot, setCopiedImeiSlot] = useState<
+    'imei1' | 'imei2' | null
+  >(null);
   const [savingImei, setSavingImei] = useState(false);
   const [imeiError, setImeiError] = useState<string | null>(null);
   const [imeiFeedback, setImeiFeedback] = useState<string | null>(null);
@@ -338,9 +342,24 @@ export const SafetyShieldModal: React.FC<SafetyShieldModalProps> = ({
     25
   );
   useBackHandler(
+    isOpen && deviceVaultOpen && !savingImei,
+    () => setDeviceVaultOpen(false),
+    20
+  );
+  useBackHandler(
+    isOpen && changePasswordOpen && !updatingAccountPassword,
+    () => setChangePasswordOpen(false),
+    18
+  );
+  useBackHandler(
     isOpen && isEditingProfile && !savingProfile,
     () => setIsEditingProfile(false),
     15
+  );
+  useBackHandler(
+    isOpen && expandedAndroidGuide !== null,
+    () => setExpandedAndroidGuide(null),
+    14
   );
 
   useEffect(() => {
@@ -1752,9 +1771,13 @@ export const SafetyShieldModal: React.FC<SafetyShieldModalProps> = ({
                         >
                           Device Info &amp; IMEI Vault
                         </h3>
-                        {deviceVaultInfo?.emergencyImei && (
+                        {(deviceVaultInfo?.emergencyImei ||
+                          deviceVaultInfo?.emergencyImei2) && (
                           <span className="px-1.5 py-0.5 rounded-md text-[10px] font-semibold bg-emerald-100 text-emerald-800 shrink-0">
-                            Saved
+                            {deviceVaultInfo?.emergencyImei &&
+                            deviceVaultInfo?.emergencyImei2
+                              ? '2 Saved'
+                              : 'Saved'}
                           </span>
                         )}
                       </div>
@@ -1825,7 +1848,9 @@ export const SafetyShieldModal: React.FC<SafetyShieldModalProps> = ({
                       {deviceVaultInfo?.networkOperator && (
                         <div className="flex items-center justify-between gap-2">
                           <span className={activeTheme.sidebarMutedTextClass}>
-                            Network Operator
+                            {deviceVaultInfo.networkOperator.includes('•')
+                              ? 'Dual-SIM Carriers'
+                              : 'SIM / Operator'}
                           </span>
                           <span
                             className={`font-medium text-right ${activeTheme.sidebarPrimaryTextClass}`}
@@ -1849,41 +1874,139 @@ export const SafetyShieldModal: React.FC<SafetyShieldModalProps> = ({
                       )}
                     </div>
 
-                    {/* Saved IMEI preview (masked by default) */}
-                    {deviceVaultInfo?.emergencyImei && (
-                      <div
-                        className={`rounded-xl border border-emerald-200/80 bg-emerald-50/70 px-3 py-2 flex items-center justify-between gap-2`}
-                      >
-                        <div className="min-w-0">
+                    {/* Saved IMEI 1 & IMEI 2 Vault Preview (masked by default with View & Copy) */}
+                    {(deviceVaultInfo?.emergencyImei ||
+                      deviceVaultInfo?.emergencyImei2) && (
+                      <div className="rounded-xl border border-emerald-200/80 bg-emerald-50/70 p-2.5 space-y-2">
+                        <div className="flex items-center justify-between gap-2 px-0.5">
                           <p className="text-[10.5px] font-semibold text-emerald-900">
-                            Saved Emergency IMEI
+                            Saved Emergency IMEI Vault
                           </p>
-                          <p className="font-mono text-xs font-semibold tabular-nums text-emerald-950 truncate">
-                            {showSavedImei
-                              ? deviceVaultInfo.emergencyImei
-                              : formatMaskedImei(deviceVaultInfo.emergencyImei)}
-                          </p>
+                          <button
+                            type="button"
+                            onClick={() => setShowSavedImei((v) => !v)}
+                            aria-label={
+                              showSavedImei
+                                ? 'Hide saved IMEIs'
+                                : 'Show saved IMEIs'
+                            }
+                            className="px-2 py-1 rounded-lg bg-white/85 hover:bg-white border border-emerald-200 text-[10.5px] font-semibold text-emerald-800 inline-flex items-center gap-1 shrink-0"
+                          >
+                            {showSavedImei ? (
+                              <>
+                                <EyeOff className="w-3 h-3" />
+                                <span>Hide</span>
+                              </>
+                            ) : (
+                              <>
+                                <Eye className="w-3 h-3" />
+                                <span>View</span>
+                              </>
+                            )}
+                          </button>
                         </div>
-                        <button
-                          type="button"
-                          onClick={() => setShowSavedImei((v) => !v)}
-                          aria-label={
-                            showSavedImei
-                              ? 'Hide saved IMEI'
-                              : 'Show saved IMEI'
-                          }
-                          className="min-h-[34px] min-w-[34px] rounded-lg bg-white/80 hover:bg-white border border-emerald-200 text-emerald-800 flex items-center justify-center shrink-0"
-                        >
-                          {showSavedImei ? (
-                            <EyeOff className="w-3.5 h-3.5" />
-                          ) : (
-                            <Eye className="w-3.5 h-3.5" />
-                          )}
-                        </button>
+
+                        {deviceVaultInfo?.emergencyImei && (
+                          <div className="flex items-center justify-between gap-2 rounded-lg bg-white/80 border border-emerald-200/70 px-2.5 py-1.5">
+                            <div className="min-w-0">
+                              <p className="text-[10px] font-semibold text-emerald-800">
+                                IMEI 1 (SIM 1)
+                              </p>
+                              <p className="font-mono text-xs font-semibold tabular-nums text-emerald-950 truncate">
+                                {showSavedImei
+                                  ? deviceVaultInfo.emergencyImei
+                                  : formatMaskedImei(
+                                      deviceVaultInfo.emergencyImei
+                                    )}
+                              </p>
+                            </div>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                const val = deviceVaultInfo.emergencyImei;
+                                if (!val) return;
+                                const markCopied = () => {
+                                  setCopiedImeiSlot('imei1');
+                                  window.setTimeout(
+                                    () =>
+                                      setCopiedImeiSlot((prev) =>
+                                        prev === 'imei1' ? null : prev
+                                      ),
+                                    1800
+                                  );
+                                };
+                                if (navigator.clipboard?.writeText) {
+                                  void navigator.clipboard
+                                    .writeText(val)
+                                    .then(markCopied)
+                                    .catch(() => undefined);
+                                }
+                              }}
+                              aria-label="Copy saved IMEI 1"
+                              title="Copy IMEI 1"
+                              className="min-h-[32px] min-w-[32px] rounded-lg bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 text-emerald-800 flex items-center justify-center shrink-0"
+                            >
+                              {copiedImeiSlot === 'imei1' ? (
+                                <Check className="w-3.5 h-3.5 text-emerald-600" />
+                              ) : (
+                                <Copy className="w-3.5 h-3.5" />
+                              )}
+                            </button>
+                          </div>
+                        )}
+
+                        {deviceVaultInfo?.emergencyImei2 && (
+                          <div className="flex items-center justify-between gap-2 rounded-lg bg-white/80 border border-emerald-200/70 px-2.5 py-1.5">
+                            <div className="min-w-0">
+                              <p className="text-[10px] font-semibold text-emerald-800">
+                                IMEI 2 (SIM 2)
+                              </p>
+                              <p className="font-mono text-xs font-semibold tabular-nums text-emerald-950 truncate">
+                                {showSavedImei
+                                  ? deviceVaultInfo.emergencyImei2
+                                  : formatMaskedImei(
+                                      deviceVaultInfo.emergencyImei2
+                                    )}
+                              </p>
+                            </div>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                const val = deviceVaultInfo.emergencyImei2;
+                                if (!val) return;
+                                const markCopied = () => {
+                                  setCopiedImeiSlot('imei2');
+                                  window.setTimeout(
+                                    () =>
+                                      setCopiedImeiSlot((prev) =>
+                                        prev === 'imei2' ? null : prev
+                                      ),
+                                    1800
+                                  );
+                                };
+                                if (navigator.clipboard?.writeText) {
+                                  void navigator.clipboard
+                                    .writeText(val)
+                                    .then(markCopied)
+                                    .catch(() => undefined);
+                                }
+                              }}
+                              aria-label="Copy saved IMEI 2"
+                              title="Copy IMEI 2"
+                              className="min-h-[32px] min-w-[32px] rounded-lg bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 text-emerald-800 flex items-center justify-center shrink-0"
+                            >
+                              {copiedImeiSlot === 'imei2' ? (
+                                <Check className="w-3.5 h-3.5 text-emerald-600" />
+                              ) : (
+                                <Copy className="w-3.5 h-3.5" />
+                              )}
+                            </button>
+                          </div>
+                        )}
                       </div>
                     )}
 
-                    {/* Optional Emergency IMEI Form */}
+                    {/* Optional Emergency IMEI 1 & IMEI 2 Form */}
                     <form
                       onSubmit={async (e) => {
                         e.preventDefault();
@@ -1892,11 +2015,30 @@ export const SafetyShieldModal: React.FC<SafetyShieldModalProps> = ({
                         setImeiFeedback(null);
                         setSavingImei(true);
                         try {
+                          const nextImei1 = imeiDraft.trim()
+                            ? imeiDraft.trim()
+                            : deviceVaultInfo?.emergencyImei || '';
+                          const nextImei2 = imei2Draft.trim()
+                            ? imei2Draft.trim()
+                            : deviceVaultInfo?.emergencyImei2 || '';
                           const res = await saveCurrentDeviceEmergencyImei(
                             currentUser.id,
-                            imeiDraft
+                            nextImei1,
+                            nextImei2
                           );
                           if (!res.ok) {
+                            if (res.savedImei !== null) {
+                              setDeviceVaultInfo((prev) =>
+                                prev
+                                  ? {
+                                      ...prev,
+                                      emergencyImei: res.savedImei,
+                                      emergencyImeiUpdatedAt: res.updatedAt,
+                                    }
+                                  : prev
+                              );
+                              setImeiDraft('');
+                            }
                             setImeiError(
                               res.error || 'Could not save IMEI. Try again.'
                             );
@@ -1907,17 +2049,22 @@ export const SafetyShieldModal: React.FC<SafetyShieldModalProps> = ({
                               ? {
                                   ...prev,
                                   emergencyImei: res.savedImei,
+                                  emergencyImei2: res.savedImei2,
                                   emergencyImeiUpdatedAt: res.updatedAt,
                                   needsSqlMigration: false,
+                                  imei2ColumnMissing: false,
                                 }
                               : prev
                           );
                           setImeiDraft('');
+                          setImei2Draft('');
                           setShowSavedImei(false);
                           setImeiFeedback(
-                            res.savedImei
+                            res.savedImei || res.savedImei2
                               ? res.luhnHint ||
-                                  'Emergency IMEI saved safely in vault.'
+                                  (res.savedImei && res.savedImei2
+                                    ? 'IMEI 1 & IMEI 2 saved safely in vault.'
+                                    : 'Emergency IMEI saved safely in vault.')
                               : 'Emergency IMEI removed.'
                           );
                         } finally {
@@ -1926,46 +2073,86 @@ export const SafetyShieldModal: React.FC<SafetyShieldModalProps> = ({
                       }}
                       className="space-y-2.5"
                     >
-                      <div>
-                        <label
-                          htmlFor="member-emergency-imei-input"
-                          className={`block text-xs font-medium ${activeTheme.sidebarPrimaryTextClass} mb-1`}
-                        >
-                          Device IMEI (Optional - Dial *#06#)
-                        </label>
-                        <input
-                          id="member-emergency-imei-input"
-                          type="text"
-                          inputMode="numeric"
-                          autoComplete="off"
-                          spellCheck={false}
-                          maxLength={19}
-                          disabled={savingImei}
-                          value={imeiDraft}
-                          onChange={(e) => {
-                            const filtered = e.target.value.replace(
-                              /[^\d\s\-/]/g,
-                              ''
-                            );
-                            setImeiDraft(filtered);
-                            setImeiError(null);
-                            setImeiFeedback(null);
-                          }}
-                          placeholder={
-                            deviceVaultInfo?.emergencyImei
-                              ? 'Enter new 14-16 digit IMEI to replace'
-                              : 'e.g. 356938035643809'
-                          }
-                          className={`w-full min-h-[44px] px-3.5 rounded-xl border font-mono text-sm tabular-nums focus:outline-none ${activeTheme.sidebarSearchClass}`}
-                        />
+                      <div className="space-y-2">
+                        <div>
+                          <label
+                            htmlFor="member-emergency-imei-input"
+                            className={`block text-xs font-medium ${activeTheme.sidebarPrimaryTextClass} mb-1`}
+                          >
+                            IMEI 1 — SIM 1 (Optional · Dial *#06#)
+                          </label>
+                          <input
+                            id="member-emergency-imei-input"
+                            type="text"
+                            inputMode="numeric"
+                            autoComplete="off"
+                            spellCheck={false}
+                            maxLength={19}
+                            disabled={savingImei}
+                            value={imeiDraft}
+                            onChange={(e) => {
+                              const filtered = e.target.value.replace(
+                                /[^\d\s\-/]/g,
+                                ''
+                              );
+                              setImeiDraft(filtered);
+                              setImeiError(null);
+                              setImeiFeedback(null);
+                            }}
+                            placeholder={
+                              deviceVaultInfo?.emergencyImei
+                                ? 'Leave blank to keep saved IMEI 1'
+                                : 'e.g. 356938035643809'
+                            }
+                            className={`w-full min-h-[42px] px-3.5 rounded-xl border font-mono text-sm tabular-nums focus:outline-none ${activeTheme.sidebarSearchClass}`}
+                          />
+                        </div>
+
+                        <div>
+                          <label
+                            htmlFor="member-emergency-imei2-input"
+                            className={`block text-xs font-medium ${activeTheme.sidebarPrimaryTextClass} mb-1`}
+                          >
+                            IMEI 2 — SIM 2 (Optional · Dual-SIM)
+                          </label>
+                          <input
+                            id="member-emergency-imei2-input"
+                            type="text"
+                            inputMode="numeric"
+                            autoComplete="off"
+                            spellCheck={false}
+                            maxLength={19}
+                            disabled={savingImei}
+                            value={imei2Draft}
+                            onChange={(e) => {
+                              const filtered = e.target.value.replace(
+                                /[^\d\s\-/]/g,
+                                ''
+                              );
+                              setImei2Draft(filtered);
+                              setImeiError(null);
+                              setImeiFeedback(null);
+                            }}
+                            placeholder={
+                              deviceVaultInfo?.emergencyImei2
+                                ? 'Leave blank to keep saved IMEI 2'
+                                : 'Second slot 15-digit IMEI (optional)'
+                            }
+                            className={`w-full min-h-[42px] px-3.5 rounded-xl border font-mono text-sm tabular-nums focus:outline-none ${activeTheme.sidebarSearchClass}`}
+                          />
+                        </div>
+
                         <p
-                          className={`text-[11px] mt-1 leading-relaxed ${activeTheme.sidebarMutedTextClass} flex items-start gap-1.5`}
+                          className={`text-[11px] pt-0.5 leading-relaxed ${activeTheme.sidebarMutedTextClass} flex items-start gap-1.5`}
                         >
                           <Lock className="w-3 h-3 shrink-0 mt-0.5 opacity-80" />
                           <span>
-                            Private emergency backup in case your phone is lost.
-                            Visible only to you and the Super Admin — never
-                            shared with other members.
+                            Android 10+ security policy ke kaaran apps IMEI
+                            automatically read nahi kar saktin. Phone mein{' '}
+                            <strong className="font-mono">*#06#</strong> dial
+                            karke apna IMEI 1 aur IMEI 2 emergency backup ke
+                            liye yahan safe rakh sakte hain — sirf aapko aur
+                            Super Admin ko dikhega.
                           </span>
                         </p>
                       </div>
@@ -1993,7 +2180,10 @@ export const SafetyShieldModal: React.FC<SafetyShieldModalProps> = ({
                       <div className="flex items-center gap-2 pt-0.5">
                         <button
                           type="submit"
-                          disabled={savingImei || !imeiDraft.trim()}
+                          disabled={
+                            savingImei ||
+                            (!imeiDraft.trim() && !imei2Draft.trim())
+                          }
                           className={`flex-1 min-h-[42px] px-4 py-2 rounded-xl ${activeTheme.accentSolidBtnClass} text-xs sm:text-sm font-semibold flex items-center justify-center gap-2 disabled:opacity-55 transition-colors`}
                         >
                           {savingImei ? (
@@ -2005,15 +2195,17 @@ export const SafetyShieldModal: React.FC<SafetyShieldModalProps> = ({
                             <>
                               <Check className="w-4 h-4" />
                               <span>
-                                {deviceVaultInfo?.emergencyImei
-                                  ? 'Update IMEI'
-                                  : 'Save IMEI'}
+                                {deviceVaultInfo?.emergencyImei ||
+                                deviceVaultInfo?.emergencyImei2
+                                  ? 'Update IMEI Vault'
+                                  : 'Save to Vault'}
                               </span>
                             </>
                           )}
                         </button>
 
-                        {deviceVaultInfo?.emergencyImei && (
+                        {(deviceVaultInfo?.emergencyImei ||
+                          deviceVaultInfo?.emergencyImei2) && (
                           <button
                             type="button"
                             disabled={savingImei}
@@ -2026,6 +2218,7 @@ export const SafetyShieldModal: React.FC<SafetyShieldModalProps> = ({
                                 const res =
                                   await saveCurrentDeviceEmergencyImei(
                                     currentUser.id,
+                                    '',
                                     ''
                                   );
                                 if (!res.ok) {
@@ -2039,22 +2232,24 @@ export const SafetyShieldModal: React.FC<SafetyShieldModalProps> = ({
                                     ? {
                                         ...prev,
                                         emergencyImei: null,
+                                        emergencyImei2: null,
                                         emergencyImeiUpdatedAt: null,
                                       }
                                     : prev
                                 );
                                 setImeiDraft('');
+                                setImei2Draft('');
                                 setShowSavedImei(false);
-                                setImeiFeedback('Emergency IMEI removed.');
+                                setImeiFeedback('Saved IMEI vault cleared.');
                               } finally {
                                 setSavingImei(false);
                               }
                             }}
-                            aria-label="Remove saved IMEI"
+                            aria-label="Remove saved IMEIs"
                             className="min-h-[42px] px-3 py-2 rounded-xl border border-red-200 bg-red-50 hover:bg-red-100 text-red-700 text-xs font-semibold flex items-center justify-center gap-1.5 disabled:opacity-55 transition-colors"
                           >
                             <Trash2 className="w-3.5 h-3.5" />
-                            <span>Remove</span>
+                            <span>Clear</span>
                           </button>
                         )}
                       </div>
@@ -2067,7 +2262,6 @@ export const SafetyShieldModal: React.FC<SafetyShieldModalProps> = ({
                 <button
                   type="button"
                   onClick={() => {
-                    onClose();
                     onStartOwnVerification();
                   }}
                   className={`w-full min-h-[44px] px-4 py-2.5 rounded-xl ${activeTheme.accentSolidBtnClass} text-sm font-medium flex items-center justify-center gap-2 transition-colors`}
@@ -2097,7 +2291,6 @@ export const SafetyShieldModal: React.FC<SafetyShieldModalProps> = ({
                     <button
                       type="button"
                       onClick={() => {
-                        onClose();
                         onOpenHelperAdminPanel();
                       }}
                       className="w-full min-h-[44px] px-4 py-2 rounded-xl bg-teal-700 hover:bg-teal-800 text-white text-xs sm:text-sm font-semibold flex items-center justify-center gap-2 transition-colors"
@@ -2529,7 +2722,6 @@ export const SafetyShieldModal: React.FC<SafetyShieldModalProps> = ({
                     <button
                       type="button"
                       onClick={() => {
-                        onClose();
                         onOpenPushDiagnostics();
                       }}
                       className="w-full min-h-[44px] px-4 py-2 rounded-xl border border-[#E2EBE4] bg-white hover:bg-[#F2F6F3] text-[#14532D] text-xs font-semibold flex items-center justify-center gap-2 transition-colors"

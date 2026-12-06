@@ -2,6 +2,8 @@ import {
   buildBackendApiUrl,
   getCapacitorCurrentPosition,
   isNativeCapacitorPlatform,
+  startNativeEmergencySiren,
+  stopNativeEmergencySiren,
 } from './capacitorBridge';
 import {
   CompressedImageResult,
@@ -1546,6 +1548,7 @@ export async function dispatchOrQueueSosAlert(
           body: previewBody,
           eventType: 'sos_emergency',
           alertId: savedAlert.id,
+          urgentAlarm: true,
         })
       )
     );
@@ -1627,12 +1630,24 @@ export async function processSosRetryQueue(
 export function startSosSirenRingtone(options?: {
   maxDurationMs?: number;
   onAutoStop?: () => void;
+  title?: string;
+  body?: string;
+  kind?: 'sos' | 'overdue' | 'moved';
 }): () => void {
   let stopped = false;
   let cycleIntervalId: number | null = null;
   let maxTimerId: number | null = null;
   let audioCtx: AudioContext | null = null;
   let unlockAttached = false;
+
+  void startNativeEmergencySiren({
+    title: options?.title || 'SOS Emergency Alert',
+    body:
+      options?.body ||
+      'Family member needs urgent help! Tap to open app & view live GPS.',
+    kind: options?.kind || 'sos',
+    maxDurationMs: options?.maxDurationMs || 120_000,
+  });
 
   const tryUnlockAudio = () => {
     if (stopped || !audioCtx) return;
@@ -1701,8 +1716,8 @@ export function startSosSirenRingtone(options?: {
 
       const masterGain = ctx.createGain();
       masterGain.gain.setValueAtTime(0.0001, now);
-      masterGain.gain.linearRampToValueAtTime(0.32, now + 0.04);
-      masterGain.gain.setValueAtTime(0.32, now + 2.15);
+      masterGain.gain.linearRampToValueAtTime(0.85, now + 0.04);
+      masterGain.gain.setValueAtTime(0.85, now + 2.15);
       masterGain.gain.exponentialRampToValueAtTime(0.0001, now + 2.35);
 
       filter.connect(compressor);
@@ -1778,6 +1793,7 @@ export function startSosSirenRingtone(options?: {
       void audioCtx.close().catch(() => undefined);
       audioCtx = null;
     }
+    void stopNativeEmergencySiren();
   };
 
   playSirenCycle();

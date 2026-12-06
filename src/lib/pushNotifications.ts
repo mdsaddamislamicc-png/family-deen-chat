@@ -763,6 +763,8 @@ export async function triggerServerPushNotification(params: {
   alertId?: string;
   callId?: string;
   callType?: 'video' | 'voice';
+  messageId?: string;
+  urgentAlarm?: boolean;
 }): Promise<void> {
   try {
     const {

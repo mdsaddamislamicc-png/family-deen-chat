@@ -1464,6 +1464,20 @@ function isMissingHardwareMetadataColumnError(
   );
 }
 
+function isMissingImei2ColumnError(
+  err: { code?: string; message?: string } | null | undefined
+): boolean {
+  if (!err) return false;
+  const msg = (err.message || '').toLowerCase();
+  return (
+    msg.includes('emergency_imei_2') &&
+    (err.code === '42703' ||
+      err.code === 'PGRST204' ||
+      msg.includes('column') ||
+      msg.includes('schema cache'))
+  );
+}
+
 export interface DeviceSessionSyncResult {
   terminated: boolean;
   reason: 'blocked' | 'force_logout' | null;
@@ -2261,12 +2275,15 @@ export interface CurrentDeviceVaultSnapshot {
   androidId: string | null;
   networkOperator: string | null;
   emergencyImei: string | null;
+  emergencyImei2: string | null;
   emergencyImeiUpdatedAt: string | null;
   needsSqlMigration: boolean;
+  imei2ColumnMissing?: boolean;
 }
 
 /**
- * Loads the current member's own hardware summary and optional saved Emergency IMEI.
+ * Loads the current member's own hardware summary (including dual-SIM carriers)
+ * and optional saved Emergency IMEI 1 & IMEI 2.
  * Strictly queries `auth.uid() = user_id` under `public.user_devices` RLS.
  */
 export async function loadCurrentDeviceEmergencyImei(
@@ -2288,31 +2305,55 @@ export async function loadCurrentDeviceEmergencyImei(
     androidId: env.androidId ?? null,
     networkOperator: env.networkOperator ?? null,
     emergencyImei: null,
+    emergencyImei2: null,
     emergencyImeiUpdatedAt: null,
     needsSqlMigration: false,
+    imei2ColumnMissing: false,
   };
 
   if (!userId) return baseSnapshot;
 
   try {
     const deviceId = getOrCreateBrowserDeviceId();
-    const { data, error } = await supabase
+    let imei2ColumnMissing = false;
+    let rows: Partial<UserDeviceRecord>[] = [];
+
+    const primaryRes = await supabase
       .from('user_devices')
       .select(
-        'id, device_id, device_type, os, browser, user_agent, android_id, device_brand, device_model, network_operator, emergency_imei, emergency_imei_updated_at'
+        'id, device_id, device_type, os, browser, user_agent, android_id, device_brand, device_model, network_operator, emergency_imei, emergency_imei_2, emergency_imei_updated_at'
       )
       .eq('user_id', userId)
       .order('last_active_at', { ascending: false })
       .limit(10);
 
-    if (error) {
-      if (isMissingHardwareMetadataColumnError(error)) {
+    if (primaryRes.error) {
+      if (isMissingImei2ColumnError(primaryRes.error)) {
+        imei2ColumnMissing = true;
+        const legacyRes = await supabase
+          .from('user_devices')
+          .select(
+            'id, device_id, device_type, os, browser, user_agent, android_id, device_brand, device_model, network_operator, emergency_imei, emergency_imei_updated_at'
+          )
+          .eq('user_id', userId)
+          .order('last_active_at', { ascending: false })
+          .limit(10);
+        if (legacyRes.error) {
+          if (isMissingHardwareMetadataColumnError(legacyRes.error)) {
+            return { ...baseSnapshot, needsSqlMigration: true };
+          }
+          return baseSnapshot;
+        }
+        rows = (legacyRes.data || []) as Partial<UserDeviceRecord>[];
+      } else if (isMissingHardwareMetadataColumnError(primaryRes.error)) {
         return { ...baseSnapshot, needsSqlMigration: true };
+      } else {
+        return baseSnapshot;
       }
-      return baseSnapshot;
+    } else {
+      rows = (primaryRes.data || []) as Partial<UserDeviceRecord>[];
     }
 
-    const rows = (data || []) as Partial<UserDeviceRecord>[];
     const currentRow =
       rows.find((r) => r.device_id === deviceId) ||
       (env.androidId
@@ -2325,7 +2366,7 @@ export async function loadCurrentDeviceEmergencyImei(
       rows[0] ||
       null;
 
-    if (!currentRow) return baseSnapshot;
+    if (!currentRow) return { ...baseSnapshot, imei2ColumnMissing };
 
     const brand = env.brand || currentRow.device_brand || null;
     const model = env.exactModel || currentRow.device_model || env.model || null;
@@ -2349,8 +2390,10 @@ export async function loadCurrentDeviceEmergencyImei(
       networkOperator:
         env.networkOperator || currentRow.network_operator || null,
       emergencyImei: currentRow.emergency_imei || null,
+      emergencyImei2: currentRow.emergency_imei_2 || null,
       emergencyImeiUpdatedAt: currentRow.emergency_imei_updated_at || null,
       needsSqlMigration: false,
+      imei2ColumnMissing,
     };
   } catch {
     return baseSnapshot;
@@ -2358,15 +2401,18 @@ export async function loadCurrentDeviceEmergencyImei(
 }
 
 /**
- * Saves or clears the optional Emergency IMEI on the current user's own device row.
- * Never caches raw IMEI in localStorage or writes it to public.profiles.
+ * Saves or clears the optional Emergency IMEI 1 (and optional IMEI 2 for dual-SIM phones)
+ * on the current user's own device row.
+ * Never caches raw IMEIs in localStorage or writes them to public.profiles.
  */
 export async function saveCurrentDeviceEmergencyImei(
   userId: string,
-  rawImei: string
+  rawImei1: string,
+  rawImei2?: string
 ): Promise<{
   ok: boolean;
   savedImei: string | null;
+  savedImei2: string | null;
   updatedAt: string | null;
   luhnHint?: string;
   needsSql?: boolean;
@@ -2376,24 +2422,68 @@ export async function saveCurrentDeviceEmergencyImei(
     return {
       ok: false,
       savedImei: null,
+      savedImei2: null,
       updatedAt: null,
       error: 'Please sign in first to save your device IMEI.',
     };
   }
 
-  const validation = normalizeAndValidateEmergencyImei(rawImei);
-  if (!validation.valid) {
+  const validation1 = normalizeAndValidateEmergencyImei(rawImei1);
+  if (!validation1.valid) {
     return {
       ok: false,
       savedImei: null,
+      savedImei2: null,
       updatedAt: null,
-      error: validation.error,
+      error: `IMEI 1: ${validation1.error || 'Invalid IMEI format.'}`,
     };
   }
 
+  const includesImei2 = rawImei2 !== undefined;
+  const validation2 = includesImei2
+    ? normalizeAndValidateEmergencyImei(rawImei2)
+    : { valid: true, normalized: null as string | null, luhnHint: undefined };
+
+  if (!validation2.valid) {
+    return {
+      ok: false,
+      savedImei: null,
+      savedImei2: null,
+      updatedAt: null,
+      error: `IMEI 2: ${validation2.error || 'Invalid IMEI format.'}`,
+    };
+  }
+
+  if (
+    includesImei2 &&
+    validation1.normalized &&
+    validation2.normalized &&
+    validation1.normalized === validation2.normalized
+  ) {
+    return {
+      ok: false,
+      savedImei: null,
+      savedImei2: null,
+      updatedAt: null,
+      error: 'IMEI 1 and IMEI 2 must be different numbers (dial *#06# to check both slots).',
+    };
+  }
+
+  const combinedLuhnHint =
+    validation1.luhnHint && validation2.luhnHint
+      ? 'Saved, though please double-check both IMEI digits via *#06#.'
+      : validation1.luhnHint
+        ? `IMEI 1: ${validation1.luhnHint}`
+        : validation2.luhnHint
+          ? `IMEI 2: ${validation2.luhnHint}`
+          : undefined;
+
   const deviceId = getOrCreateBrowserDeviceId();
   const nowIso = new Date().toISOString();
-  const nextUpdatedAt = validation.normalized ? nowIso : null;
+  const hasAnyImei = Boolean(
+    validation1.normalized || (includesImei2 && validation2.normalized)
+  );
+  const nextUpdatedAt = hasAnyImei ? nowIso : null;
 
   try {
     const { data: existingRows, error: fetchErr } = await supabase
@@ -2408,6 +2498,7 @@ export async function saveCurrentDeviceEmergencyImei(
         return {
           ok: false,
           savedImei: null,
+          savedImei2: null,
           updatedAt: null,
           needsSql: true,
           error:
@@ -2417,6 +2508,7 @@ export async function saveCurrentDeviceEmergencyImei(
       return {
         ok: false,
         savedImei: null,
+        savedImei2: null,
         updatedAt: null,
         error: 'Could not reach server. Please try again.',
       };
@@ -2426,28 +2518,67 @@ export async function saveCurrentDeviceEmergencyImei(
     const existingId = (existingRows?.[0] as { id?: string } | undefined)?.id;
 
     if (existingId) {
+      const baseUpdatePayload: Record<string, unknown> = {
+        emergency_imei: validation1.normalized,
+        emergency_imei_updated_at: nextUpdatedAt,
+        ...(env.androidId ? { android_id: env.androidId } : {}),
+        ...(env.brand ? { device_brand: env.brand } : {}),
+        ...(env.exactModel ? { device_model: env.exactModel } : {}),
+        ...(env.androidSdkInt ? { android_sdk_int: env.androidSdkInt } : {}),
+        ...(env.networkOperator
+          ? { network_operator: env.networkOperator }
+          : {}),
+        updated_at: nowIso,
+      };
+      const fullUpdatePayload = includesImei2
+        ? { ...baseUpdatePayload, emergency_imei_2: validation2.normalized }
+        : baseUpdatePayload;
+
       const { error: updateErr } = await supabase
         .from('user_devices')
-        .update({
-          emergency_imei: validation.normalized,
-          emergency_imei_updated_at: nextUpdatedAt,
-          ...(env.androidId ? { android_id: env.androidId } : {}),
-          ...(env.brand ? { device_brand: env.brand } : {}),
-          ...(env.exactModel ? { device_model: env.exactModel } : {}),
-          ...(env.androidSdkInt ? { android_sdk_int: env.androidSdkInt } : {}),
-          ...(env.networkOperator
-            ? { network_operator: env.networkOperator }
-            : {}),
-          updated_at: nowIso,
-        })
+        .update(fullUpdatePayload)
         .eq('id', existingId)
         .eq('user_id', userId);
 
       if (updateErr) {
+        if (includesImei2 && isMissingImei2ColumnError(updateErr)) {
+          // Gracefully save IMEI 1 even before Super Admin runs ADD COLUMN emergency_imei_2 SQL
+          const legacyRetry = await supabase
+            .from('user_devices')
+            .update({
+              ...baseUpdatePayload,
+              emergency_imei_updated_at: validation1.normalized ? nowIso : null,
+            })
+            .eq('id', existingId)
+            .eq('user_id', userId);
+
+          if (!legacyRetry.error && !validation2.normalized) {
+            return {
+              ok: true,
+              savedImei: validation1.normalized,
+              savedImei2: null,
+              updatedAt: validation1.normalized ? nowIso : null,
+              luhnHint: validation1.luhnHint,
+            };
+          }
+          return {
+            ok: false,
+            savedImei: legacyRetry.error ? null : validation1.normalized,
+            savedImei2: null,
+            updatedAt:
+              !legacyRetry.error && validation1.normalized ? nowIso : null,
+            needsSql: true,
+            error:
+              !legacyRetry.error && validation1.normalized
+                ? 'IMEI 1 saved! For IMEI 2, ask the Super Admin to run the updated Device Audit SQL (adds emergency_imei_2).'
+                : 'IMEI 2 requires a quick DB column update. Ask the Super Admin to run the updated Device Audit SQL.',
+          };
+        }
         if (isMissingHardwareMetadataColumnError(updateErr)) {
           return {
             ok: false,
             savedImei: null,
+            savedImei2: null,
             updatedAt: null,
             needsSql: true,
             error:
@@ -2457,6 +2588,7 @@ export async function saveCurrentDeviceEmergencyImei(
         return {
           ok: false,
           savedImei: null,
+          savedImei2: null,
           updatedAt: null,
           error: 'Could not save IMEI right now. Please try again.',
         };
@@ -2464,14 +2596,15 @@ export async function saveCurrentDeviceEmergencyImei(
 
       return {
         ok: true,
-        savedImei: validation.normalized,
+        savedImei: validation1.normalized,
+        savedImei2: includesImei2 ? validation2.normalized : null,
         updatedAt: nextUpdatedAt,
-        luhnHint: validation.luhnHint,
+        luhnHint: combinedLuhnHint,
       };
     }
 
     // Create current device row if it has not been synced yet
-    const { error: insertErr } = await supabase.from('user_devices').insert({
+    const baseInsertPayload: Record<string, unknown> = {
       user_id: userId,
       device_id: deviceId,
       device_type: env.deviceType,
@@ -2483,7 +2616,7 @@ export async function saveCurrentDeviceEmergencyImei(
       device_model: env.exactModel ?? null,
       android_sdk_int: env.androidSdkInt ?? null,
       network_operator: env.networkOperator ?? null,
-      emergency_imei: validation.normalized,
+      emergency_imei: validation1.normalized,
       emergency_imei_updated_at: nextUpdatedAt,
       first_seen_at: nowIso,
       last_active_at: nowIso,
@@ -2491,9 +2624,43 @@ export async function saveCurrentDeviceEmergencyImei(
       is_trusted: false,
       is_blocked: false,
       updated_at: nowIso,
-    });
+    };
+    const fullInsertPayload = includesImei2
+      ? { ...baseInsertPayload, emergency_imei_2: validation2.normalized }
+      : baseInsertPayload;
+
+    const { error: insertErr } = await supabase
+      .from('user_devices')
+      .insert(fullInsertPayload);
 
     if (insertErr) {
+      if (includesImei2 && isMissingImei2ColumnError(insertErr)) {
+        const legacyInsert = await supabase.from('user_devices').insert({
+          ...baseInsertPayload,
+          emergency_imei_updated_at: validation1.normalized ? nowIso : null,
+        });
+        if (!legacyInsert.error && !validation2.normalized) {
+          return {
+            ok: true,
+            savedImei: validation1.normalized,
+            savedImei2: null,
+            updatedAt: validation1.normalized ? nowIso : null,
+            luhnHint: validation1.luhnHint,
+          };
+        }
+        return {
+          ok: false,
+          savedImei: legacyInsert.error ? null : validation1.normalized,
+          savedImei2: null,
+          updatedAt:
+            !legacyInsert.error && validation1.normalized ? nowIso : null,
+          needsSql: true,
+          error:
+            !legacyInsert.error && validation1.normalized
+              ? 'IMEI 1 saved! For IMEI 2, ask the Super Admin to run the updated Device Audit SQL (adds emergency_imei_2).'
+              : 'IMEI 2 requires a quick DB column update. Ask the Super Admin to run the updated Device Audit SQL.',
+        };
+      }
       if (
         isMissingHardwareMetadataColumnError(insertErr) ||
         isSchemaMissingError(insertErr)
@@ -2501,6 +2668,7 @@ export async function saveCurrentDeviceEmergencyImei(
         return {
           ok: false,
           savedImei: null,
+          savedImei2: null,
           updatedAt: null,
           needsSql: true,
           error:
@@ -2510,6 +2678,7 @@ export async function saveCurrentDeviceEmergencyImei(
       return {
         ok: false,
         savedImei: null,
+        savedImei2: null,
         updatedAt: null,
         error: 'Could not save IMEI right now. Please try again.',
       };
@@ -2517,17 +2686,20 @@ export async function saveCurrentDeviceEmergencyImei(
 
     return {
       ok: true,
-      savedImei: validation.normalized,
+      savedImei: validation1.normalized,
+      savedImei2: includesImei2 ? validation2.normalized : null,
       updatedAt: nextUpdatedAt,
-      luhnHint: validation.luhnHint,
+      luhnHint: combinedLuhnHint,
     };
   } catch {
     return {
       ok: false,
       savedImei: null,
+      savedImei2: null,
       updatedAt: null,
       error: 'Could not save IMEI right now. Please try again.',
     };
   }
 }
+
 

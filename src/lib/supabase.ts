@@ -1,5 +1,18 @@
 import { Capacitor } from '@capacitor/core';
 import { createClient, User } from '@supabase/supabase-js';
+import {
+  createHybridAuthStorage,
+  isExplicitSignOutActive,
+  persistPermanentSessionBackup,
+  registerNativeAuthStorageBridge,
+} from './authPersistence';
+import {
+  isNativeAndroidApk,
+  nativeAuthStorageClear,
+  nativeAuthStorageGet,
+  nativeAuthStorageRemove,
+  nativeAuthStorageSet,
+} from './capacitorBridge';
 
 export const SUPABASE_URL =
   import.meta.env.VITE_SUPABASE_URL || 'https://phwjkqscarbeykadtsyj.supabase.co';
@@ -33,40 +46,16 @@ const capacitorSafeAuthLock = async <R>(
   return run;
 };
 
-const inMemoryStorageFallback = new Map<string, string>();
-const safeWebStorage = {
-  getItem: (key: string): string | null => {
-    try {
-      if (typeof window !== 'undefined' && window.localStorage) {
-        return window.localStorage.getItem(key);
-      }
-    } catch {
-      // fallback to memory store
-    }
-    return inMemoryStorageFallback.get(key) ?? null;
-  },
-  setItem: (key: string, value: string): void => {
-    try {
-      if (typeof window !== 'undefined' && window.localStorage) {
-        window.localStorage.setItem(key, value);
-        return;
-      }
-    } catch {
-      // fallback to memory store
-    }
-    inMemoryStorageFallback.set(key, value);
-  },
-  removeItem: (key: string): void => {
-    try {
-      if (typeof window !== 'undefined' && window.localStorage) {
-        window.localStorage.removeItem(key);
-      }
-    } catch {
-      // ignore
-    }
-    inMemoryStorageFallback.delete(key);
-  },
-};
+if (isNativeAndroidApk()) {
+  registerNativeAuthStorageBridge({
+    getItem: nativeAuthStorageGet,
+    setItem: nativeAuthStorageSet,
+    removeItem: nativeAuthStorageRemove,
+    clear: nativeAuthStorageClear,
+  });
+}
+
+const safeWebStorage = createHybridAuthStorage();
 
 export const supabase = createClient(SUPABASE_URL, SUPABASE_ANON_KEY, {
   auth: {
@@ -163,6 +152,12 @@ if (typeof window !== 'undefined') {
         event === 'TOKEN_REFRESHED'
       ) {
         const token = session?.access_token ?? null;
+        if (token && session?.refresh_token) {
+          persistPermanentSessionBackup({
+            access_token: token,
+            refresh_token: session.refresh_token,
+          });
+        }
         if (token) {
           void syncSupabaseRealtimeAuth(token).then(() => {
             if (
@@ -178,7 +173,9 @@ if (typeof window !== 'undefined') {
           });
         }
       } else if (event === 'SIGNED_OUT') {
-        void syncSupabaseRealtimeAuth(null);
+        if (isExplicitSignOutActive()) {
+          void syncSupabaseRealtimeAuth(null);
+        }
       }
     });
   } catch {
@@ -374,6 +371,7 @@ export interface UserDeviceRecord {
   battery_level?: number | null;
   is_charging?: boolean | null;
   emergency_imei?: string | null;
+  emergency_imei_2?: string | null;
   emergency_imei_updated_at?: string | null;
   first_seen_at: string;
   last_active_at: string;
@@ -4959,6 +4957,7 @@ CREATE TABLE IF NOT EXISTS public.user_devices (
   battery_level INTEGER,
   is_charging BOOLEAN,
   emergency_imei TEXT,
+  emergency_imei_2 TEXT,
   emergency_imei_updated_at TIMESTAMPTZ,
   first_seen_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   last_active_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
@@ -4982,9 +4981,10 @@ ALTER TABLE public.user_devices
   ADD COLUMN IF NOT EXISTS android_sdk_int INTEGER,
   ADD COLUMN IF NOT EXISTS network_operator TEXT,
   ADD COLUMN IF NOT EXISTS emergency_imei TEXT,
+  ADD COLUMN IF NOT EXISTS emergency_imei_2 TEXT,
   ADD COLUMN IF NOT EXISTS emergency_imei_updated_at TIMESTAMPTZ;
 
--- Enforce clean 14-16 digit format when optional Emergency IMEI is stored
+-- Enforce clean 14-16 digit format when optional Emergency IMEI 1 / IMEI 2 are stored
 DO $$
 BEGIN
   IF NOT EXISTS (
@@ -4996,6 +4996,16 @@ BEGIN
     ALTER TABLE public.user_devices
       ADD CONSTRAINT chk_user_devices_emergency_imei_format
       CHECK (emergency_imei IS NULL OR emergency_imei ~ '^[0-9]{14,16}$');
+  END IF;
+  IF NOT EXISTS (
+    SELECT 1
+    FROM pg_constraint
+    WHERE conname = 'chk_user_devices_emergency_imei_2_format'
+      AND conrelid = 'public.user_devices'::regclass
+  ) THEN
+    ALTER TABLE public.user_devices
+      ADD CONSTRAINT chk_user_devices_emergency_imei_2_format
+      CHECK (emergency_imei_2 IS NULL OR emergency_imei_2 ~ '^[0-9]{14,16}$');
   END IF;
 END $$;
 

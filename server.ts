@@ -433,6 +433,8 @@ interface SendPushRequestBody {
   alertId?: string;
   callId?: string;
   callType?: 'video' | 'voice';
+  messageId?: string;
+  urgentAlarm?: boolean;
 }
 
 async function startServer() {
@@ -1418,6 +1420,11 @@ ${JSON.stringify(texts)}`,
         typeof body.alertId === 'string' ? body.alertId.trim() : '';
       const callType = body.callType === 'voice' ? 'voice' : 'video';
       const callId = typeof body.callId === 'string' ? body.callId.trim() : '';
+      const rawMessageId =
+        typeof body.messageId === 'string' ? body.messageId.trim() : '';
+      const messageId =
+        rawMessageId && rawMessageId.length <= 128 ? rawMessageId : '';
+      const urgentAlarm = body.urgentAlarm === true || isSosEmergency;
 
       if (isIncomingCall && callId) {
         const now = Date.now();
@@ -1516,7 +1523,9 @@ ${JSON.stringify(texts)}`,
                 ? `family-call-${callId}`
                 : `family-call-${callerId}`
               : eventType === 'message'
-                ? `chat-${callerId}`
+                ? messageId
+                  ? `fdc-msg-${messageId}`
+                  : `fdc-msg-${callerId}-${Date.now()}`
                 : `family-deen-${eventType}-${callerId}`;
 
       const reqProto = String(req.headers['x-forwarded-proto'] || req.protocol || 'https')
@@ -1554,7 +1563,10 @@ ${JSON.stringify(texts)}`,
                 : {}),
           urgency: 'high',
           url: targetUrl,
+          ...(messageId ? { messageId } : {}),
+          ...(urgentAlarm ? { urgentAlarm: 'true' } : {}),
           ...(isSosEmergency && alertId ? { alertId } : {}),
+          ...(isSafeCheckIn && alertId ? { alertId } : {}),
           ...(isIncomingCall || eventType === 'call_cancel'
             ? { callId, callType }
             : {}),
@@ -1562,7 +1574,7 @@ ${JSON.stringify(texts)}`,
         },
         android: {
           priority: 'high',
-          collapseKey: notificationTag,
+          ...(eventType === 'message' ? {} : { collapseKey: notificationTag }),
           ...(isIncomingCall
             ? { ttl: 120_000 }
             : eventType === 'call_cancel'

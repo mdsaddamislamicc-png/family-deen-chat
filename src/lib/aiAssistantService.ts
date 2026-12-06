@@ -912,6 +912,20 @@ async function callSupabaseAiAssistantEdgeFunction(params: {
             'Abhi AI service par temporary quota limit hai. Thodi der baad dubara koshish karein.',
         };
       }
+      const isEdgeSendFailed =
+        /failed to send a request to the edge function|unable to send a request to the edge function/i.test(
+          combinedMsg
+        );
+      const isOnline =
+        typeof navigator === 'undefined' || navigator.onLine !== false;
+      if (isEdgeSendFailed && isOnline) {
+        return {
+          ok: false,
+          kind: 'not_deployed',
+          status: status || 404,
+          error: 'Supabase Edge Function "ai-assistant" is not deployed yet.',
+        };
+      }
       if (errObj.isTimeout || isRawNetworkErrorMessage(combinedMsg)) {
         return {
           ok: false,
@@ -1058,26 +1072,115 @@ function buildFriendlyAiUnavailableError(
     : 'AI service abhi uplabdh nahi hai. Thodi der baad dubara koshish karein.';
 }
 
+function buildLiveAiSetupFooter(
+  attempt: Extract<AiTransportAttemptResult, { ok: false }>
+): string {
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    return '*Offline Mode: Aapka internet abhi band hai. Network on hote hi live AI automatic chal padega.*';
+  }
+  if (attempt.kind === 'quota') {
+    return '*Status: Live AI par abhi temporary quota limit hai — thodi der baad dubara koshish karein.*';
+  }
+  if (attempt.kind === 'missing_key') {
+    return '*Live AI Setup Note (Admin): Supabase Edge Function secret `GEMINI_API_KEY` set karein:* `supabase secrets set GEMINI_API_KEY=your_key`';
+  }
+  if (attempt.kind === 'not_deployed') {
+    return '*Live AI Setup Note (Admin): Full Android APK AI ke liye Supabase par `ai-assistant` Edge Function deploy karein (`supabase functions deploy ai-assistant --no-verify-jwt` aur `supabase secrets set GEMINI_API_KEY=...`).*';
+  }
+  return `*Offline Helper Mode: ${buildFriendlyAiUnavailableError(attempt)} Full live AI ke liye ensure karein ki internet on ho aur Supabase Edge Function \`ai-assistant\` deployed ho.*`;
+}
+
 /**
  * Formats genuine verbatim local Quran / Hadith cache matches when Deen Ilm Assistant
  * cannot reach live AI (e.g., offline phone or Edge Function not deployed yet).
- * Never fabricates AI reasoning — shows only authentic matched entries with a clear status note.
+ * Never fabricates AI reasoning — shows only authentic matched entries or clear offline guidance.
  */
 function buildVerbatimLocalDeenResults(
+  message: string,
   snippets: AiContextSnippet[],
-  reasonMessage: string
-): string | null {
+  attempt: Extract<AiTransportAttemptResult, { ok: false }>
+): string {
+  const footer = buildLiveAiSetupFooter(attempt);
   const authenticEntries = snippets.filter(
     (s) => s.sourceType === 'quran' || s.sourceType === 'hadith'
   );
-  if (authenticEntries.length === 0) {
-    return null;
+  if (authenticEntries.length > 0) {
+    const lines = authenticEntries.slice(0, 5).map((item, idx) => {
+      const tag = item.sourceType === 'quran' ? 'Al-Quran' : 'Al-Hadith';
+      return `${idx + 1}. **[${tag}] ${item.reference}**\n${item.text}`;
+    });
+    return `**Offline Quran & Hadith Matches** *(Local Cache)*\n\n${lines.join('\n\n')}\n\n---\n${footer}\n*Tafseeli fiqhi rehnumai ke liye apne qareebi Mufti ya Aalim se rabta karein.*`;
   }
-  const lines = authenticEntries.slice(0, 5).map((item, idx) => {
-    const tag = item.sourceType === 'quran' ? 'Al-Quran' : 'Al-Hadith';
-    return `${idx + 1}. **[${tag}] ${item.reference}**\n${item.text}`;
-  });
-  return `**Offline / Direct Quran & Hadith Matches** *(Live AI abhi connect nahi hui)*\n\n${lines.join('\n\n')}\n\n---\n*Note: ${reasonMessage} Tafseeli fiqhi rehnumai ke liye apne qareebi Mufti ya Aalim se rabta karein.*`;
+
+  const lower = (message || '').trim().toLowerCase();
+  const isGreeting =
+    /^(assalam|asalam|salam|salaam|walaikum|hi|hello|hey|hlo|kaise ho|kya haal)\b/.test(
+      lower
+    );
+
+  if (isGreeting) {
+    return `**Wa Alaikum Assalam wa Rahmatullahi wa Barakatuh!** *(Offline Deen Cache Mode)*\n\nMain abhi aapke phone ke **local Quran & Hadith cache** se seedha search kar sakta hoon. Niche diye topics try karein:\n- **Surah ya Ayat:** \`Ayatul Kursi\`, \`Surah Fatiha\`, \`Surah Yaseen\`, \`Surah Ikhlas\`\n- **Topics:** \`Namaz\`, \`Jummah\`, \`Roza\`, \`Zakat\`, \`Sabr\`, \`Walidain\`, \`Dua\`, \`Tauba\`\n\n---\n${footer}`;
+  }
+
+  return `**Offline Deen Search Mode**\n\nIs sawal ka exact match local cached Quran/Hadith mein nahi mila. Seedha authentic ayat ya hadith dekhne ke liye **ek simple keyword** likhein (jaise \`Surah Fatiha\`, \`Sabr\`, \`Namaz\`, \`Roza\`, \`Dua\`, \`Walidain\`, \`Zakat\`) ya **Quran / Hadith Library** tab kholein.\n\n---\n${footer}`;
+}
+
+/**
+ * Provides clearly labeled offline Hinglish smart templates for General AI Helper
+ * whenever live Supabase Edge Function AI is offline or not yet deployed,
+ * avoiding a raw red error screen inside the native Android APK.
+ */
+function buildOfflineGeneralAiTemplateReply(params: {
+  message: string;
+  attempt: Extract<AiTransportAttemptResult, { ok: false }>;
+  hasImage: boolean;
+  decodedQrTexts?: string[];
+}): string {
+  const { message, attempt, hasImage, decodedQrTexts } = params;
+  const footer = buildLiveAiSetupFooter(attempt);
+  const lower = (message || '').trim().toLowerCase();
+
+  if (hasImage) {
+    const qrBlock =
+      decodedQrTexts && decodedQrTexts.length > 0
+        ? `**Locally Decoded QR / Barcode:**\n${decodedQrTexts.map((q, i) => `${i + 1}. \`${q}\``).join('\n')}\n\n`
+        : '';
+    return `**Offline Smart Helper**\n\n${qrBlock}Photo ka detail AI scan karne ke liye live **ai-assistant** service zaroori hai (abhi offline mode active hai). QR / barcode code upar copy kiya ja sakta hai.\n\n---\n${footer}`;
+  }
+
+  if (/\b(eid|jummah|jumma|jumah)\b/.test(lower)) {
+    return `**Ready-to-Copy Family Messages** *(Offline Smart Template)*\n\n**1. Jummah Mubarak (Family ke liye):**\nAssalamualaikum! Aap sabhi gharwalon ko dil se Jummah Mubarak. Allah Ta'ala hamare parivaar par apni rehmat, sehat, sukoon aur barkat hamesha banaye rakhe. Ameen.\n\n**2. Eid Mubarak (Family & Rishtedaron ke liye):**\nAssalamualaikum! Aapko aur aapke poore parivaar ko Eid Mubarak! Allah aapki har dua aur ibadat qubool farmaye aur ghar ko khushiyon se bhar de. Ameen.\n\n**3. Short Pyara Message:**\nJummah / Eid Mubarak! Duaon mein humein bhi zaroor yaad rakhein.\n\n---\n${footer}`;
+  }
+
+  if (/\b(ramzan|ramadan|sehri|iftar|shab|tarawih|roza)\b/.test(lower)) {
+    return `**Ramzan & Mubarakbad Templates** *(Offline Smart Template)*\n\n**1. Ramzan Mubarak:**\nAssalamualaikum! Aap sabko maah-e-Ramzan ki dili mubarakbad. Allah humein poore roza, namaz aur tilawat ki taufeeq ata farmaye. Ameen.\n\n**2. Iftar / Sehri Dua Reminder:**\nAssalamualaikum! Sehri / Iftar ke waqt apne poore parivaar ki sehat aur hifazat ke liye khas dua karein.\n\n---\n${footer}`;
+  }
+
+  if (/\b(nikah|shaadi|shadi|wedding|anniversary|mubarak|birthday|janamdin)\b/.test(lower)) {
+    return `**Family Mubarakbad Templates** *(Offline Smart Template)*\n\n**1. Nikah / Shaadi Mubarak:**\nAssalamualaikum! Dil se bahut-bahut mubarakbad. *Barakallahu lakuma wa baraka alaikuma wa jama'a bainakuma fi khair.* Allah naye safar mein hamesha mohabbat aur barkat de. Ameen.\n\n**2. Salgirah / Anniversary / Khushi ka Mauqa:**\nAllah aapko lambi umr, achhi sehat, imaan ki mazbooti aur dher saari khushiyan ata farmaye. Ameen.\n\n---\n${footer}`;
+  }
+
+  if (/\b(shifa|bimar|bimari|tabiyat|hospital|health|safar|travel|exam|dua)\b/.test(lower)) {
+    return `**Care & Dua Messages** *(Offline Smart Template)*\n\n**1. Sehat / Shifa ke liye:**\nAssalamualaikum! Allah Ta'ala aapko jald se jald mukammal aur kamila shifa ata farmaye. Himmat rakhein, hum sab aapke liye dua kar rahe hain. Ameen.\n\n**2. Safar ki Dua:**\nAllah aapka safar aasaan aur mehfooz farmaye aur khairiyat se manzil tak pahunchaye. Fi Amanillah!\n\n---\n${footer}`;
+  }
+
+  if (/\b(shukriya|jazak|thank|thanks|thx|meherbani)\b/.test(lower)) {
+    return `**Wa Iyyakum / Aapka Shukriya!** *(Offline Smart Helper)*\n\nJab bhi koi family message, Jummah/Eid wish, dua template, ya offline Quran/Hadith search chahiye ho to zaroor puchein.\n\n---\n${footer}`;
+  }
+
+  if (
+    /^(assalam|asalam|salam|salaam|walaikum|hi|hello|hey|hlo|good morning|good night|subah|shab bakhair|kaise ho|kya haal|how are you)\b/.test(
+      lower
+    )
+  ) {
+    const isSalam = /^(assalam|asalam|salam|salaam|walaikum)\b/.test(lower);
+    const intro = isSalam
+      ? '**Wa Alaikum Assalam wa Rahmatullahi wa Barakatuh!**'
+      : '**Assalamualaikum / Hello!**';
+    return `${intro} *(Offline Smart Helper Mode)*\n\nAbhi live AI server offline/deploy pending hai, lekin main turant in **ready family templates** mein madad kar sakta hoon:\n- \`Eid / Jummah Mubarak message\`\n- \`Ramzan / Iftar wish\`\n- \`Nikah / Birthday / Anniversary mubarakbad\`\n- \`Shifa / Safar dua message\`\n- Ya upar **Deen Ilm Assistant** tab mein local **Quran & Hadith** search karein.\n\n---\n${footer}`;
+  }
+
+  return `**Offline Smart Helper Mode**\n\nAapke sawal *"${message.trim().slice(0, 120)}${message.trim().length > 120 ? '…' : ''}"* ka custom live jawab dene ke liye abhi server AI connected nahi hai.\n\n**Abhi offline ready features:**\n- **Family messages:** \`Jummah Mubarak\`, \`Eid Mubarak\`, \`Ramzan\`, \`Nikah / Birthday\`, \`Shifa / Safar dua\`\n- **Deen Library:** Upar **Deen Ilm Assistant** tab mein cached Quran & Hadith search karein\n\n---\n${footer}`;
 }
 
 export async function sendAiAssistantMessage(params: {
@@ -1128,36 +1231,60 @@ export async function sendAiAssistantMessage(params: {
       : {}),
   };
 
-  const attempt = await dispatchAiAssistantPayload({
+  let attempt = await dispatchAiAssistantPayload({
     accessToken,
     body: requestBody,
     timeoutMs: hasImage ? 35_000 : 25_000,
     signal: params.signal,
   });
 
-  if (!attempt.ok) {
-    const friendlyReason = buildFriendlyAiUnavailableError(attempt);
-    if (
-      params.mode === 'deen' &&
-      !hasImage &&
-      attempt.kind !== 'auth' &&
-      params.contextSnippets &&
-      params.contextSnippets.length > 0
-    ) {
-      const localCard = buildVerbatimLocalDeenResults(
-        params.contextSnippets,
-        friendlyReason
-      );
-      if (localCard) {
-        return {
-          reply: localCard,
-          model: 'local-cache',
-          quotaFallback: true,
-          fallbackReason: attempt.kind,
-        };
+  if (!attempt.ok && attempt.kind === 'auth') {
+    try {
+      const refreshed = await supabase.auth.refreshSession();
+      const freshToken = refreshed.data.session?.access_token;
+      if (freshToken && freshToken !== accessToken) {
+        attempt = await dispatchAiAssistantPayload({
+          accessToken: freshToken,
+          body: requestBody,
+          timeoutMs: hasImage ? 35_000 : 25_000,
+          signal: params.signal,
+        });
       }
+    } catch {
+      // Keep original attempt result so offline fallback handles it cleanly
     }
-    throw new Error(friendlyReason);
+  }
+
+  if (!attempt.ok) {
+    if (
+      attempt.kind === 'auth' &&
+      (typeof navigator === 'undefined' || navigator.onLine !== false)
+    ) {
+      throw new Error(buildFriendlyAiUnavailableError(attempt));
+    }
+    if (params.mode === 'deen') {
+      return {
+        reply: buildVerbatimLocalDeenResults(
+          params.message,
+          params.contextSnippets || [],
+          attempt
+        ),
+        model: 'local-cache',
+        quotaFallback: true,
+        fallbackReason: attempt.kind,
+      };
+    }
+    return {
+      reply: buildOfflineGeneralAiTemplateReply({
+        message: params.message,
+        attempt,
+        hasImage,
+        decodedQrTexts: params.decodedQrTexts,
+      }),
+      model: 'local-template',
+      quotaFallback: true,
+      fallbackReason: attempt.kind,
+    };
   }
 
   const json = attempt.data;

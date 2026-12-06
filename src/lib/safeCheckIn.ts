@@ -1,6 +1,8 @@
 import {
   isNativeAndroidApk,
   showNativeAndroidTestNotification,
+  startNativeEmergencySiren,
+  stopNativeEmergencySiren,
 } from './capacitorBridge';
 import { readDeviceBatterySnapshot } from './deviceTelemetry';
 import { triggerServerPushNotification } from './pushNotifications';
@@ -684,6 +686,8 @@ export function stopSafeCheckAlarm(): void {
   } catch {
     // ignore vibration stop errors
   }
+
+  void stopNativeEmergencySiren();
 }
 
 /**
@@ -870,6 +874,18 @@ export function playSafeCheckChime(
 
   if (isEmergencyAlarm) {
     stopSafeCheckAlarm();
+    void startNativeEmergencySiren({
+      title:
+        kind === 'overdue'
+          ? 'Journey Overdue Alert'
+          : 'Safe Check-In Location Alert',
+      body:
+        kind === 'overdue'
+          ? 'Family member has not arrived before ETA! Tap immediately to check live GPS.'
+          : 'Family member moved outside their Safe Check-In zone! Tap to check live GPS.',
+      kind,
+      maxDurationMs: 60_000,
+    });
     const runId = activeAlarmRunId;
     const maxCycles = 12;
     let cycle = 0;
@@ -1601,6 +1617,7 @@ export async function sendSafeCheckInLivePing(
           eventType: 'safe_checkin',
           url: '/?openModal=safe-checkin&tab=family',
           alertId: updated.id,
+          urgentAlarm: true,
         })
       )
     );
@@ -1995,6 +2012,7 @@ export async function triggerJourneyOverdueAlert(
         eventType: 'safe_checkin',
         url: '/?openModal=safe-checkin&tab=family',
         alertId: updated.id,
+        urgentAlarm: true,
       })
     )
   );

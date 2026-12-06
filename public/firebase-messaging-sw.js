@@ -229,6 +229,7 @@ function buildNotificationDisplayFromPayload(rawPayload) {
   const alertId = data.alertId || '';
   const callId = data.callId || '';
   const callType = data.callType || (isIncomingCall ? 'video' : '');
+  const messageId = data.messageId ? String(data.messageId).trim() : '';
 
   const title =
     data.title ||
@@ -276,9 +277,9 @@ function buildNotificationDisplayFromPayload(rawPayload) {
           ? `family-call-${callId}`
           : `family-call-${senderId || 'call'}`
         : isChatMessage
-          ? senderId
-            ? `chat-${senderId}`
-            : 'family-deen-chat'
+          ? messageId
+            ? `fdc-msg-${messageId}`
+            : `fdc-msg-${senderId || 'chat'}-${Date.now()}`
           : senderId
             ? `family-deen-${eventType}-${senderId}`
             : 'family-deen-chat';
@@ -290,7 +291,7 @@ function buildNotificationDisplayFromPayload(rawPayload) {
     icon,
     badge: APP_NOTIFICATION_BADGE_URL,
     tag,
-    renotify: isSosEmergency || isIncomingCall || isSafeCheckIn,
+    renotify: isSosEmergency || isIncomingCall || isSafeCheckIn || isChatMessage,
     requireInteraction: isSosEmergency || isIncomingCall || isSafeCheckIn,
     silent: false,
     ...(isSosEmergency
@@ -322,6 +323,8 @@ function buildNotificationDisplayFromPayload(rawPayload) {
       alertId,
       callId,
       callType,
+      messageId,
+      urgentAlarm: data.urgentAlarm || '',
       rejectToken: data.rejectToken || '',
       urgency:
         data.urgency ||
@@ -332,10 +335,34 @@ function buildNotificationDisplayFromPayload(rawPayload) {
   return { title, options };
 }
 
+const SW_MAX_SEEN_MESSAGE_IDS = 500;
+const swSeenMessageIds = new Set();
+
+function claimSwMessageId(messageId) {
+  const clean = typeof messageId === 'string' ? messageId.trim() : '';
+  if (!clean) return true;
+  if (swSeenMessageIds.has(clean)) return false;
+  swSeenMessageIds.add(clean);
+  while (swSeenMessageIds.size > SW_MAX_SEEN_MESSAGE_IDS) {
+    const oldest = swSeenMessageIds.values().next().value;
+    if (typeof oldest === 'string') {
+      swSeenMessageIds.delete(oldest);
+    } else {
+      break;
+    }
+  }
+  return true;
+}
+
 async function showDeduplicatedNotification(rawPayload) {
   const data = rawPayload && rawPayload.data ? rawPayload.data : {};
   if (data.eventType === 'call_cancel') {
     return dismissCallNotificationsByCallId(data.callId);
+  }
+  if (data.eventType === 'message' && data.messageId) {
+    if (!claimSwMessageId(String(data.messageId))) {
+      return undefined;
+    }
   }
   const { title, options } = buildNotificationDisplayFromPayload(rawPayload);
   if (

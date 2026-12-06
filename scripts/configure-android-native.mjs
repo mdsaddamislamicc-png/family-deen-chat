@@ -19,6 +19,8 @@ const REQUIRED_ANDROID_PERMISSIONS = [
   'android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS',
   'android.permission.RECEIVE_BOOT_COMPLETED',
   'android.permission.FOREGROUND_SERVICE',
+  'android.permission.FOREGROUND_SERVICE_PHONE_CALL',
+  'android.permission.MANAGE_OWN_CALLS',
   'android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK',
   'android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION',
   'android.permission.FOREGROUND_SERVICE_MICROPHONE',
@@ -53,7 +55,7 @@ const KEEP_ALIVE_SERVICE_TAG = `<service
             android:name=".KeepAliveForegroundService"
             android:exported="false"
             android:stopWithTask="false"
-            android:foregroundServiceType="mediaPlayback|microphone|camera|dataSync|specialUse">
+            android:foregroundServiceType="mediaPlayback|phoneCall|microphone|camera|dataSync|specialUse">
             <property
                 android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
                 android:value="Maintains incoming family voice and video call detection when the app is minimized or closed." />
@@ -124,7 +126,9 @@ import android.media.AudioManager;
 import android.media.MediaMetadata;
 import android.media.MediaPlayer;
 import android.media.PlaybackParams;
+import android.media.Ringtone;
 import android.media.RingtoneManager;
+import android.media.ToneGenerator;
 import android.media.session.MediaSession;
 import android.media.session.PlaybackState;
 import android.net.Uri;
@@ -168,6 +172,8 @@ public class KeepAliveForegroundService extends Service {
     public static final String ACTION_NATIVE_INCOMING_CALL = "${APP_PACKAGE}.ACTION_NATIVE_INCOMING_CALL";
     public static final String ACTION_CANCEL_NATIVE_INCOMING_CALL = "${APP_PACKAGE}.ACTION_CANCEL_NATIVE_INCOMING_CALL";
     public static final String ACTION_CLOSE_INCOMING_CALL_UI = "${APP_PACKAGE}.ACTION_CLOSE_INCOMING_CALL_UI";
+    public static final String ACTION_START_EMERGENCY_SIREN = "${APP_PACKAGE}.ACTION_START_EMERGENCY_SIREN";
+    public static final String ACTION_STOP_EMERGENCY_SIREN = "${APP_PACKAGE}.ACTION_STOP_EMERGENCY_SIREN";
 
     public static final String ACTION_PLAY_PLAYLIST = "${APP_PACKAGE}.ACTION_PLAY_PLAYLIST";
     public static final String ACTION_PAUSE_PLAYLIST = "${APP_PACKAGE}.ACTION_PAUSE_PLAYLIST";
@@ -194,12 +200,18 @@ public class KeepAliveForegroundService extends Service {
     public static final String EXTRA_AYAH_INDEX = "ayahIndex";
     public static final String EXTRA_RATE = "rate";
     public static final String EXTRA_LOOP_MODE = "loopMode";
+    public static final String EXTRA_SIREN_KIND = "sirenKind";
+    public static final String EXTRA_SIREN_MAX_MS = "sirenMaxMs";
 
     private static final String CHANNEL_ID = "family_deen_background_session";
     private static final String STANDBY_CHANNEL_ID = "family_deen_call_listener_silent";
     private static final String INCOMING_CALL_CHANNEL_ID = "family_deen_incoming_call_v3";
+    private static final String SOS_ALARM_CHANNEL_ID = "fdc_sos_alarm_v2";
     private static final int NOTIFICATION_ID = 41088;
     public static final int INCOMING_CALL_NOTIFICATION_ID = 41090;
+    public static final int SOS_ALARM_NOTIFICATION_ID = 41095;
+    private static final long DEFAULT_SIREN_MAX_MS = 120_000L;
+    private static final long HARD_CAP_SIREN_MAX_MS = 300_000L;
     private static final long POLL_INTERVAL_RINGING_MS = 2000L;
     private static final long POLL_INTERVAL_SCREEN_ON_BG_MS = 3000L;
     private static final long POLL_INTERVAL_BACKGROUND_MS = 4000L;
@@ -389,9 +401,20 @@ public class KeepAliveForegroundService extends Service {
 
     // Dedicated incoming call ringtone + vibrator (strictly isolated from Quran mediaPlayer)
     private MediaPlayer callRingtonePlayer;
+    private Ringtone callRingtoneFallback;
     private boolean callRingtonePlaying = false;
     private Vibrator callVibrator;
     private boolean callVibrating = false;
+
+    // Dedicated full-volume STREAM_ALARM emergency siren for SOS & urgent Check-In alerts
+    private MediaPlayer sosSirenPlayer;
+    private ToneGenerator sosToneGenerator;
+    private Runnable sosTonePulseRunnable;
+    private Vibrator sosVibrator;
+    private AudioFocusRequest sosAudioFocusRequest;
+    private volatile boolean sosSirenActive = false;
+    private int sosSavedAlarmVolume = -1;
+    private final Runnable sosAutoStopRunnable = () -> stopEmergencySirenInternal(true);
 
     // Background/killed-state native Supabase incoming call watcher
     private HandlerThread callWatcherThread;
@@ -509,13 +532,30 @@ public class KeepAliveForegroundService extends Service {
             ? intent.getAction()
             : ACTION_START_OR_UPDATE;
 
+        if (ACTION_START_EMERGENCY_SIREN.equals(action)) {
+            String sTitle = intent.getStringExtra(EXTRA_TITLE);
+            String sBody = intent.getStringExtra(EXTRA_SUBTITLE);
+            String sKind = intent.getStringExtra(EXTRA_SIREN_KIND);
+            long sMaxMs = intent.getLongExtra(EXTRA_SIREN_MAX_MS, DEFAULT_SIREN_MAX_MS);
+            startEmergencySirenInternal(sTitle, sBody, sKind, sMaxMs);
+            return START_STICKY;
+        }
+
+        if (ACTION_STOP_EMERGENCY_SIREN.equals(action)) {
+            stopEmergencySirenInternal(true);
+            if (!playlistActive && !ttsKeepAliveActive && !manualSessionActive && activeNativeRingingCallId == null && !CallSessionPrefs.isEnabled(getApplicationContext())) {
+                return START_NOT_STICKY;
+            }
+            return START_STICKY;
+        }
+
         if (ACTION_START_CALL_WATCHER.equals(action)) {
             explicitWatcherStop = false;
             if (CallSessionPrefs.isEnabled(getApplicationContext())) {
                 enterStandbyCallWatcherMode();
                 return START_STICKY;
             }
-            if (!playlistActive && !ttsKeepAliveActive && !manualSessionActive && activeNativeRingingCallId == null) {
+            if (!playlistActive && !ttsKeepAliveActive && !manualSessionActive && activeNativeRingingCallId == null && !sosSirenActive) {
                 stopForegroundCompat();
                 stopSelf();
                 return START_NOT_STICKY;
@@ -827,6 +867,7 @@ public class KeepAliveForegroundService extends Service {
         mainHandler.removeCallbacks(callRingTimeoutRunnable);
         cancelIncomingCallNotificationOnly();
         stopIncomingCallRingtoneAndVibration();
+        stopEmergencySirenInternal(false);
         releaseScreenWakeLock();
         clearCallAudioRoute();
         stopActiveTrackEngines();
@@ -1809,6 +1850,25 @@ public class KeepAliveForegroundService extends Service {
                 }
                 nm.createNotificationChannel(callChannel);
             }
+            if (nm != null && nm.getNotificationChannel(SOS_ALARM_CHANNEL_ID) == null) {
+                NotificationChannel sosChannel = new NotificationChannel(
+                    SOS_ALARM_CHANNEL_ID,
+                    "SOS & Safety Alarms",
+                    NotificationManager.IMPORTANCE_HIGH
+                );
+                sosChannel.setDescription("Full-volume emergency SOS and overdue check-in siren alerts.");
+                sosChannel.setLockscreenVisibility(Notification.VISIBILITY_PUBLIC);
+                sosChannel.enableLights(true);
+                sosChannel.setLightColor(0xFFDC2626);
+                sosChannel.enableVibration(true);
+                sosChannel.setSound(null, null);
+                sosChannel.setShowBadge(true);
+                try {
+                    sosChannel.setBypassDnd(true);
+                } catch (Throwable ignored) {
+                }
+                nm.createNotificationChannel(sosChannel);
+            }
         }
     }
 
@@ -2062,6 +2122,34 @@ public class KeepAliveForegroundService extends Service {
                 }
             } catch (Throwable ignored) {
                 callRingtonePlaying = false;
+                // Fallback to Android Ringtone API for OEM ROMs where MediaPlayer blocks default ringtone URI
+                try {
+                    Uri fallbackUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE);
+                    if (fallbackUri == null) {
+                        fallbackUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION);
+                    }
+                    if (fallbackUri != null) {
+                        Ringtone rt = RingtoneManager.getRingtone(getApplicationContext(), fallbackUri);
+                        if (rt != null) {
+                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+                                rt.setAudioAttributes(
+                                    new AudioAttributes.Builder()
+                                        .setUsage(AudioAttributes.USAGE_NOTIFICATION_RINGTONE)
+                                        .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                                        .build()
+                                );
+                            }
+                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                                rt.setLooping(true);
+                            }
+                            rt.play();
+                            callRingtoneFallback = rt;
+                            callRingtonePlaying = true;
+                        }
+                    }
+                } catch (Throwable fallbackIgnored) {
+                    callRingtonePlaying = false;
+                }
             }
         }
 
@@ -2118,11 +2206,307 @@ public class KeepAliveForegroundService extends Service {
             }
             callRingtonePlayer = null;
         }
+        if (callRingtoneFallback != null) {
+            try {
+                if (callRingtoneFallback.isPlaying()) {
+                    callRingtoneFallback.stop();
+                }
+            } catch (Throwable ignored) {
+            }
+            callRingtoneFallback = null;
+        }
         callVibrating = false;
         if (callVibrator != null) {
             try {
                 callVibrator.cancel();
             } catch (Throwable ignored) {
+            }
+        }
+    }
+
+    private void startEmergencySirenInternal(
+        @Nullable String rawTitle,
+        @Nullable String rawBody,
+        @Nullable String rawKind,
+        long requestedMaxMs
+    ) {
+        createNotificationChannel();
+        if (audioManager == null) {
+            audioManager = (AudioManager) getSystemService(Context.AUDIO_SERVICE);
+        }
+
+        String safeTitle = rawTitle != null && !rawTitle.trim().isEmpty()
+            ? rawTitle.trim()
+            : "SOS Emergency Alert";
+        String safeBody = rawBody != null && !rawBody.trim().isEmpty()
+            ? rawBody.trim()
+            : "Emergency siren active. Tap to open app & view live GPS.";
+        String safeKind = rawKind != null && !rawKind.trim().isEmpty()
+            ? rawKind.trim().toLowerCase(Locale.US)
+            : "sos";
+        long clampedMaxMs = Math.min(Math.max(requestedMaxMs, 10_000L), HARD_CAP_SIREN_MAX_MS);
+
+        if (playlistActive && !playlistPaused) {
+            pausePlaylistInternal();
+        }
+
+        acquireLocks();
+        acquireScreenWakeLock();
+
+        // Save previous STREAM_ALARM volume once so we always restore the user's exact setting on stop
+        if (audioManager != null) {
+            try {
+                if (sosSavedAlarmVolume < 0) {
+                    sosSavedAlarmVolume = audioManager.getStreamVolume(AudioManager.STREAM_ALARM);
+                }
+                int maxVol = audioManager.getStreamMaxVolume(AudioManager.STREAM_ALARM);
+                if (maxVol > 0) {
+                    audioManager.setStreamVolume(AudioManager.STREAM_ALARM, maxVol, 0);
+                }
+            } catch (Throwable ignored) {
+                // DND restriction on some devices may deny programmatic volume boost; audio still routes via USAGE_ALARM
+            }
+            try {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    AudioAttributes alarmAttrs = new AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_ALARM)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                        .build();
+                    sosAudioFocusRequest = new AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_EXCLUSIVE)
+                        .setAudioAttributes(alarmAttrs)
+                        .setOnAudioFocusChangeListener(focusChangeListener)
+                        .build();
+                    audioManager.requestAudioFocus(sosAudioFocusRequest);
+                } else {
+                    @SuppressWarnings("deprecation")
+                    int ignoredFocus = audioManager.requestAudioFocus(
+                        focusChangeListener,
+                        AudioManager.STREAM_ALARM,
+                        AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_EXCLUSIVE
+                    );
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+
+        // Stop any previous siren engine without restoring volume yet
+        releaseSosAudioOnly();
+
+        boolean startedPlayer = false;
+        try {
+            Uri alarmUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_ALARM);
+            if (alarmUri == null) {
+                alarmUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE);
+            }
+            if (alarmUri == null) {
+                alarmUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION);
+            }
+            if (alarmUri != null) {
+                MediaPlayer mp = new MediaPlayer();
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+                    mp.setAudioAttributes(
+                        new AudioAttributes.Builder()
+                            .setUsage(AudioAttributes.USAGE_ALARM)
+                            .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                            .build()
+                    );
+                } else {
+                    @SuppressWarnings("deprecation")
+                    int legacyStream = AudioManager.STREAM_ALARM;
+                    mp.setAudioStreamType(legacyStream);
+                }
+                mp.setDataSource(getApplicationContext(), alarmUri);
+                mp.setLooping(true);
+                mp.setVolume(1.0f, 1.0f);
+                mp.prepare();
+                mp.start();
+                sosSirenPlayer = mp;
+                startedPlayer = true;
+            }
+        } catch (Throwable ignored) {
+            startedPlayer = false;
+        }
+
+        // Fallback to loud STREAM_ALARM ToneGenerator pulses if default alarm URI is unavailable
+        if (!startedPlayer) {
+            try {
+                sosToneGenerator = new ToneGenerator(AudioManager.STREAM_ALARM, 100);
+                sosTonePulseRunnable = new Runnable() {
+                    @Override
+                    public void run() {
+                        if (!sosSirenActive || sosToneGenerator == null) return;
+                        try {
+                            sosToneGenerator.startTone(ToneGenerator.TONE_CDMA_EMERGENCY_RINGBACK, 700);
+                        } catch (Throwable ignored) {
+                        }
+                        mainHandler.postDelayed(this, 900L);
+                    }
+                };
+                sosSirenActive = true;
+                mainHandler.post(sosTonePulseRunnable);
+            } catch (Throwable ignored) {
+            }
+        }
+
+        sosSirenActive = true;
+
+        // Continuous USAGE_ALARM vibration (bypasses normal Silent mode)
+        try {
+            if (sosVibrator == null) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    VibratorManager vm = (VibratorManager) getSystemService(Context.VIBRATOR_MANAGER_SERVICE);
+                    if (vm != null) {
+                        sosVibrator = vm.getDefaultVibrator();
+                    }
+                } else {
+                    @SuppressWarnings("deprecation")
+                    Vibrator v = (Vibrator) getSystemService(Context.VIBRATOR_SERVICE);
+                    sosVibrator = v;
+                }
+            }
+            if (sosVibrator != null && sosVibrator.hasVibrator()) {
+                long[] pattern = new long[]{0L, 600L, 200L, 600L, 200L, 1000L};
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    AudioAttributes vibAttrs = new AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_ALARM)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                        .build();
+                    @SuppressWarnings("deprecation")
+                    VibrationEffect effect = VibrationEffect.createWaveform(pattern, 0);
+                    sosVibrator.vibrate(effect, vibAttrs);
+                } else {
+                    @SuppressWarnings("deprecation")
+                    int repeatIdx = 0;
+                    sosVibrator.vibrate(pattern, repeatIdx);
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+
+        // Post bypass-DND full-screen alarm notification with direct Stop Siren button
+        try {
+            Intent launchIntent = new Intent(this, MainActivity.class);
+            launchIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP);
+            launchIntent.putExtra("eventType", "sos".equals(safeKind) ? "sos_emergency" : "safe_checkin");
+            launchIntent.putExtra("urgentAlarm", "true");
+            int piFlags = PendingIntent.FLAG_UPDATE_CURRENT;
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                piFlags |= PendingIntent.FLAG_IMMUTABLE;
+            }
+            PendingIntent launchPi = PendingIntent.getActivity(this, 41095, launchIntent, piFlags);
+
+            Intent stopIntent = new Intent(this, KeepAliveForegroundService.class);
+            stopIntent.setAction(ACTION_STOP_EMERGENCY_SIREN);
+            PendingIntent stopPi = PendingIntent.getService(this, 41096, stopIntent, piFlags);
+
+            int iconRes = getApplicationInfo().icon;
+            if (iconRes == 0) iconRes = android.R.drawable.ic_dialog_alert;
+
+            Notification alarmNotif = new NotificationCompat.Builder(this, SOS_ALARM_CHANNEL_ID)
+                .setSmallIcon(iconRes)
+                .setContentTitle(safeTitle)
+                .setContentText(safeBody)
+                .setStyle(new NotificationCompat.BigTextStyle().bigText(safeBody))
+                .setContentIntent(launchPi)
+                .setFullScreenIntent(launchPi, true)
+                .setPriority(NotificationCompat.PRIORITY_MAX)
+                .setCategory(NotificationCompat.CATEGORY_ALARM)
+                .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+                .setOngoing(true)
+                .setAutoCancel(false)
+                .setOnlyAlertOnce(false)
+                .setColor(0xFFDC2626)
+                .addAction(android.R.drawable.ic_lock_silent_mode, "Stop Siren", stopPi)
+                .build();
+
+            if (!playlistActive && !ttsKeepAliveActive && !manualSessionActive && activeNativeRingingCallId == null) {
+                startForegroundCompat(alarmNotif, "emergency_siren", "voice");
+            }
+            NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
+            if (nm != null) {
+                nm.notify(SOS_ALARM_NOTIFICATION_ID, alarmNotif);
+            }
+        } catch (Throwable ignored) {
+        }
+
+        mainHandler.removeCallbacks(sosAutoStopRunnable);
+        mainHandler.postDelayed(sosAutoStopRunnable, clampedMaxMs);
+    }
+
+    private void releaseSosAudioOnly() {
+        if (sosTonePulseRunnable != null) {
+            mainHandler.removeCallbacks(sosTonePulseRunnable);
+            sosTonePulseRunnable = null;
+        }
+        if (sosSirenPlayer != null) {
+            try {
+                if (sosSirenPlayer.isPlaying()) {
+                    sosSirenPlayer.stop();
+                }
+            } catch (Throwable ignored) {
+            }
+            try {
+                sosSirenPlayer.release();
+            } catch (Throwable ignored) {
+            }
+            sosSirenPlayer = null;
+        }
+        if (sosToneGenerator != null) {
+            try {
+                sosToneGenerator.stopTone();
+                sosToneGenerator.release();
+            } catch (Throwable ignored) {
+            }
+            sosToneGenerator = null;
+        }
+    }
+
+    private void stopEmergencySirenInternal(boolean mayStopService) {
+        sosSirenActive = false;
+        mainHandler.removeCallbacks(sosAutoStopRunnable);
+        releaseSosAudioOnly();
+
+        if (sosVibrator != null) {
+            try {
+                sosVibrator.cancel();
+            } catch (Throwable ignored) {
+            }
+        }
+
+        if (audioManager != null) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && sosAudioFocusRequest != null) {
+                try {
+                    audioManager.abandonAudioFocusRequest(sosAudioFocusRequest);
+                } catch (Throwable ignored) {
+                }
+                sosAudioFocusRequest = null;
+            }
+            if (sosSavedAlarmVolume >= 0) {
+                try {
+                    int maxVol = audioManager.getStreamMaxVolume(AudioManager.STREAM_ALARM);
+                    int restoreVol = Math.min(Math.max(sosSavedAlarmVolume, 0), maxVol);
+                    audioManager.setStreamVolume(AudioManager.STREAM_ALARM, restoreVol, 0);
+                } catch (Throwable ignored) {
+                }
+                sosSavedAlarmVolume = -1;
+            }
+        }
+
+        try {
+            NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
+            if (nm != null) {
+                nm.cancel(SOS_ALARM_NOTIFICATION_ID);
+            }
+        } catch (Throwable ignored) {
+        }
+
+        if (mayStopService && !playlistActive && !ttsKeepAliveActive && !manualSessionActive && activeNativeRingingCallId == null) {
+            if (CallSessionPrefs.isEnabled(getApplicationContext()) && !explicitWatcherStop) {
+                enterStandbyCallWatcherMode();
+            } else {
+                releaseScreenWakeLock();
+                stopForegroundCompat();
+                stopSelf();
             }
         }
     }
@@ -2260,12 +2644,20 @@ public class KeepAliveForegroundService extends Service {
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 int serviceType = ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK;
-                if ("standby".equals(mode) || "call_ringing".equals(mode)) {
+                if ("call_ringing".equals(mode)) {
+                    if (Build.VERSION.SDK_INT >= 34) {
+                        serviceType = ServiceInfo.FOREGROUND_SERVICE_TYPE_PHONE_CALL;
+                    } else {
+                        serviceType = ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC;
+                    }
+                } else if ("standby".equals(mode)) {
                     if (Build.VERSION.SDK_INT >= 34) {
                         serviceType = ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE;
                     } else {
                         serviceType = ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC;
                     }
+                } else if ("emergency_siren".equals(mode)) {
+                    serviceType = ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK;
                 } else if ("call".equals(mode) && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                     boolean hasMic = ContextCompat.checkSelfPermission(
                         this,
@@ -2520,6 +2912,10 @@ public final class CallSessionPrefs {
     private static final int CONNECT_TIMEOUT_MS = 4500;
     private static final int READ_TIMEOUT_MS = 5000;
     private static final int MAX_DISMISSED_HISTORY = 40;
+    private static final String MSG_DEDUP_PREFS_NAME = "fdc_msg_dedup_prefs";
+    private static final String KEY_SEEN_MSG_IDS = "seen_message_ids_json";
+    private static final int MAX_SEEN_MSG_IDS = 200;
+    private static int msgNotifSeq = 50000;
 
     private static final Object LOCK = new Object();
 
@@ -3084,6 +3480,73 @@ public final class CallSessionPrefs {
             }
         }
         return sb.toString();
+    }
+
+    /**
+     * Thread-safe exact message-ID deduplication shared across FamilyDeenMessagingService (FCM)
+     * and ScreenSecurityPlugin (Realtime local fallback). Returns true the FIRST time an exact
+     * messageId is seen, false on duplicate delivery of the same messageId. Never suppresses
+     * consecutive distinct messages from the same sender.
+     */
+    public static boolean claimMessageNotificationId(Context ctx, @Nullable String messageId) {
+        if (ctx == null || messageId == null) return true;
+        String clean = messageId.trim();
+        if (clean.isEmpty()) return true;
+        synchronized (LOCK) {
+            try {
+                SharedPreferences sp = ctx.getApplicationContext().getSharedPreferences(
+                    MSG_DEDUP_PREFS_NAME,
+                    Context.MODE_PRIVATE
+                );
+                String raw = sp.getString(KEY_SEEN_MSG_IDS, "[]");
+                JSONArray arr;
+                try {
+                    arr = new JSONArray(raw != null ? raw : "[]");
+                } catch (Throwable ignored) {
+                    arr = new JSONArray();
+                }
+                List<String> list = new ArrayList<>();
+                for (int i = 0; i < arr.length(); i++) {
+                    String item = arr.optString(i, "");
+                    if (!item.isEmpty()) {
+                        if (clean.equals(item)) {
+                            return false;
+                        }
+                        list.add(item);
+                    }
+                }
+                list.add(clean);
+                while (list.size() > MAX_SEEN_MSG_IDS) {
+                    list.remove(0);
+                }
+                JSONArray next = new JSONArray();
+                for (String id : list) {
+                    next.put(id);
+                }
+                sp.edit().putString(KEY_SEEN_MSG_IDS, next.toString()).apply();
+                return true;
+            } catch (Throwable ignored) {
+                return true;
+            }
+        }
+    }
+
+    /**
+     * Generates a unique positive Android notification ID per message (offset >= 50000 so it
+     * never collides with ongoing foreground service IDs 41088/41090/41095).
+     */
+    public static int nextMessageNotificationId(@Nullable String messageId) {
+        if (messageId != null && !messageId.trim().isEmpty()) {
+            int hash = messageId.trim().hashCode() & 0x7fffffff;
+            return 50000 + (hash % 2000000000);
+        }
+        synchronized (LOCK) {
+            msgNotifSeq += 1;
+            if (msgNotifSeq > 2000000000 || msgNotifSeq < 50000) {
+                msgNotifSeq = 50000;
+            }
+            return msgNotifSeq;
+        }
     }
 }
 `;
@@ -3828,6 +4291,9 @@ import android.app.NotificationManager;
 import android.app.PendingIntent;
 import android.content.Context;
 import android.content.Intent;
+import android.media.AudioAttributes;
+import android.media.RingtoneManager;
+import android.net.Uri;
 import android.os.Build;
 import android.os.PowerManager;
 import androidx.annotation.NonNull;
@@ -3903,7 +4369,39 @@ public class FamilyDeenMessagingService extends FirebaseMessagingService {
                 return;
             }
 
-            // Data-only non-call messages while app is backgrounded/killed: show a crisp Android notification
+            boolean isSosEmergency = "sos_emergency".equalsIgnoreCase(eventType)
+                || "sos".equalsIgnoreCase(type);
+            boolean isUrgentCheckIn = ("safe_checkin".equalsIgnoreCase(eventType)
+                || "safe_checkin".equalsIgnoreCase(type))
+                && "true".equalsIgnoreCase(safeGet(data, "urgentAlarm"));
+
+            if (isSosEmergency || isUrgentCheckIn) {
+                acquireBriefWakeLock();
+                String sTitle = safeGet(data, "title");
+                if (sTitle.isEmpty()) {
+                    sTitle = isSosEmergency ? "SOS Emergency Alert" : "Safe Check-In Alert";
+                }
+                String sBody = safeGet(data, "body");
+                if (sBody.isEmpty()) {
+                    sBody = isSosEmergency
+                        ? "Triggered an emergency SOS alert! Tap immediately to check live GPS."
+                        : "Urgent family Safe Check-In alert! Tap to check live GPS.";
+                }
+                Intent sirenIntent = new Intent(getApplicationContext(), KeepAliveForegroundService.class);
+                sirenIntent.setAction(KeepAliveForegroundService.ACTION_START_EMERGENCY_SIREN);
+                sirenIntent.putExtra(KeepAliveForegroundService.EXTRA_TITLE, sTitle);
+                sirenIntent.putExtra(KeepAliveForegroundService.EXTRA_SUBTITLE, sBody);
+                sirenIntent.putExtra(KeepAliveForegroundService.EXTRA_SIREN_KIND, isSosEmergency ? "sos" : "overdue");
+                sirenIntent.putExtra(KeepAliveForegroundService.EXTRA_SIREN_MAX_MS, isSosEmergency ? 120_000L : 60_000L);
+                CallSessionPrefs.startWatcherServiceSafely(getApplicationContext(), sirenIntent);
+                try {
+                    PushNotificationsPlugin.sendRemoteMessage(remoteMessage);
+                } catch (Throwable ignored) {
+                }
+                return;
+            }
+
+            // Data-only non-call messages while app is backgrounded/killed: show a distinct Android notification per message
             if (!MainActivity.isInForeground && remoteMessage.getNotification() == null) {
                 String title = safeGet(data, "title");
                 String body = safeGet(data, "body");
@@ -3936,6 +4434,10 @@ public class FamilyDeenMessagingService extends FirebaseMessagingService {
 
     private void showBackgroundDataNotification(String title, String body, Map<String, String> data) {
         try {
+            String messageId = safeGet(data, "messageId");
+            if (!messageId.isEmpty() && !CallSessionPrefs.claimMessageNotificationId(getApplicationContext(), messageId)) {
+                return;
+            }
             NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
             if (nm == null) return;
             String channelId = "family_deen_messages";
@@ -3949,8 +4451,17 @@ public class FamilyDeenMessagingService extends FirebaseMessagingService {
                 ch.enableVibration(true);
                 ch.enableLights(true);
                 ch.setShowBadge(true);
+                Uri defaultSound = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION);
+                if (defaultSound != null) {
+                    AudioAttributes soundAttrs = new AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_NOTIFICATION)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                        .build();
+                    ch.setSound(defaultSound, soundAttrs);
+                }
                 nm.createNotificationChannel(ch);
             }
+            int notifId = CallSessionPrefs.nextMessageNotificationId(messageId);
             Intent launch = new Intent(this, MainActivity.class);
             launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP);
             for (Map.Entry<String, String> entry : data.entrySet()) {
@@ -3962,7 +4473,7 @@ public class FamilyDeenMessagingService extends FirebaseMessagingService {
             }
             PendingIntent pi = PendingIntent.getActivity(
                 this,
-                (int) (System.currentTimeMillis() & 0x7fff),
+                notifId,
                 launch,
                 piFlags
             );
@@ -3975,11 +4486,13 @@ public class FamilyDeenMessagingService extends FirebaseMessagingService {
                 .setStyle(new NotificationCompat.BigTextStyle().bigText(!body.isEmpty() ? body : "New family alert"))
                 .setContentIntent(pi)
                 .setAutoCancel(true)
+                .setOnlyAlertOnce(false)
+                .setCategory(NotificationCompat.CATEGORY_MESSAGE)
                 .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
                 .setPriority(NotificationCompat.PRIORITY_HIGH)
                 .setDefaults(NotificationCompat.DEFAULT_ALL)
                 .build();
-            nm.notify((int) (System.currentTimeMillis() & 0x7fffffff), notif);
+            nm.notify(notifId, notif);
         } catch (Throwable ignored) {
         }
     }
@@ -4570,10 +5083,13 @@ import android.content.ContentResolver;
 import android.content.ContentValues;
 import android.content.Context;
 import android.content.Intent;
+import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
+import android.media.AudioAttributes;
 import android.media.AudioDeviceInfo;
 import android.media.AudioManager;
 import android.media.MediaScannerConnection;
+import android.media.RingtoneManager;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Environment;
@@ -5229,6 +5745,258 @@ public class ScreenSecurityPlugin extends Plugin {
             call.resolve(res);
         } catch (Throwable err) {
             call.reject("Unable to display test notification: " + err.getMessage());
+        }
+    }
+
+    private static final String AUTH_PREFS_NAME = "fdc_auth_prefs";
+    private static final int MAX_AUTH_KEY_LEN = 256;
+
+    @PluginMethod
+    public void authStorageGet(PluginCall call) {
+        Context ctx = getContext();
+        String key = call.getString("key", "");
+        JSObject res = new JSObject();
+        if (ctx == null || key == null || key.isEmpty() || key.length() > MAX_AUTH_KEY_LEN) {
+            res.put("value", JSONObject.NULL);
+            call.resolve(res);
+            return;
+        }
+        try {
+            SharedPreferences sp = ctx.getApplicationContext().getSharedPreferences(AUTH_PREFS_NAME, Context.MODE_PRIVATE);
+            String val = sp.getString(key, null);
+            res.put("value", val != null ? val : JSONObject.NULL);
+            call.resolve(res);
+        } catch (Throwable ignored) {
+            res.put("value", JSONObject.NULL);
+            call.resolve(res);
+        }
+    }
+
+    @PluginMethod
+    public void authStorageSet(PluginCall call) {
+        Context ctx = getContext();
+        String key = call.getString("key", "");
+        String value = call.getString("value", null);
+        JSObject res = new JSObject();
+        if (ctx == null || key == null || key.isEmpty() || key.length() > MAX_AUTH_KEY_LEN || value == null) {
+            res.put("saved", false);
+            call.resolve(res);
+            return;
+        }
+        try {
+            SharedPreferences sp = ctx.getApplicationContext().getSharedPreferences(AUTH_PREFS_NAME, Context.MODE_PRIVATE);
+            sp.edit().putString(key, value).apply();
+            res.put("saved", true);
+            call.resolve(res);
+        } catch (Throwable ignored) {
+            res.put("saved", false);
+            call.resolve(res);
+        }
+    }
+
+    @PluginMethod
+    public void authStorageRemove(PluginCall call) {
+        Context ctx = getContext();
+        String key = call.getString("key", "");
+        JSObject res = new JSObject();
+        if (ctx == null || key == null || key.isEmpty() || key.length() > MAX_AUTH_KEY_LEN) {
+            res.put("removed", false);
+            call.resolve(res);
+            return;
+        }
+        try {
+            SharedPreferences sp = ctx.getApplicationContext().getSharedPreferences(AUTH_PREFS_NAME, Context.MODE_PRIVATE);
+            sp.edit().remove(key).apply();
+            res.put("removed", true);
+            call.resolve(res);
+        } catch (Throwable ignored) {
+            res.put("removed", false);
+            call.resolve(res);
+        }
+    }
+
+    @PluginMethod
+    public void authStorageClear(PluginCall call) {
+        Context ctx = getContext();
+        JSObject res = new JSObject();
+        if (ctx == null) {
+            res.put("cleared", false);
+            call.resolve(res);
+            return;
+        }
+        try {
+            SharedPreferences sp = ctx.getApplicationContext().getSharedPreferences(AUTH_PREFS_NAME, Context.MODE_PRIVATE);
+            sp.edit().clear().apply();
+            res.put("cleared", true);
+            call.resolve(res);
+        } catch (Throwable ignored) {
+            res.put("cleared", false);
+            call.resolve(res);
+        }
+    }
+
+    @PluginMethod
+    public void startEmergencySiren(PluginCall call) {
+        Context ctx = getContext();
+        JSObject res = new JSObject();
+        if (ctx == null) {
+            res.put("started", false);
+            call.resolve(res);
+            return;
+        }
+        try {
+            String title = call.getString("title", "SOS Emergency Alert");
+            String body = call.getString("body", "Emergency siren active. Tap to open app & view live GPS.");
+            String kind = call.getString("kind", "sos");
+            Long maxMsObj = call.getLong("maxDurationMs", 120_000L);
+            long maxMs = maxMsObj != null ? Math.min(Math.max(maxMsObj, 10_000L), 300_000L) : 120_000L;
+            Intent intent = new Intent(ctx.getApplicationContext(), KeepAliveForegroundService.class);
+            intent.setAction(KeepAliveForegroundService.ACTION_START_EMERGENCY_SIREN);
+            intent.putExtra(KeepAliveForegroundService.EXTRA_TITLE, title);
+            intent.putExtra(KeepAliveForegroundService.EXTRA_SUBTITLE, body);
+            intent.putExtra(KeepAliveForegroundService.EXTRA_SIREN_KIND, kind);
+            intent.putExtra(KeepAliveForegroundService.EXTRA_SIREN_MAX_MS, maxMs);
+            CallSessionPrefs.startWatcherServiceSafely(ctx.getApplicationContext(), intent);
+            res.put("started", true);
+            call.resolve(res);
+        } catch (Throwable ignored) {
+            res.put("started", false);
+            call.resolve(res);
+        }
+    }
+
+    @PluginMethod
+    public void stopEmergencySiren(PluginCall call) {
+        Context ctx = getContext();
+        JSObject res = new JSObject();
+        if (ctx == null) {
+            res.put("stopped", false);
+            call.resolve(res);
+            return;
+        }
+        try {
+            Intent intent = new Intent(ctx.getApplicationContext(), KeepAliveForegroundService.class);
+            intent.setAction(KeepAliveForegroundService.ACTION_STOP_EMERGENCY_SIREN);
+            ctx.getApplicationContext().startService(intent);
+            res.put("stopped", true);
+            call.resolve(res);
+        } catch (Throwable ignored) {
+            res.put("stopped", false);
+            call.resolve(res);
+        }
+    }
+
+    @PluginMethod
+    public void showMessageNotification(PluginCall call) {
+        Context ctx = getContext();
+        JSObject res = new JSObject();
+        if (ctx == null) {
+            res.put("triggered", false);
+            call.resolve(res);
+            return;
+        }
+        String messageId = call.getString("messageId", "");
+        String title = call.getString("title", "Family Deen Chat");
+        String body = call.getString("body", "New family message");
+        String senderId = call.getString("senderId", "");
+        String eventType = call.getString("eventType", "message");
+
+        if (messageId != null && !messageId.trim().isEmpty()) {
+            if (!CallSessionPrefs.claimMessageNotificationId(ctx, messageId)) {
+                res.put("triggered", false);
+                res.put("deduplicated", true);
+                call.resolve(res);
+                return;
+            }
+        }
+
+        if (Build.VERSION.SDK_INT >= 33) {
+            int perm = ContextCompat.checkSelfPermission(ctx, "android.permission.POST_NOTIFICATIONS");
+            if (perm != PackageManager.PERMISSION_GRANTED) {
+                res.put("triggered", false);
+                call.resolve(res);
+                return;
+            }
+        }
+
+        try {
+            NotificationManager nm = (NotificationManager) ctx.getSystemService(Context.NOTIFICATION_SERVICE);
+            if (nm == null) {
+                res.put("triggered", false);
+                call.resolve(res);
+                return;
+            }
+            String channelId = "family_deen_messages";
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && nm.getNotificationChannel(channelId) == null) {
+                NotificationChannel ch = new NotificationChannel(
+                    channelId,
+                    "Family Messages & Alerts",
+                    NotificationManager.IMPORTANCE_HIGH
+                );
+                ch.setDescription("Real-time family messages, photos, voice notes, and PDF alerts.");
+                ch.setLockscreenVisibility(Notification.VISIBILITY_PUBLIC);
+                ch.enableVibration(true);
+                ch.enableLights(true);
+                ch.setShowBadge(true);
+                Uri defaultSound = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION);
+                if (defaultSound != null) {
+                    AudioAttributes soundAttrs = new AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_NOTIFICATION)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                        .build();
+                    ch.setSound(defaultSound, soundAttrs);
+                }
+                nm.createNotificationChannel(ch);
+            }
+
+            int notifId = CallSessionPrefs.nextMessageNotificationId(messageId);
+            Intent launchIntent = new Intent(ctx, MainActivity.class);
+            launchIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP);
+            if (senderId != null && !senderId.trim().isEmpty()) {
+                launchIntent.putExtra("senderId", senderId.trim());
+            }
+            if (eventType != null && !eventType.trim().isEmpty()) {
+                launchIntent.putExtra("eventType", eventType.trim());
+            }
+            if (messageId != null && !messageId.trim().isEmpty()) {
+                launchIntent.putExtra("messageId", messageId.trim());
+            }
+            int piFlags = PendingIntent.FLAG_UPDATE_CURRENT;
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                piFlags |= PendingIntent.FLAG_IMMUTABLE;
+            }
+            PendingIntent pendingIntent = PendingIntent.getActivity(ctx, notifId, launchIntent, piFlags);
+
+            int iconRes = ctx.getApplicationInfo().icon;
+            if (iconRes == 0) {
+                iconRes = android.R.drawable.ic_dialog_info;
+            }
+
+            String safeTitle = title != null && !title.trim().isEmpty() ? title.trim() : "Family Deen Chat";
+            String safeBody = body != null && !body.trim().isEmpty() ? body.trim() : "New family message";
+
+            Notification notif = new NotificationCompat.Builder(ctx, channelId)
+                .setSmallIcon(iconRes)
+                .setContentTitle(safeTitle)
+                .setContentText(safeBody)
+                .setStyle(new NotificationCompat.BigTextStyle().bigText(safeBody))
+                .setContentIntent(pendingIntent)
+                .setAutoCancel(true)
+                .setOnlyAlertOnce(false)
+                .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+                .setPriority(NotificationCompat.PRIORITY_HIGH)
+                .setCategory(NotificationCompat.CATEGORY_MESSAGE)
+                .setDefaults(NotificationCompat.DEFAULT_ALL)
+                .build();
+
+            nm.notify(notifId, notif);
+            res.put("triggered", true);
+            res.put("deduplicated", false);
+            res.put("channelId", channelId);
+            call.resolve(res);
+        } catch (Throwable ignored) {
+            res.put("triggered", false);
+            call.resolve(res);
         }
     }
 }
@@ -6798,15 +7566,22 @@ import android.annotation.SuppressLint;
 import android.content.Context;
 import android.os.Build;
 import android.provider.Settings;
+import android.telephony.SubscriptionInfo;
+import android.telephony.SubscriptionManager;
 import android.telephony.TelephonyManager;
 
+import com.getcapacitor.JSArray;
 import com.getcapacitor.JSObject;
 import com.getcapacitor.Plugin;
 import com.getcapacitor.PluginCall;
 import com.getcapacitor.PluginMethod;
 import com.getcapacitor.annotation.CapacitorPlugin;
 
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 
 /**
  * Privacy-safe Android 10-15 hardware fingerprint & network operator reader.
@@ -6904,28 +7679,22 @@ public class DeviceHardwareInfoPlugin extends Plugin {
             }
         }
 
+        List<String> simCarriers = resolveSimCarriers(ctx);
         String networkOperator = "";
-        if (ctx != null) {
-            try {
-                TelephonyManager tm = (TelephonyManager) ctx.getSystemService(Context.TELEPHONY_SERVICE);
-                if (tm != null) {
-                    String activeOp = safeTrim(tm.getNetworkOperatorName());
-                    if (!activeOp.isEmpty() && !activeOp.matches("^[0-9]+$")) {
-                        networkOperator = activeOp;
-                    }
-                    if (networkOperator.isEmpty()) {
-                        String simOp = safeTrim(tm.getSimOperatorName());
-                        if (!simOp.isEmpty() && !simOp.matches("^[0-9]+$")) {
-                            networkOperator = simOp;
-                        }
-                    }
-                    if (networkOperator.isEmpty() && !activeOp.isEmpty()) {
-                        networkOperator = activeOp;
-                    }
+        if (!simCarriers.isEmpty()) {
+            StringBuilder joined = new StringBuilder();
+            for (int i = 0; i < simCarriers.size(); i++) {
+                if (i > 0) {
+                    joined.append(" \\u2022 ");
                 }
-            } catch (Throwable ignored) {
-                networkOperator = "";
+                joined.append(simCarriers.get(i));
             }
+            networkOperator = joined.toString();
+        }
+
+        JSArray carriersArray = new JSArray();
+        for (String c : simCarriers) {
+            carriersArray.put(c);
         }
 
         result.put("androidId", androidId);
@@ -6937,7 +7706,116 @@ public class DeviceHardwareInfoPlugin extends Plugin {
         result.put("androidSdkInt", sdkInt);
         result.put("securityPatch", securityPatch);
         result.put("networkOperator", networkOperator);
+        result.put("simCarriers", carriersArray);
+        result.put("simCount", simCarriers.size());
         call.resolve(result);
+    }
+
+    private static void addCleanCarrier(Map<String, String> unique, CharSequence rawSeq) {
+        if (rawSeq == null || unique.size() >= 3) return;
+        String label = safeTrim(rawSeq.toString());
+        if (label.isEmpty()) return;
+        if (label.matches("^[0-9\\\\s-]+$")) return;
+        String lower = label.toLowerCase(Locale.US);
+        if (
+            "no service".equals(lower) ||
+            "emergency calls only".equals(lower) ||
+            "searching for service".equals(lower) ||
+            "null".equals(lower) ||
+            "none".equals(lower) ||
+            lower.matches("^(sim|card|slot)\\\\s*[0-9]+$")
+        ) {
+            return;
+        }
+        String key = lower.replaceAll("[^a-z0-9]", "");
+        if (key.isEmpty()) return;
+        if (!unique.containsKey(key)) {
+            unique.put(key, label);
+        }
+    }
+
+    private static List<String> resolveSimCarriers(Context ctx) {
+        Map<String, String> unique = new LinkedHashMap<>();
+        if (ctx == null) {
+            return new ArrayList<>();
+        }
+
+        TelephonyManager tm = null;
+        try {
+            tm = (TelephonyManager) ctx.getSystemService(Context.TELEPHONY_SERVICE);
+        } catch (Throwable ignored) {
+            tm = null;
+        }
+
+        // Source 1: SubscriptionManager active dual-SIM list (when permission is available)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP_MR1) {
+            try {
+                SubscriptionManager sm = (SubscriptionManager) ctx.getSystemService(
+                    Context.TELEPHONY_SUBSCRIPTION_SERVICE
+                );
+                if (sm != null) {
+                    try {
+                        List<SubscriptionInfo> infos = sm.getActiveSubscriptionInfoList();
+                        if (infos != null) {
+                            for (SubscriptionInfo info : infos) {
+                                if (info == null) continue;
+                                CharSequence carrier = info.getCarrierName();
+                                CharSequence display = info.getDisplayName();
+                                int before = unique.size();
+                                addCleanCarrier(unique, carrier);
+                                if (unique.size() == before) {
+                                    addCleanCarrier(unique, display);
+                                }
+                            }
+                        }
+                    } catch (SecurityException ignored) {
+                        // READ_PHONE_STATE not granted on Android 10+; fall through to non-privileged sources
+                    }
+                }
+            } catch (Throwable ignored) {
+                // Ignore OEM subscription manager quirks
+            }
+        }
+
+        // Source 2: Non-privileged per-default-subscription TelephonyManager queries (captures voice SIM + data SIM)
+        if (tm != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+            try {
+                int[] subIds = new int[] {
+                    SubscriptionManager.getDefaultVoiceSubscriptionId(),
+                    SubscriptionManager.getDefaultDataSubscriptionId(),
+                    SubscriptionManager.getDefaultSmsSubscriptionId()
+                };
+                for (int subId : subIds) {
+                    if (subId == SubscriptionManager.INVALID_SUBSCRIPTION_ID) continue;
+                    try {
+                        TelephonyManager subTm = tm.createForSubscriptionId(subId);
+                        if (subTm != null) {
+                            addCleanCarrier(unique, subTm.getNetworkOperatorName());
+                            addCleanCarrier(unique, subTm.getSimOperatorName());
+                        }
+                    } catch (Throwable ignored) {
+                    }
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+
+        // Source 3: Primary TelephonyManager fallback
+        if (tm != null) {
+            try {
+                addCleanCarrier(unique, tm.getNetworkOperatorName());
+                addCleanCarrier(unique, tm.getSimOperatorName());
+                if (unique.isEmpty()) {
+                    String rawFallback = safeTrim(tm.getNetworkOperatorName());
+                    if (!rawFallback.isEmpty()) {
+                        unique.put(rawFallback.toLowerCase(Locale.US), rawFallback);
+                    }
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+
+        return new ArrayList<>(unique.values());
     }
 }
 `;
@@ -7962,6 +8840,7 @@ const PHONE_NUMBER_HINT_PLUGIN_JAVA = `package ${APP_PACKAGE};
 
 import android.app.Activity;
 import android.app.PendingIntent;
+import android.accounts.AccountManager;
 import android.content.Intent;
 import androidx.activity.result.ActivityResult;
 import androidx.activity.result.ActivityResultCallback;
@@ -7984,8 +8863,11 @@ import com.google.android.gms.tasks.OnSuccessListener;
 public class PhoneNumberHintPlugin extends Plugin {
 
     private static final String REGISTRY_KEY = "fdc_phone_number_hint_picker";
+    private static final String EMAIL_REGISTRY_KEY = "fdc_google_email_account_picker";
     private ActivityResultLauncher<IntentSenderRequest> hintLauncher = null;
+    private ActivityResultLauncher<Intent> emailLauncher = null;
     private PluginCall pendingHintCall = null;
+    private PluginCall pendingEmailCall = null;
 
     private static String sanitizeHintPhone(String raw) {
         if (raw == null) {
@@ -8076,15 +8958,106 @@ public class PhoneNumberHintPlugin extends Plugin {
         }
     }
 
+    private static String sanitizeHintEmail(String raw) {
+        if (raw == null) {
+            return "";
+        }
+        String trimmed = raw.trim();
+        if (trimmed.isEmpty() || trimmed.length() > 254) {
+            return "";
+        }
+        int atIndex = trimmed.indexOf('@');
+        if (atIndex <= 0 || atIndex >= trimmed.length() - 3) {
+            return "";
+        }
+        if (trimmed.indexOf('@', atIndex + 1) >= 0) {
+            return "";
+        }
+        int dotAfterAt = trimmed.indexOf('.', atIndex + 1);
+        if (dotAfterAt <= atIndex + 1 || dotAfterAt >= trimmed.length() - 1) {
+            return "";
+        }
+        for (int i = 0; i < trimmed.length(); i++) {
+            char ch = trimmed.charAt(i);
+            if (ch <= 32 || ch >= 127) {
+                return "";
+            }
+        }
+        return trimmed;
+    }
+
+    private void ensureEmailLauncherRegistered(final AppCompatActivity activity) {
+        if (emailLauncher != null || activity == null) {
+            return;
+        }
+        emailLauncher = activity.getActivityResultRegistry().register(
+            EMAIL_REGISTRY_KEY,
+            new ActivityResultContracts.StartActivityForResult(),
+            new ActivityResultCallback<ActivityResult>() {
+                @Override
+                public void onActivityResult(ActivityResult result) {
+                    handleEmailActivityResult(result);
+                }
+            }
+        );
+    }
+
+    private void resolvePendingEmail(boolean available, boolean cancelled, String email, String reason) {
+        PluginCall call = pendingEmailCall;
+        pendingEmailCall = null;
+        if (call == null) {
+            return;
+        }
+        JSObject out = new JSObject();
+        out.put("available", available);
+        out.put("cancelled", cancelled);
+        out.put("email", email != null ? email : "");
+        if (reason != null && !reason.isEmpty()) {
+            out.put("reason", reason);
+        }
+        call.resolve(out);
+    }
+
+    private void handleEmailActivityResult(ActivityResult result) {
+        if (result == null || result.getResultCode() != Activity.RESULT_OK) {
+            resolvePendingEmail(true, true, "", "dismissed");
+            return;
+        }
+        Intent data = result.getData();
+        if (data == null) {
+            resolvePendingEmail(true, true, "", "empty");
+            return;
+        }
+        try {
+            String rawEmail = data.getStringExtra(AccountManager.KEY_ACCOUNT_NAME);
+            String cleaned = sanitizeHintEmail(rawEmail);
+            if (cleaned.isEmpty()) {
+                resolvePendingEmail(true, true, "", "invalid");
+            } else {
+                resolvePendingEmail(true, false, cleaned, "");
+            }
+        } catch (Throwable err) {
+            resolvePendingEmail(false, true, "", "unavailable");
+        }
+    }
+
     @Override
     protected void handleOnDestroy() {
         resolvePending(false, true, "", "destroyed");
+        resolvePendingEmail(false, true, "", "destroyed");
         if (hintLauncher != null) {
             try {
                 hintLauncher.unregister();
             } catch (Throwable ignored) {
             }
             hintLauncher = null;
+        }
+        if (emailLauncher != null) {
+            try {
+                emailLauncher.unregister();
+            } catch (Throwable ignored) {
+            }
+            emailLauncher = null;
         }
         super.handleOnDestroy();
     }
@@ -8169,6 +9142,77 @@ public class PhoneNumberHintPlugin extends Plugin {
                         });
                 } catch (Throwable err) {
                     resolvePending(false, false, "", "play_services_unavailable");
+                }
+            }
+        });
+    }
+
+    @PluginMethod
+    public void requestEmailHint(final PluginCall call) {
+        final AppCompatActivity activity = getActivity();
+        if (activity == null || activity.isFinishing()) {
+            JSObject out = new JSObject();
+            out.put("available", false);
+            out.put("cancelled", false);
+            out.put("email", "");
+            out.put("reason", "no_activity");
+            call.resolve(out);
+            return;
+        }
+
+        activity.runOnUiThread(new Runnable() {
+            @Override
+            public void run() {
+                if (pendingEmailCall != null) {
+                    JSObject busy = new JSObject();
+                    busy.put("available", true);
+                    busy.put("cancelled", true);
+                    busy.put("email", "");
+                    busy.put("reason", "busy");
+                    call.resolve(busy);
+                    return;
+                }
+
+                try {
+                    ensureEmailLauncherRegistered(activity);
+                } catch (Throwable err) {
+                    JSObject out = new JSObject();
+                    out.put("available", false);
+                    out.put("cancelled", false);
+                    out.put("email", "");
+                    out.put("reason", "launcher_error");
+                    call.resolve(out);
+                    return;
+                }
+
+                if (emailLauncher == null) {
+                    JSObject out = new JSObject();
+                    out.put("available", false);
+                    out.put("cancelled", false);
+                    out.put("email", "");
+                    out.put("reason", "no_launcher");
+                    call.resolve(out);
+                    return;
+                }
+
+                pendingEmailCall = call;
+                try {
+                    Intent chooser = AccountManager.newChooseAccountIntent(
+                        null,
+                        null,
+                        new String[] { "com.google" },
+                        null,
+                        null,
+                        null,
+                        null
+                    );
+                    if (chooser == null) {
+                        resolvePendingEmail(false, false, "", "no_intent");
+                        return;
+                    }
+                    emailLauncher.launch(chooser);
+                } catch (Throwable err) {
+                    resolvePendingEmail(false, false, "", "chooser_unavailable");
                 }
             }
         });

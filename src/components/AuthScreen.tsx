@@ -49,7 +49,9 @@ import {
   recordDeviceOwnerLocally,
 } from '../lib/deviceTelemetry';
 import {
+  isNativeEmailHintAvailable,
   isNativePhoneHintAvailable,
+  requestNativeEmailHint,
   requestNativePhoneNumberHint,
 } from '../lib/capacitorBridge';
 import {
@@ -82,10 +84,16 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
   const emailInputRef = useRef<HTMLInputElement | null>(null);
   const phoneInputRef = useRef<HTMLInputElement | null>(null);
   const simAutoPromptedRef = useRef(false);
+  const emailAutoPromptedRef = useRef(false);
 
   const [mode, setMode] = useState<AuthMode>('login');
 
   const [email, setEmail] = useState('');
+  const [nativeEmailAvailable] = useState<boolean>(() =>
+    isNativeEmailHintAvailable()
+  );
+  const [pickingEmailAccount, setPickingEmailAccount] = useState(false);
+  const [emailHintStatus, setEmailHintStatus] = useState<string | null>(null);
   const [selectedCountry, setSelectedCountry] = useState<CountryDialOption>(
     DEFAULT_COUNTRY_CODE
   );
@@ -229,6 +237,27 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
       }
     } finally {
       setPickingSimNumber(false);
+    }
+  };
+
+  const handleRequestEmailHint = async (isManualTap: boolean) => {
+    if (!nativeEmailAvailable || pickingEmailAccount) return;
+    setPickingEmailAccount(true);
+    setEmailHintStatus(null);
+    try {
+      const result = await requestNativeEmailHint();
+      if (result.email) {
+        setEmail(result.email);
+        window.setTimeout(() => {
+          emailInputRef.current?.focus();
+        }, 60);
+      } else if (isManualTap && !result.cancelled && !result.available) {
+        setEmailHintStatus(
+          'Gmail picker unavailable on this device — you can type your email manually.'
+        );
+      }
+    } finally {
+      setPickingEmailAccount(false);
     }
   };
 
@@ -863,19 +892,21 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
               </div>
             )}
 
-            {/* Required Verified Email Field */}
+            {/* Required Verified Email Field with Android Google Account Picker */}
             <div>
               <label
-                htmlFor="auth-email"
+                htmlFor="email"
                 className="block text-xs font-medium text-[#4A6355] mb-1"
               >
                 Verified Email Address
               </label>
-              <div className="relative">
-                <Mail className="w-4 h-4 text-[#4A6355] absolute left-3.5 top-1/2 -translate-y-1/2" />
+              <div className="flex items-stretch rounded-xl border border-[#E2EBE4] bg-[#FAFBF9] focus-within:border-[#15803D] focus-within:bg-white overflow-hidden transition-colors">
+                <div className="pl-3.5 flex items-center pointer-events-none shrink-0">
+                  <Mail className="w-4 h-4 text-[#4A6355]" />
+                </div>
                 <input
                   ref={emailInputRef}
-                  id="auth-email"
+                  id="email"
                   name="email"
                   type="email"
                   inputMode="email"
@@ -885,11 +916,49 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                   spellCheck={false}
                   required
                   value={email}
-                  onChange={(e) => setEmail(e.target.value)}
-                  placeholder="name@example.com"
-                  className="w-full min-h-[44px] pl-10 pr-3.5 rounded-xl border border-[#E2EBE4] bg-[#FAFBF9] text-sm text-[#0F2419] focus:outline-none focus:border-[#15803D] focus:bg-white"
+                  onFocus={() => {
+                    if (
+                      nativeEmailAvailable &&
+                      !emailAutoPromptedRef.current &&
+                      !email.trim()
+                    ) {
+                      emailAutoPromptedRef.current = true;
+                      void handleRequestEmailHint(false);
+                    }
+                  }}
+                  onChange={(e) => {
+                    setEmailHintStatus(null);
+                    setEmail(e.target.value);
+                  }}
+                  placeholder="name@gmail.com"
+                  className="flex-1 min-w-0 min-h-[44px] px-2.5 bg-transparent text-sm text-[#0F2419] focus:outline-none"
                 />
+                {nativeEmailAvailable && (
+                  <button
+                    type="button"
+                    disabled={pickingEmailAccount}
+                    onClick={() => {
+                      emailAutoPromptedRef.current = true;
+                      void handleRequestEmailHint(true);
+                    }}
+                    title="Pick Gmail ID saved on this phone"
+                    aria-label="Pick Gmail account from phone"
+                    className="my-1 mr-1 px-2.5 rounded-lg bg-[#E7F3EA] hover:bg-[#D7EBDC] active:scale-[0.98] text-[#14532D] text-[11px] font-semibold inline-flex items-center gap-1 shrink-0 transition-all disabled:opacity-60"
+                  >
+                    {pickingEmailAccount ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin text-[#15803D]" />
+                    ) : (
+                      <Mail className="w-3.5 h-3.5 text-[#15803D]" />
+                    )}
+                    <span>Pick Gmail</span>
+                  </button>
+                )}
               </div>
+              {emailHintStatus && (
+                <p className="mt-1 text-[11px] text-[#4A6355]">
+                  {emailHintStatus}
+                </p>
+              )}
             </div>
 
             {/* Phone Number on Signup with Searchable Country Code Picker + Android SIM Hint */}

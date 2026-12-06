@@ -37,6 +37,7 @@ import {
   DEFAULT_AUTO_REPLY_CONFIG,
   formatAutoReplyMessage,
 } from '../lib/autoReply';
+import { useBackHandler } from '../lib/backNavigation';
 import {
   CALL_RINGBACK_OPTIONS,
   CALL_RING_VOLUME_OPTIONS,
@@ -132,6 +133,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   onSaveAutoReplyConfig,
 }) => {
   const [activeTab, setActiveTab] = useState<SettingsTab>(initialTab);
+  const initialOpenedTabRef = React.useRef<SettingsTab>(initialTab);
   const [selectedIds, setSelectedIds] = useState<string[]>(trustedContactIds);
   const [contactSearch, setContactSearch] = useState('');
   const [savingContacts, setSavingContacts] = useState(false);
@@ -164,9 +166,17 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     useState<AutoReplyConfig>(autoReplyConfig);
   const [autoReplySavedNotice, setAutoReplySavedNotice] = useState(false);
 
+  useBackHandler(
+    isOpen && activeTab !== initialOpenedTabRef.current,
+    () => setActiveTab(initialOpenedTabRef.current),
+    10
+  );
+
   useEffect(() => {
     if (isOpen) {
-      setActiveTab(focusSection === 'ringtone' ? 'general' : initialTab);
+      const resolvedTab = focusSection === 'ringtone' ? 'general' : initialTab;
+      initialOpenedTabRef.current = resolvedTab;
+      setActiveTab(resolvedTab);
       setSelectedIds(trustedContactIds);
       setContactSearch('');
       setSaveMessage(null);
@@ -714,7 +724,6 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 <button
                   type="button"
                   onClick={() => {
-                    onClose();
                     onOpenQuran();
                   }}
                   className="w-full min-h-[60px] rounded-2xl border border-[#15803D]/30 bg-[#F2F6F3] hover:bg-[#E7F0EA] px-4 py-3 flex items-center justify-between gap-3 text-left transition-colors"
@@ -741,7 +750,6 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 <button
                   type="button"
                   onClick={() => {
-                    onClose();
                     onOpenHadith();
                   }}
                   className="w-full min-h-[60px] rounded-2xl border border-[#15803D]/30 bg-[#F2F6F3] hover:bg-[#E7F0EA] px-4 py-3 flex items-center justify-between gap-3 text-left transition-colors"
@@ -768,7 +776,6 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 <button
                   type="button"
                   onClick={() => {
-                    onClose();
                     onOpenQasas();
                   }}
                   className="w-full min-h-[60px] rounded-2xl border border-[#15803D]/30 bg-[#F2F6F3] hover:bg-[#E7F0EA] px-4 py-3 flex items-center justify-between gap-3 text-left transition-colors"
@@ -795,7 +802,6 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 <button
                   type="button"
                   onClick={() => {
-                    onClose();
                     onOpenAppGuide();
                   }}
                   className="w-full min-h-[60px] rounded-2xl border border-[#B48327]/35 bg-[#FAFBF9] hover:bg-[#F2F6F3] px-4 py-3 flex items-center justify-between gap-3 text-left transition-colors"
@@ -837,7 +843,6 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     <button
                       type="button"
                       onClick={() => {
-                        onClose();
                         onOpenKidsCanvas();
                       }}
                       className="w-full min-h-[60px] rounded-2xl border border-[#15803D]/25 bg-white hover:bg-[#F2F6F3] px-4 py-3 flex items-center justify-between gap-3 text-left transition-colors"
@@ -862,7 +867,6 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     <button
                       type="button"
                       onClick={() => {
-                        onClose();
                         onOpenKidsDressUp();
                       }}
                       className="w-full min-h-[60px] rounded-2xl border border-[#15803D]/25 bg-white hover:bg-[#F2F6F3] px-4 py-3 flex items-center justify-between gap-3 text-left transition-colors"
@@ -1158,7 +1162,6 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     <button
                       type="button"
                       onClick={() => {
-                        onClose();
                         onOpenThemePicker();
                       }}
                       className="min-h-[44px] px-4 py-2.5 rounded-xl border border-[#E2EBE4] bg-[#FAFBF9] hover:bg-[#F2F6F3] text-xs font-semibold text-[#0F2419] flex items-center justify-center gap-2"
@@ -1171,7 +1174,6 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     <button
                       type="button"
                       onClick={() => {
-                        onClose();
                         onOpenSafetyShield();
                       }}
                       className="min-h-[44px] px-4 py-2.5 rounded-xl border border-[#E2EBE4] bg-[#FAFBF9] hover:bg-[#F2F6F3] text-xs font-semibold text-[#0F2419] flex items-center justify-center gap-2"

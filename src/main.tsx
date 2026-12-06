@@ -17,8 +17,10 @@ declare global {
     __FDC_SHOW_BOOT_ERROR__?: (
       title: string,
       message: string,
-      stackText?: string
+      stackText?: string,
+      isTimeout?: boolean
     ) => void;
+    __FDC_CLEAR_BOOT_ERROR__?: (timeoutOnly?: boolean) => void;
   }
 }
 
@@ -360,6 +362,18 @@ try {
     throw new Error('Root mount element #root not found in document.');
   }
   window.__FDC_APP_MOUNTED__ = true;
+  try {
+    if (typeof window.__FDC_CLEAR_BOOT_ERROR__ === 'function') {
+      window.__FDC_CLEAR_BOOT_ERROR__(true);
+    } else {
+      const staleTimeoutBox = document.getElementById('fdc-boot-error-box');
+      if (staleTimeoutBox?.getAttribute('data-fdc-timeout') === '1') {
+        staleTimeoutBox.remove();
+      }
+    }
+  } catch {
+    // ignore boot error banner cleanup errors
+  }
   createRoot(rootEl).render(
     <RootErrorBoundary>
       <App />

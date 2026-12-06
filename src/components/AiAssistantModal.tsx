@@ -179,13 +179,20 @@ function renderFormattedLine(line: string, lineIdx: number): React.ReactNode {
   );
 }
 
+let lastSelectedAiAssistantMode: AiAssistantMode = 'deen';
+
 export const AiAssistantModal: React.FC<AiAssistantModalProps> = ({
   isOpen,
   onClose,
   onOpenQuran,
   onOpenHadith,
 }) => {
-  const [mode, setMode] = useState<AiAssistantMode>('deen');
+  const [mode, setMode] = useState<AiAssistantMode>(
+    () => lastSelectedAiAssistantMode
+  );
+  useEffect(() => {
+    lastSelectedAiAssistantMode = mode;
+  }, [mode]);
   const [historyStore, setHistoryStore] = useState<AiAssistantHistoryStore>(() =>
     readAiAssistantHistory()
   );
@@ -250,6 +257,21 @@ export const AiAssistantModal: React.FC<AiAssistantModalProps> = ({
     setIsListening(false);
   }, []);
 
+  useBackHandler(
+    isOpen && confirmClear,
+    () => setConfirmClear(false),
+    32
+  );
+  useBackHandler(
+    isOpen && scanMenuOpen,
+    () => setScanMenuOpen(false),
+    31
+  );
+  useBackHandler(
+    isOpen && Boolean(pendingScan) && !isSending,
+    () => setPendingScan(null),
+    30
+  );
   useBackHandler(isOpen, onClose, 28);
 
   useEffect(() => {
@@ -867,7 +889,6 @@ export const AiAssistantModal: React.FC<AiAssistantModalProps> = ({
                       <button
                         type="button"
                         onClick={() => {
-                          onClose();
                           onOpenQuran();
                         }}
                         className="px-2.5 py-1 rounded-md bg-white border border-[#15803D]/25 text-[#15803D] font-semibold hover:bg-[#15803D]/5 whitespace-nowrap"
@@ -879,7 +900,6 @@ export const AiAssistantModal: React.FC<AiAssistantModalProps> = ({
                       <button
                         type="button"
                         onClick={() => {
-                          onClose();
                           onOpenHadith();
                         }}
                         className="px-2.5 py-1 rounded-md bg-white border border-[#15803D]/25 text-[#15803D] font-semibold hover:bg-[#15803D]/5 whitespace-nowrap"
@@ -1175,7 +1195,7 @@ export const AiAssistantModal: React.FC<AiAssistantModalProps> = ({
           )}
 
           {errorText && (
-            <div className="rounded-xl bg-red-50 border border-red-200 px-3 py-2 text-xs text-red-700">
+            <div className="rounded-xl bg-amber-50 border border-amber-200 px-3 py-2 text-xs text-amber-900">
               {errorText}
             </div>
           )}

@@ -425,13 +425,14 @@ export const AppGuideModal: React.FC<AppGuideModalProps> = ({
     actionKey?: 'quran' | 'settings' | 'safety'
   ) => {
     if (!actionKey) return;
-    onClose();
-    if (actionKey === 'quran') {
-      onOpenQuran?.();
-    } else if (actionKey === 'settings') {
-      onOpenSettings?.();
-    } else if (actionKey === 'safety') {
-      onOpenSafetyShield?.();
+    if (actionKey === 'quran' && onOpenQuran) {
+      onOpenQuran();
+    } else if (actionKey === 'settings' && onOpenSettings) {
+      onOpenSettings();
+    } else if (actionKey === 'safety' && onOpenSafetyShield) {
+      onOpenSafetyShield();
+    } else {
+      onClose();
     }
   };
 

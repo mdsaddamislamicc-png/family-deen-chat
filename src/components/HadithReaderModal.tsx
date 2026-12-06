@@ -29,7 +29,12 @@ import {
   WifiOff,
   X,
 } from 'lucide-react';
-import { useBackHandler } from '../lib/backNavigation';
+import {
+  popNavStep,
+  pushUniqueNavStep,
+  resolveReaderDrawerBackAction,
+  useBackHandler,
+} from '../lib/backNavigation';
 import {
   isNativeTtsAvailable,
   setNativeBackgroundSession,
@@ -541,20 +546,73 @@ export const HadithReaderModal: React.FC<HadithReaderModalProps> = ({
     setPlaybackStatus('idle');
   }, []);
 
+  const chapterDrawerOpenRef = useRef<boolean>(chapterDrawerOpen);
+  chapterDrawerOpenRef.current = chapterDrawerOpen;
+  const chapterHistoryRef = useRef<string[]>([]);
+  const canStepBackToChapterListRef = useRef<boolean>(false);
+  const closeOnDrawerBackRef = useRef<boolean>(false);
+
   const handleCloseModal = useCallback(() => {
     stopAllAudio();
+    chapterHistoryRef.current = [];
+    canStepBackToChapterListRef.current = false;
+    closeOnDrawerBackRef.current = false;
     setChapterDrawerOpen(false);
     setSearchFocused(false);
     setBgPlayTipOpen(false);
     onClose();
   }, [onClose, stopAllAudio]);
 
-  // Back Navigation Integration matching QuranReaderModal priorities (32 / 31 / 30 / 28)
-  useBackHandler(
-    isOpen && chapterDrawerOpen,
-    () => setChapterDrawerOpen(false),
-    32
-  );
+  const handleStepBack = useCallback(() => {
+    const action = resolveReaderDrawerBackAction({
+      drawerOpen: chapterDrawerOpenRef.current,
+      canStepBackToList: canStepBackToChapterListRef.current,
+      closeOnDrawerBack: closeOnDrawerBackRef.current,
+      historyLength: chapterHistoryRef.current.length,
+    });
+
+    if (action === 'close_drawer') {
+      closeOnDrawerBackRef.current = false;
+      setChapterDrawerOpen(false);
+      return;
+    }
+    if (action === 'open_list') {
+      canStepBackToChapterListRef.current = false;
+      closeOnDrawerBackRef.current = true;
+      setChapterDrawerOpen(true);
+      return;
+    }
+    if (action === 'pop_history') {
+      const { popped, next } = popNavStep(chapterHistoryRef.current);
+      chapterHistoryRef.current = next;
+      if (popped) {
+        const sepIdx = popped.indexOf(':');
+        if (sepIdx > 0) {
+          const prevBookId = popped.slice(0, sepIdx) as HadithBookId;
+          const prevSectionNum = Number(popped.slice(sepIdx + 1));
+          if (
+            Number.isFinite(prevSectionNum) &&
+            (prevBookId !== selectedBookId ||
+              prevSectionNum !== selectedSectionNum)
+          ) {
+            stopAllAudio();
+            setSearchFocused(false);
+            setSearchQuery('');
+            setDrawerFilter('');
+            pendingJumpHadithNumRef.current = null;
+            setActiveHadithIndex(0);
+            setSelectedBookId(prevBookId);
+            setSelectedSectionNum(prevSectionNum);
+            return;
+          }
+        }
+      }
+    }
+    handleCloseModal();
+  }, [handleCloseModal, selectedBookId, selectedSectionNum, stopAllAudio]);
+
+  // Back Navigation Integration matching QuranReaderModal (32 / 31 / 30 / 28, zero loop)
+  useBackHandler(isOpen && chapterDrawerOpen, handleStepBack, 32);
   useBackHandler(
     isOpen && bgPlayTipOpen,
     () => setBgPlayTipOpen(false),
@@ -568,7 +626,7 @@ export const HadithReaderModal: React.FC<HadithReaderModalProps> = ({
     },
     30
   );
-  useBackHandler(isOpen, handleCloseModal, 28);
+  useBackHandler(isOpen, handleStepBack, 28);
 
   // Persist reading position & preferences locally
   useEffect(() => {
@@ -1651,6 +1709,12 @@ export const HadithReaderModal: React.FC<HadithReaderModalProps> = ({
   const handleSelectBook = useCallback(
     (bookId: HadithBookId) => {
       if (bookId === selectedBookId) return;
+      if (!chapterDrawerOpenRef.current) {
+        chapterHistoryRef.current = pushUniqueNavStep(
+          chapterHistoryRef.current,
+          `${selectedBookId}:${selectedSectionNum}`
+        );
+      }
       stopAllAudio();
       setSearchFocused(false);
       setDrawerFilter('');
@@ -1661,11 +1725,24 @@ export const HadithReaderModal: React.FC<HadithReaderModalProps> = ({
       setSelectedBookId(bookId);
       setSelectedSectionNum(firstSectionNum);
     },
-    [selectedBookId, stopAllAudio]
+    [selectedBookId, selectedSectionNum, stopAllAudio]
   );
 
   const handleJumpToChapterHadith = useCallback(
     (bookId: HadithBookId, sectionNum: number, hadithNum?: number) => {
+      const cameFromDrawer = chapterDrawerOpenRef.current;
+      if (cameFromDrawer) {
+        canStepBackToChapterListRef.current = true;
+        closeOnDrawerBackRef.current = false;
+      } else if (
+        bookId !== selectedBookId ||
+        sectionNum !== selectedSectionNum
+      ) {
+        chapterHistoryRef.current = pushUniqueNavStep(
+          chapterHistoryRef.current,
+          `${selectedBookId}:${selectedSectionNum}`
+        );
+      }
       stopAllAudio();
       setSearchFocused(false);
       setSearchQuery('');
@@ -2332,8 +2409,8 @@ export const HadithReaderModal: React.FC<HadithReaderModalProps> = ({
         <div className="flex items-center gap-1 min-w-0 flex-1">
           <button
             type="button"
-            onClick={handleCloseModal}
-            aria-label="Close Al-Hadith"
+            onClick={handleStepBack}
+            aria-label="Back from Al-Hadith"
             className="min-h-[44px] min-w-[44px] -ml-1 flex items-center justify-center rounded-xl text-[#14532D] hover:bg-[#F2F6F3] active:scale-95 transition-all shrink-0"
           >
             <ArrowLeft className="w-5 h-5" />
@@ -2341,7 +2418,10 @@ export const HadithReaderModal: React.FC<HadithReaderModalProps> = ({
 
           <button
             type="button"
-            onClick={() => setChapterDrawerOpen(true)}
+            onClick={() => {
+              closeOnDrawerBackRef.current = false;
+              setChapterDrawerOpen(true);
+            }}
             aria-label="Choose Hadith Book or Chapter"
             className="min-h-[44px] px-2 py-1.5 rounded-xl hover:bg-[#F2F6F3] flex items-center gap-2 min-w-0 flex-1 text-left transition-colors"
           >
@@ -3455,7 +3535,10 @@ export const HadithReaderModal: React.FC<HadithReaderModalProps> = ({
       {/* Book Chapters Drawer */}
       {chapterDrawerOpen && (
         <div
-          onClick={() => setChapterDrawerOpen(false)}
+          onClick={() => {
+            closeOnDrawerBackRef.current = false;
+            setChapterDrawerOpen(false);
+          }}
           className="fixed inset-0 z-[80] bg-black/45 backdrop-blur-xs flex justify-start"
         >
           <div
@@ -3473,7 +3556,13 @@ export const HadithReaderModal: React.FC<HadithReaderModalProps> = ({
               </div>
               <button
                 type="button"
-                onClick={() => setChapterDrawerOpen(false)}
+                onClick={() => {
+                  if (closeOnDrawerBackRef.current) {
+                    handleCloseModal();
+                  } else {
+                    setChapterDrawerOpen(false);
+                  }
+                }}
                 aria-label="Close chapter list"
                 className="min-h-[44px] min-w-[44px] flex items-center justify-center rounded-xl text-[#4A6355] hover:bg-[#E2EBE4]/60 shrink-0"
               >

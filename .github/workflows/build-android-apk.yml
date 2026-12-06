@@ -394,3 +394,34 @@ jobs:
               --latest
           fi
           rm -f "$NOTES_FILE"
+
+      - name: Deploy Supabase AI Edge Function (if configured)
+        if: ${{ secrets.SUPABASE_ACCESS_TOKEN != '' }}
+        env:
+          SUPABASE_ACCESS_TOKEN: ${{ secrets.SUPABASE_ACCESS_TOKEN }}
+          SUPABASE_PROJECT_REF: ${{ secrets.SUPABASE_PROJECT_REF }}
+          VITE_SUPABASE_URL: ${{ secrets.VITE_SUPABASE_URL }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          APP_URL: ${{ secrets.APP_URL }}
+        run: |
+          set -euo pipefail
+          PROJECT_REF="${SUPABASE_PROJECT_REF:-}"
+          if [ -z "${PROJECT_REF}" ] && [ -n "${VITE_SUPABASE_URL:-}" ]; then
+            PROJECT_REF="$(printf '%s' "${VITE_SUPABASE_URL}" | sed -nE 's#^https?://([a-z0-9-]+)\.supabase\.co.*#\1#p')"
+          fi
+          if [ -z "${PROJECT_REF}" ]; then
+            PROJECT_REF="phwjkqscarbeykadtsyj"
+          fi
+          if [ ! -f "supabase/functions/ai-assistant/index.ts" ]; then
+            echo "supabase/functions/ai-assistant/index.ts not found; skipping deploy."
+            exit 0
+          fi
+          if [ -n "${GEMINI_API_KEY:-}" ]; then
+            npx --yes supabase@latest secrets set --project-ref "${PROJECT_REF}" GEMINI_API_KEY="${GEMINI_API_KEY}" >/dev/null
+          fi
+          if [ -n "${APP_URL:-}" ]; then
+            npx --yes supabase@latest secrets set --project-ref "${PROJECT_REF}" APP_URL="${APP_URL}" >/dev/null
+          fi
+          npx --yes supabase@latest functions deploy ai-assistant --project-ref "${PROJECT_REF}" --no-verify-jwt
+          echo "Deployed Supabase Edge Function ai-assistant to project ${PROJECT_REF}."
+

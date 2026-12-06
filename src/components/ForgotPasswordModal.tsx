@@ -18,7 +18,9 @@ import { supabase } from '../lib/supabase';
 import {
   getPasswordResetRedirectUrl,
   isNativeAndroidApk,
+  isNativeEmailHintAvailable,
   PASSWORD_RESET_DEEP_LINK,
+  requestNativeEmailHint,
 } from '../lib/capacitorBridge';
 import {
   isValidRecoveryOtp,
@@ -36,6 +38,7 @@ interface ForgotPasswordModalProps {
 }
 
 type ResetStep = 'request' | 'verify';
+type ResetDeliveryMethod = 'otp' | 'link';
 
 const RESEND_COOLDOWN_SECONDS = 45;
 
@@ -52,8 +55,11 @@ export const ForgotPasswordModal: React.FC<ForgotPasswordModalProps> = ({
   const emailInputRef = useRef<HTMLInputElement | null>(null);
   const otpInputRef = useRef<HTMLInputElement | null>(null);
   const newPasswordInputRef = useRef<HTMLInputElement | null>(null);
+  const emailAutoPromptedRef = useRef(false);
 
   const [step, setStep] = useState<ResetStep>('request');
+  const [deliveryMethod, setDeliveryMethod] =
+    useState<ResetDeliveryMethod>('otp');
   const [email, setEmail] = useState(initialEmail);
   const [otpCode, setOtpCode] = useState('');
   const [otpVerified, setOtpVerified] = useState(false);
@@ -63,10 +69,14 @@ export const ForgotPasswordModal: React.FC<ForgotPasswordModalProps> = ({
   const [showConfirmPassword, setShowConfirmPassword] = useState(false);
   const [sending, setSending] = useState(false);
   const [verifying, setVerifying] = useState(false);
+  const [pickingEmail, setPickingEmail] = useState(false);
   const [cooldown, setCooldown] = useState(0);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [infoMsg, setInfoMsg] = useState<string | null>(null);
   const isNativeApk = isNativeAndroidApk();
+  const [nativeEmailAvailable] = useState<boolean>(() =>
+    isNativeEmailHintAvailable()
+  );
 
   const clearSensitiveFields = () => {
     setOtpCode('');
@@ -79,8 +89,8 @@ export const ForgotPasswordModal: React.FC<ForgotPasswordModalProps> = ({
 
   const handleSafeClose = () => {
     if (sending || verifying) return;
-    // If user verified an OTP recovery session but cancelled before saving a new password,
-    // clear the temporary recovery session so an unfinished reset never leaves them logged in.
+    // If user verified an OTP session but cancelled before saving a new password,
+    // clear the temporary session so an unfinished reset never leaves them logged in.
     if (otpVerified) {
       void supabase.auth.signOut({ scope: 'local' }).catch(() => undefined);
     }
@@ -97,6 +107,8 @@ export const ForgotPasswordModal: React.FC<ForgotPasswordModalProps> = ({
     if (!open) return;
     setEmail(initialEmail.trim());
     setStep('request');
+    setDeliveryMethod('otp');
+    emailAutoPromptedRef.current = Boolean(initialEmail.trim());
     clearSensitiveFields();
     setErrorMsg(null);
     setInfoMsg(null);
@@ -123,7 +135,31 @@ export const ForgotPasswordModal: React.FC<ForgotPasswordModalProps> = ({
 
   if (!open) return null;
 
-  const sendResetEmail = async (moveToVerify: boolean) => {
+  const handlePickNativeGmail = async (isManualTap: boolean) => {
+    if (!nativeEmailAvailable || pickingEmail || sending) return;
+    setPickingEmail(true);
+    setErrorMsg(null);
+    try {
+      const result = await requestNativeEmailHint();
+      if (result.email) {
+        setEmail(result.email);
+        window.setTimeout(() => {
+          emailInputRef.current?.focus();
+        }, 60);
+      } else if (isManualTap && !result.cancelled && !result.available) {
+        setInfoMsg(
+          'Google account picker unavailable on this device — type your Gmail address manually.'
+        );
+      }
+    } finally {
+      setPickingEmail(false);
+    }
+  };
+
+  const sendResetEmail = async (
+    method: ResetDeliveryMethod,
+    moveToVerify: boolean
+  ) => {
     setErrorMsg(null);
     setInfoMsg(null);
     const trimmedEmail = email.trim().toLowerCase();
@@ -148,28 +184,60 @@ export const ForgotPasswordModal: React.FC<ForgotPasswordModalProps> = ({
     setSending(true);
     try {
       const redirectTo = getPasswordResetRedirectUrl();
-      const { error } = await supabase.auth.resetPasswordForEmail(
-        trimmedEmail,
-        { redirectTo }
-      );
-      if (error) {
-        const lower = error.message.toLowerCase();
-        if (lower.includes('rate limit') || lower.includes('too many')) {
-          throw new Error(
-            'Email rate limit reached. Wait 60 seconds and check your Inbox or Spam folder for the latest code.'
-          );
+      if (method === 'otp') {
+        // Free built-in Supabase 6-digit email OTP (works with default template & no custom SMTP)
+        const { error } = await supabase.auth.signInWithOtp({
+          email: trimmedEmail,
+          options: {
+            shouldCreateUser: false,
+            emailRedirectTo: redirectTo,
+          },
+        });
+        if (error) {
+          const lower = error.message.toLowerCase();
+          if (lower.includes('rate limit') || lower.includes('too many')) {
+            throw new Error(
+              'Email rate limit reached. Wait 60 seconds and check your Inbox or Spam folder for the latest 6-digit code.'
+            );
+          }
+          if (
+            lower.includes('signups not allowed') ||
+            lower.includes('user not found')
+          ) {
+            throw new Error(
+              'No verified Family Deen Chat account matched this email. Please double-check your email address.'
+            );
+          }
+          throw error;
         }
-        throw error;
+      } else {
+        // Direct native Android deep link (familydeenchat://reset-password) via password recovery email
+        const { error } = await supabase.auth.resetPasswordForEmail(
+          trimmedEmail,
+          { redirectTo }
+        );
+        if (error) {
+          const lower = error.message.toLowerCase();
+          if (lower.includes('rate limit') || lower.includes('too many')) {
+            throw new Error(
+              'Email rate limit reached. Wait 60 seconds and check your Inbox or Spam folder for the latest reset link.'
+            );
+          }
+          throw error;
+        }
       }
 
+      setDeliveryMethod(method);
       setEmail(trimmedEmail);
       setCooldown(RESEND_COOLDOWN_SECONDS);
       setOtpCode('');
       setOtpVerified(false);
       setInfoMsg(
-        isNativeApk
-          ? `Reset email sent to ${trimmedEmail}. Enter the 6-digit code below (stays in-app), or tap the direct link in your email to reopen this app.`
-          : `Reset email sent to ${trimmedEmail}. Enter the 6-digit code below or click the link in your email.`
+        method === 'otp'
+          ? `6-digit email OTP sent to ${trimmedEmail}. Check your Gmail Inbox (or Spam folder) and enter the code below — stays right inside the app.`
+          : isNativeApk
+            ? `Direct app reset link sent to ${trimmedEmail}. Tap the link in your email to reopen Family Deen Chat directly, or enter the numeric code below if shown.`
+            : `Password reset link sent to ${trimmedEmail}. Click the link in your email or enter the 6-digit code below.`
       );
       if (moveToVerify) {
         setStep('verify');
@@ -190,7 +258,7 @@ export const ForgotPasswordModal: React.FC<ForgotPasswordModalProps> = ({
 
   const handleRequestSubmit = (e: React.FormEvent) => {
     e.preventDefault();
-    void sendResetEmail(true);
+    void sendResetEmail(deliveryMethod, true);
   };
 
   const handleJumpToOtp = () => {
@@ -207,6 +275,37 @@ export const ForgotPasswordModal: React.FC<ForgotPasswordModalProps> = ({
     window.setTimeout(() => {
       otpInputRef.current?.focus();
     }, 90);
+  };
+
+  const verifyOtpWithFallback = async (
+    targetEmail: string,
+    token: string
+  ): Promise<{ ok: boolean }> => {
+    const primaryType: 'email' | 'recovery' =
+      deliveryMethod === 'otp' ? 'email' : 'recovery';
+    const secondaryType: 'email' | 'recovery' =
+      primaryType === 'email' ? 'recovery' : 'email';
+
+    const firstAttempt = await supabase.auth.verifyOtp({
+      email: targetEmail,
+      token,
+      type: primaryType,
+    });
+    if (!firstAttempt.error) {
+      return { ok: true };
+    }
+
+    // Fallback: in case the user pasted a code from the other reset email type
+    const secondAttempt = await supabase.auth.verifyOtp({
+      email: targetEmail,
+      token,
+      type: secondaryType,
+    });
+    if (!secondAttempt.error) {
+      return { ok: true };
+    }
+
+    return { ok: false };
   };
 
   const handleVerifyAndResetSubmit = async (e: React.FormEvent) => {
@@ -255,12 +354,8 @@ export const ForgotPasswordModal: React.FC<ForgotPasswordModalProps> = ({
 
     try {
       if (!sessionVerifiedNow) {
-        const { error: verifyErr } = await supabase.auth.verifyOtp({
-          email: trimmedEmail,
-          token: cleanOtp,
-          type: 'recovery',
-        });
-        if (verifyErr) {
+        const verified = await verifyOtpWithFallback(trimmedEmail, cleanOtp);
+        if (!verified.ok) {
           setInlineOtpResetInProgress(false);
           setErrorMsg(
             'Invalid or expired code. Double-check the 6-digit OTP from your latest email (check Spam too) or tap Resend.'
@@ -275,9 +370,11 @@ export const ForgotPasswordModal: React.FC<ForgotPasswordModalProps> = ({
         password: newPassword,
       });
       if (updateErr) {
-        // Keep otpVerified=true & inline guard active so user can fix their password
-        // (e.g. if Supabase rejects reusing the previous password) without losing the one-time OTP.
-        setErrorMsg(updateErr.message || 'Could not update password. Try another password.');
+        // Keep otpVerified=true & inline guard active so user can pick a different password
+        // without losing the already-consumed one-time OTP.
+        setErrorMsg(
+          updateErr.message || 'Could not update password. Try another password.'
+        );
         newPasswordInputRef.current?.focus();
         return;
       }
@@ -364,59 +461,127 @@ export const ForgotPasswordModal: React.FC<ForgotPasswordModalProps> = ({
             <form onSubmit={handleRequestSubmit} className="space-y-4">
               <div>
                 <label
-                  htmlFor="forgot-email-input"
+                  htmlFor="forgot-email"
                   className="block text-xs font-medium text-[#4A6355] mb-1.5"
                 >
                   Verified Account Email
                 </label>
-                <div className="relative">
-                  <Mail className="w-4 h-4 text-[#4A6355] absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                <div className="flex items-stretch rounded-xl border border-[#E2EBE4] bg-[#FAFBF9] focus-within:border-[#15803D] focus-within:bg-white overflow-hidden transition-colors">
+                  <div className="pl-3.5 flex items-center pointer-events-none shrink-0">
+                    <Mail className="w-4 h-4 text-[#4A6355]" />
+                  </div>
                   <input
                     ref={emailInputRef}
-                    id="forgot-email-input"
+                    id="forgot-email"
                     name="email"
                     type="email"
+                    inputMode="email"
                     autoComplete="email"
+                    autoCapitalize="none"
+                    autoCorrect="off"
+                    spellCheck={false}
                     required
                     value={email}
+                    onFocus={() => {
+                      if (
+                        nativeEmailAvailable &&
+                        !emailAutoPromptedRef.current &&
+                        !email.trim()
+                      ) {
+                        emailAutoPromptedRef.current = true;
+                        void handlePickNativeGmail(false);
+                      }
+                    }}
                     onChange={(e) => setEmail(e.target.value)}
                     placeholder="you@gmail.com"
-                    className="w-full min-h-[46px] pl-10 pr-3.5 rounded-xl border border-[#E2EBE4] bg-[#FAFBF9] text-sm text-[#0F2419] focus:outline-none focus:border-[#15803D] focus:bg-white"
+                    className="flex-1 min-w-0 min-h-[46px] px-2.5 bg-transparent text-sm text-[#0F2419] focus:outline-none"
                   />
+                  {nativeEmailAvailable && (
+                    <button
+                      type="button"
+                      disabled={pickingEmail || sending}
+                      onClick={() => {
+                        emailAutoPromptedRef.current = true;
+                        void handlePickNativeGmail(true);
+                      }}
+                      title="Pick Gmail ID saved on this phone"
+                      aria-label="Pick Gmail account from phone"
+                      className="my-1 mr-1 px-2.5 rounded-lg bg-[#E7F3EA] hover:bg-[#D7EBDC] active:scale-[0.98] text-[#14532D] text-[11px] font-semibold inline-flex items-center gap-1 shrink-0 transition-all disabled:opacity-60"
+                    >
+                      {pickingEmail ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin text-[#15803D]" />
+                      ) : (
+                        <Mail className="w-3.5 h-3.5 text-[#15803D]" />
+                      )}
+                      <span>Pick Gmail</span>
+                    </button>
+                  )}
                 </div>
               </div>
 
-              {/* Dual zero-cost option explanation */}
-              <div className="grid grid-cols-1 gap-2.5">
-                <div className="rounded-xl border border-[#15803D]/30 bg-[#F2F6F3] p-3 flex items-start gap-2.5">
-                  <div className="w-7 h-7 rounded-lg bg-[#15803D] text-white flex items-center justify-center shrink-0 mt-0.5">
+              {/* Selectable Dual Zero-Cost Reset Method */}
+              <div className="grid grid-cols-1 gap-2.5" role="radiogroup" aria-label="Choose password reset method">
+                <button
+                  type="button"
+                  role="radio"
+                  aria-checked={deliveryMethod === 'otp'}
+                  onClick={() => setDeliveryMethod('otp')}
+                  className={`text-left rounded-xl border p-3 flex items-start gap-2.5 transition-all ${
+                    deliveryMethod === 'otp'
+                      ? 'border-[#15803D] bg-[#F2F6F3] ring-1 ring-[#15803D]/25'
+                      : 'border-[#E2EBE4] bg-[#FAFBF9] hover:bg-[#F2F6F3]/60'
+                  }`}
+                >
+                  <div
+                    className={`w-7 h-7 rounded-lg flex items-center justify-center shrink-0 mt-0.5 ${
+                      deliveryMethod === 'otp'
+                        ? 'bg-[#15803D] text-white'
+                        : 'bg-[#E7F3EA] text-[#14532D]'
+                    }`}
+                  >
                     <ShieldCheck className="w-3.5 h-3.5" />
                   </div>
-                  <div className="min-w-0">
+                  <div className="min-w-0 flex-1">
                     <p className="text-xs font-semibold text-[#14532D]">
-                      Option A · In-App 6-Digit Email OTP (Recommended)
+                      Option A · 6-Digit Email OTP (Recommended · Free)
                     </p>
                     <p className="text-[11px] text-[#4A6355] mt-0.5 leading-relaxed">
-                      Type the 6-digit code from your email right inside this app to set a new password — no Chrome browser needed.
+                      Direct 6-digit numeric code Gmail par aata hai (no custom SMTP). App ke andar hi code daal kar naya password set karein.
                     </p>
                   </div>
-                </div>
+                </button>
 
-                <div className="rounded-xl border border-[#E2EBE4] bg-[#FAFBF9] p-3 flex items-start gap-2.5">
-                  <div className="w-7 h-7 rounded-lg bg-[#E7F3EA] text-[#14532D] flex items-center justify-center shrink-0 mt-0.5">
+                <button
+                  type="button"
+                  role="radio"
+                  aria-checked={deliveryMethod === 'link'}
+                  onClick={() => setDeliveryMethod('link')}
+                  className={`text-left rounded-xl border p-3 flex items-start gap-2.5 transition-all ${
+                    deliveryMethod === 'link'
+                      ? 'border-[#15803D] bg-[#F2F6F3] ring-1 ring-[#15803D]/25'
+                      : 'border-[#E2EBE4] bg-[#FAFBF9] hover:bg-[#F2F6F3]/60'
+                  }`}
+                >
+                  <div
+                    className={`w-7 h-7 rounded-lg flex items-center justify-center shrink-0 mt-0.5 ${
+                      deliveryMethod === 'link'
+                        ? 'bg-[#15803D] text-white'
+                        : 'bg-[#E7F3EA] text-[#14532D]'
+                    }`}
+                  >
                     <Link2 className="w-3.5 h-3.5" />
                   </div>
-                  <div className="min-w-0">
+                  <div className="min-w-0 flex-1">
                     <p className="text-xs font-semibold text-[#0F2419]">
                       Option B · Direct Native App Link
                     </p>
                     <p className="text-[11px] text-[#4A6355] mt-0.5 leading-relaxed">
                       {isNativeApk
-                        ? 'Tap the reset link in your email to reopen Family Deen Chat directly on this phone.'
-                        : 'You can also click the reset link inside the same email to set your new password.'}
+                        ? 'Email ke reset button par tap karte hi seedha Family Deen Chat app khulega.'
+                        : 'Email mein aaye reset link par click karke naya password set karein.'}
                     </p>
                   </div>
-                </div>
+                </button>
               </div>
 
               <button
@@ -427,10 +592,18 @@ export const ForgotPasswordModal: React.FC<ForgotPasswordModalProps> = ({
                 {sending ? (
                   <>
                     <Loader2 className="w-4 h-4 animate-spin" />
-                    <span>Sending Reset Email...</span>
+                    <span>
+                      {deliveryMethod === 'otp'
+                        ? 'Sending 6-Digit OTP...'
+                        : 'Sending App Reset Link...'}
+                    </span>
                   </>
                 ) : (
-                  <span>Send Reset Code &amp; Link</span>
+                  <span>
+                    {deliveryMethod === 'otp'
+                      ? 'Send Reset Code (6-Digit OTP)'
+                      : 'Send Direct App Link'}
+                  </span>
                 )}
               </button>
 
@@ -505,7 +678,7 @@ export const ForgotPasswordModal: React.FC<ForgotPasswordModalProps> = ({
                     className="w-full min-h-[48px] px-4 rounded-xl border border-[#E2EBE4] bg-[#FAFBF9] text-center font-mono text-lg font-bold tracking-[0.35em] tabular-nums text-[#0F2419] focus:outline-none focus:border-[#15803D] focus:bg-white"
                   />
                   <p className="mt-1 text-[11px] text-[#6B8275]">
-                    Copy the numeric code from your inbox (also check Spam / Promotions).
+                    Gmail inbox se 6-digit numeric code copy karke paste karein (Spam / Promotions bhi check karein).
                   </p>
                 </div>
               )}
@@ -609,33 +782,54 @@ export const ForgotPasswordModal: React.FC<ForgotPasswordModalProps> = ({
               </button>
 
               {!otpVerified && (
-                <div className="flex items-center justify-between gap-2 pt-1 text-xs">
-                  <span className="text-[#6B8275]">Didn&apos;t get the email?</span>
-                  <button
-                    type="button"
-                    disabled={sending || verifying || cooldown > 0}
-                    onClick={() => void sendResetEmail(false)}
-                    className="font-semibold text-[#15803D] hover:underline inline-flex items-center gap-1 disabled:opacity-50 py-1"
-                  >
-                    <RefreshCw
-                      className={`w-3.5 h-3.5 ${sending ? 'animate-spin' : ''}`}
-                    />
-                    <span>
-                      {sending
-                        ? 'Sending...'
-                        : cooldown > 0
-                          ? `Resend in ${cooldown}s`
-                          : 'Resend Code & Link'}
-                    </span>
-                  </button>
+                <div className="space-y-1.5 pt-1 text-xs">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[#6B8275]">Code nahi mila?</span>
+                    <button
+                      type="button"
+                      disabled={sending || verifying || cooldown > 0}
+                      onClick={() => void sendResetEmail(deliveryMethod, false)}
+                      className="font-semibold text-[#15803D] hover:underline inline-flex items-center gap-1 disabled:opacity-50 py-1"
+                    >
+                      <RefreshCw
+                        className={`w-3.5 h-3.5 ${sending ? 'animate-spin' : ''}`}
+                      />
+                      <span>
+                        {sending
+                          ? 'Sending...'
+                          : cooldown > 0
+                            ? `Resend in ${cooldown}s`
+                            : deliveryMethod === 'otp'
+                              ? 'Resend 6-Digit OTP'
+                              : 'Resend App Link'}
+                      </span>
+                    </button>
+                  </div>
+                  <div className="flex justify-end">
+                    <button
+                      type="button"
+                      disabled={sending || verifying || cooldown > 0}
+                      onClick={() =>
+                        void sendResetEmail(
+                          deliveryMethod === 'otp' ? 'link' : 'otp',
+                          false
+                        )
+                      }
+                      className="text-[11px] font-medium text-[#4A6355] hover:text-[#14532D] hover:underline disabled:opacity-50"
+                    >
+                      {deliveryMethod === 'otp'
+                        ? 'Send direct app link instead'
+                        : 'Send 6-digit email OTP instead'}
+                    </button>
+                  </div>
                 </div>
               )}
 
               <p className="text-[11px] text-[#6B8275] border-t border-[#E2EBE4] pt-3 leading-relaxed">
                 <strong className="text-[#4A6355]">Direct link tip:</strong>{' '}
                 {isNativeApk
-                  ? `Tapping the reset link in your email also opens this app directly via ${PASSWORD_RESET_DEEP_LINK}.`
-                  : 'You can also click the reset link inside the email if you prefer not to type the code.'}
+                  ? `Email link tap karne par app seedha ${PASSWORD_RESET_DEEP_LINK} ke zariye khul jata hai.`
+                  : 'Agar code ke bajay link use karna chahein to email ka reset link bhi tap kar sakte hain.'}
               </p>
             </form>
           )}

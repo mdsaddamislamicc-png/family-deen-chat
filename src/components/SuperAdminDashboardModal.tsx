@@ -51,7 +51,11 @@ import {
   Wrench,
   X,
 } from 'lucide-react';
-import { useBackHandler } from '../lib/backNavigation';
+import {
+  popNavStep,
+  pushUniqueNavStep,
+  useBackHandler,
+} from '../lib/backNavigation';
 import {
   ActivityAuditLog,
   ChatMessage,
@@ -352,7 +356,7 @@ export const SuperAdminDashboardModal: React.FC<
     null
   );
   const [copiedDeviceField, setCopiedDeviceField] = useState<
-    'android_id' | 'imei' | null
+    'android_id' | 'imei' | 'imei2' | null
   >(null);
   const [busyDeviceAction, setBusyDeviceAction] = useState<string | null>(null);
   const [refreshingDevices, setRefreshingDevices] = useState(false);
@@ -996,6 +1000,52 @@ export const SuperAdminDashboardModal: React.FC<
     setCopiedDeviceField(null);
   }, [selectedDeviceId, isOpen]);
 
+  const adminTabHistoryRef = useRef<AdminTab[]>([]);
+  const prevAdminTabRef = useRef<AdminTab>(activeTab);
+  const poppingAdminTabRef = useRef<boolean>(false);
+
+  useEffect(() => {
+    if (!isOpen) {
+      adminTabHistoryRef.current = [];
+      prevAdminTabRef.current = activeTab;
+      poppingAdminTabRef.current = false;
+      return;
+    }
+    if (prevAdminTabRef.current !== activeTab) {
+      if (poppingAdminTabRef.current) {
+        poppingAdminTabRef.current = false;
+      } else {
+        adminTabHistoryRef.current = pushUniqueNavStep(
+          adminTabHistoryRef.current,
+          prevAdminTabRef.current
+        );
+      }
+      prevAdminTabRef.current = activeTab;
+    }
+  }, [activeTab, isOpen]);
+
+  const handleStepBackAdminTab = useCallback(() => {
+    const { popped, next } = popNavStep(adminTabHistoryRef.current);
+    adminTabHistoryRef.current = next;
+    if (popped && popped !== activeTab) {
+      poppingAdminTabRef.current = true;
+      setActiveTab(popped);
+      return;
+    }
+    if (activeTab !== 'members') {
+      poppingAdminTabRef.current = true;
+      setActiveTab('members');
+    }
+  }, [activeTab]);
+
+  useBackHandler(
+    isOpen &&
+      isSuperAdminMode &&
+      approvalPinModalMode !== null &&
+      !savingApprovalSetting,
+    () => setApprovalPinModalMode(null),
+    36
+  );
   useBackHandler(
     isOpen && isSuperAdminMode && Boolean(selectedDeviceId) && !busyDeviceAction,
     () => setSelectedDeviceId(null),
@@ -1020,6 +1070,12 @@ export const SuperAdminDashboardModal: React.FC<
     isOpen && Boolean(openMenuMemberId),
     () => setOpenMenuMemberId(null),
     12
+  );
+  useBackHandler(
+    isOpen &&
+      (adminTabHistoryRef.current.length > 0 || activeTab !== 'members'),
+    handleStepBackAdminTab,
+    10
   );
 
   const stopBroadcastVoiceResources = useCallback(() => {
@@ -1852,6 +1908,7 @@ export const SuperAdminDashboardModal: React.FC<
         (d.device_model && d.device_model.toLowerCase().includes(q)) ||
         (d.android_id && d.android_id.toLowerCase().includes(q)) ||
         (d.emergency_imei && d.emergency_imei.toLowerCase().includes(q)) ||
+        (d.emergency_imei_2 && d.emergency_imei_2.toLowerCase().includes(q)) ||
         (d.connection_type && d.connection_type.toLowerCase().includes(q))
       );
     });
@@ -2439,7 +2496,6 @@ export const SuperAdminDashboardModal: React.FC<
               <button
                 type="button"
                 onClick={() => {
-                  onClose();
                   onOpenSecurityVault();
                 }}
                 className={`min-h-[40px] px-3 py-1.5 rounded-xl text-xs font-semibold flex items-center gap-1.5 transition-colors ${
@@ -3898,7 +3954,6 @@ export const SuperAdminDashboardModal: React.FC<
                               <button
                                 type="button"
                                 onClick={() => {
-                                  onClose();
                                   onOpenHadith();
                                 }}
                                 className="min-h-[36px] px-3 py-1.5 rounded-lg bg-[#15803D] hover:bg-[#14532D] text-white text-xs font-semibold inline-flex items-center gap-1.5"
@@ -5922,13 +5977,19 @@ export const SuperAdminDashboardModal: React.FC<
                                 </span>
                               )}
 
-                              {device.emergency_imei && (
+                              {(device.emergency_imei ||
+                                device.emergency_imei_2) && (
                                 <span
                                   title="Member saved optional emergency IMEI in vault"
                                   className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full border border-emerald-200 bg-emerald-50 text-emerald-800 text-[10.5px] font-semibold"
                                 >
                                   <Lock className="w-3 h-3 shrink-0" />
-                                  <span>IMEI Saved</span>
+                                  <span>
+                                    {device.emergency_imei &&
+                                    device.emergency_imei_2
+                                      ? '2 IMEIs Saved'
+                                      : 'IMEI Saved'}
+                                  </span>
                                 </span>
                               )}
                             </div>
@@ -7872,7 +7933,7 @@ export const SuperAdminDashboardModal: React.FC<
               label: string;
               value: string;
               mono?: boolean;
-              kind?: 'android_id' | 'imei';
+              kind?: 'android_id' | 'imei' | 'imei2';
               subtext?: string;
             }> = [
               { label: 'Status', value: selectedIsOnline ? 'Online' : 'Offline' },
@@ -7906,7 +7967,7 @@ export const SuperAdminDashboardModal: React.FC<
                   ]
                 : []),
               {
-                label: 'Emergency IMEI',
+                label: 'Emergency IMEI 1',
                 value: selectedDevice.emergency_imei || 'Not entered by member',
                 mono: Boolean(selectedDevice.emergency_imei),
                 kind: 'imei',
@@ -7916,12 +7977,21 @@ export const SuperAdminDashboardModal: React.FC<
                     ).toLocaleDateString()}`
                   : undefined,
               },
+              {
+                label: 'Emergency IMEI 2',
+                value:
+                  selectedDevice.emergency_imei_2 || 'Not entered (optional)',
+                mono: Boolean(selectedDevice.emergency_imei_2),
+                kind: 'imei2',
+              },
               { label: 'Battery', value: selectedBatteryInfo.label },
               { label: 'Browser', value: selectedDevice.browser || 'Unknown' },
               ...(selectedDevice.network_operator
                 ? [
                     {
-                      label: 'Network Operator',
+                      label: selectedDevice.network_operator.includes('•')
+                        ? 'Dual-SIM Carriers'
+                        : 'SIM / Operator',
                       value: selectedDevice.network_operator,
                     },
                   ]
@@ -8115,81 +8185,90 @@ export const SuperAdminDashboardModal: React.FC<
                             )}
                           </button>
                         </div>
-                      ) : row.kind === 'imei' ? (
-                        selectedDevice.emergency_imei ? (
-                          <div className="flex flex-col items-end gap-0.5 min-w-0">
-                            <div className="flex items-center justify-end gap-1.5">
-                              <span className="text-right text-emerald-950 font-semibold font-mono tabular-nums break-all">
-                                {revealedImeiDeviceId === selectedDevice.id
-                                  ? selectedDevice.emergency_imei
-                                  : formatMaskedImei(
-                                      selectedDevice.emergency_imei
-                                    )}
+                      ) : row.kind === 'imei' || row.kind === 'imei2' ? (
+                        (() => {
+                          const isSlot2 = row.kind === 'imei2';
+                          const imeiVal = isSlot2
+                            ? selectedDevice.emergency_imei_2
+                            : selectedDevice.emergency_imei;
+                          const copyKey: 'imei' | 'imei2' = isSlot2
+                            ? 'imei2'
+                            : 'imei';
+                          if (!imeiVal) {
+                            return (
+                              <span className="text-right text-[#6B8275] italic">
+                                {row.value}
                               </span>
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  setRevealedImeiDeviceId((prev) =>
-                                    prev === selectedDevice.id
-                                      ? null
-                                      : selectedDevice.id
-                                  )
-                                }
-                                aria-label={
-                                  revealedImeiDeviceId === selectedDevice.id
-                                    ? 'Hide IMEI'
-                                    : 'Reveal IMEI'
-                                }
-                                title={
-                                  revealedImeiDeviceId === selectedDevice.id
-                                    ? 'Hide IMEI'
-                                    : 'Reveal IMEI'
-                                }
-                                className="p-1.5 rounded-lg border border-emerald-200 bg-emerald-50 hover:bg-emerald-100 text-emerald-800 shrink-0"
-                              >
-                                {revealedImeiDeviceId === selectedDevice.id ? (
-                                  <EyeOff className="w-3.5 h-3.5" />
-                                ) : (
-                                  <Eye className="w-3.5 h-3.5" />
-                                )}
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  if (!selectedDevice.emergency_imei) return;
-                                  void navigator.clipboard
-                                    ?.writeText(selectedDevice.emergency_imei)
-                                    .then(() => {
-                                      setCopiedDeviceField('imei');
-                                      window.setTimeout(
-                                        () => setCopiedDeviceField(null),
-                                        1800
-                                      );
-                                    })
-                                    .catch(() => undefined);
-                                }}
-                                aria-label="Copy Emergency IMEI"
-                                title="Copy Emergency IMEI"
-                                className="p-1.5 rounded-lg border border-[#E2EBE4] bg-[#FAFBF9] hover:bg-[#F2F6F3] text-[#14532D] shrink-0"
-                              >
-                                {copiedDeviceField === 'imei' ? (
-                                  <Check className="w-3.5 h-3.5 text-emerald-600" />
-                                ) : (
-                                  <Copy className="w-3.5 h-3.5" />
-                                )}
-                              </button>
+                            );
+                          }
+                          return (
+                            <div className="flex flex-col items-end gap-0.5 min-w-0">
+                              <div className="flex items-center justify-end gap-1.5">
+                                <span className="text-right text-emerald-950 font-semibold font-mono tabular-nums break-all">
+                                  {revealedImeiDeviceId === selectedDevice.id
+                                    ? imeiVal
+                                    : formatMaskedImei(imeiVal)}
+                                </span>
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setRevealedImeiDeviceId((prev) =>
+                                      prev === selectedDevice.id
+                                        ? null
+                                        : selectedDevice.id
+                                    )
+                                  }
+                                  aria-label={
+                                    revealedImeiDeviceId === selectedDevice.id
+                                      ? `Hide IMEI ${isSlot2 ? '2' : '1'}`
+                                      : `Reveal IMEI ${isSlot2 ? '2' : '1'}`
+                                  }
+                                  title={
+                                    revealedImeiDeviceId === selectedDevice.id
+                                      ? `Hide IMEI ${isSlot2 ? '2' : '1'}`
+                                      : `Reveal IMEI ${isSlot2 ? '2' : '1'}`
+                                  }
+                                  className="p-1.5 rounded-lg border border-emerald-200 bg-emerald-50 hover:bg-emerald-100 text-emerald-800 shrink-0"
+                                >
+                                  {revealedImeiDeviceId === selectedDevice.id ? (
+                                    <EyeOff className="w-3.5 h-3.5" />
+                                  ) : (
+                                    <Eye className="w-3.5 h-3.5" />
+                                  )}
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    void navigator.clipboard
+                                      ?.writeText(imeiVal)
+                                      .then(() => {
+                                        setCopiedDeviceField(copyKey);
+                                        window.setTimeout(
+                                          () => setCopiedDeviceField(null),
+                                          1800
+                                        );
+                                      })
+                                      .catch(() => undefined);
+                                  }}
+                                  aria-label={`Copy Emergency IMEI ${isSlot2 ? '2' : '1'}`}
+                                  title={`Copy Emergency IMEI ${isSlot2 ? '2' : '1'}`}
+                                  className="p-1.5 rounded-lg border border-[#E2EBE4] bg-[#FAFBF9] hover:bg-[#F2F6F3] text-[#14532D] shrink-0"
+                                >
+                                  {copiedDeviceField === copyKey ? (
+                                    <Check className="w-3.5 h-3.5 text-emerald-600" />
+                                  ) : (
+                                    <Copy className="w-3.5 h-3.5" />
+                                  )}
+                                </button>
+                              </div>
+                              {row.subtext && (
+                                <span className="text-[10px] text-[#4A6355]">
+                                  {row.subtext}
+                                </span>
+                              )}
                             </div>
-                            {row.subtext && (
-                              <span className="text-[10px] text-[#4A6355]">
-                                {row.subtext}
-                              </span>
-                            )}
-                          </div>
-                        ) : (
-                          <span className="text-right text-[#4A6355] italic">
-                            Not entered by member
-                          </span>
-                        )
+                          );
+                        })()
                       ) : (
                         <span
                           className={`text-right text-[#0F2419] font-semibold break-all ${

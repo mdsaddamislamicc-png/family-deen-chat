@@ -274,7 +274,21 @@
           } catch (e) {}
         }
 
-        function showBootErrorBox(title, message, stackText) {
+        function clearBootErrorBox(timeoutOnly) {
+          try {
+            var existing = document.getElementById('fdc-boot-error-box');
+            if (!existing) return;
+            if (timeoutOnly && existing.getAttribute('data-fdc-timeout') !== '1') {
+              return;
+            }
+            if (existing.parentNode) {
+              existing.parentNode.removeChild(existing);
+            }
+            bootErrorShown = false;
+          } catch (e) {}
+        }
+
+        function showBootErrorBox(title, message, stackText, isTimeout) {
           try {
             hideSplashNow();
             if (bootErrorShown) return;
@@ -287,6 +301,9 @@
 
             var wrap = document.createElement('div');
             wrap.id = 'fdc-boot-error-box';
+            if (isTimeout) {
+              wrap.setAttribute('data-fdc-timeout', '1');
+            }
             wrap.setAttribute(
               'style',
               'position:fixed;inset:0;z-index:99999;background:#FEF2F2;color:#7F1D1D;padding:20px;overflow:auto;font-family:system-ui,-apple-system,sans-serif;box-sizing:border-box;'
@@ -374,6 +391,7 @@
         }
 
         window.__FDC_SHOW_BOOT_ERROR__ = showBootErrorBox;
+        window.__FDC_CLEAR_BOOT_ERROR__ = clearBootErrorBox;
 
         try {
           var q = window.location.search || '';
@@ -409,23 +427,52 @@
             } catch (e) {}
           }
 
-          // Pure-HTML safety ceiling if module script fails to mount on slow/broken WebView
+          // Gentle status text if slow mobile network is still downloading modules
           window.setTimeout(function () {
-            if (!window.__FDC_SPLASH_HANDLED__) {
-              hideSplashNow();
-              var rootEl = document.getElementById('root');
-              if (!window.__FDC_APP_MOUNTED__ && (!rootEl || !rootEl.firstChild)) {
-                showBootErrorBox(
-                  'Startup Timeout — App Script Did Not Mount',
-                  'The app bundle failed to start in Android WebView.',
-                  '__FDC_APP_MOUNTED__=' +
-                    Boolean(window.__FDC_APP_MOUNTED__) +
-                    '\n__FDC_UI_PAINTED__=' +
-                    Boolean(window.__FDC_UI_PAINTED__)
-                );
+            if (!window.__FDC_SPLASH_HANDLED__ && !window.__FDC_APP_MOUNTED__) {
+              var sub = document.getElementById('app-loading-subtitle');
+              if (sub) {
+                sub.textContent = 'Starting up · Please wait…';
               }
             }
-          }, 5000);
+          }, 6000);
+
+          // Pure-HTML safety ceiling: check after DOM parse so <script type="module"> is visible
+          function scheduleBootTimeout() {
+            var isUnbundledDevPreview = Boolean(
+              document.querySelector('script[type="module"][src*="/src/main.tsx"]')
+            );
+            var bootTimeoutMs = isCapacitorNative
+              ? 15000
+              : isUnbundledDevPreview
+                ? 45000
+                : 20000;
+
+            window.setTimeout(function () {
+              if (!window.__FDC_SPLASH_HANDLED__) {
+                var rootEl = document.getElementById('root');
+                if (!window.__FDC_APP_MOUNTED__ && (!rootEl || !rootEl.firstChild)) {
+                  showBootErrorBox(
+                    'Startup Timeout — App Script Did Not Mount',
+                    isCapacitorNative
+                      ? 'The app bundle failed to start in Android WebView.'
+                      : 'The app took too long to finish downloading on a slow connection. Tap Reload App to retry.',
+                    '__FDC_APP_MOUNTED__=' +
+                      Boolean(window.__FDC_APP_MOUNTED__) +
+                      '\n__FDC_UI_PAINTED__=' +
+                      Boolean(window.__FDC_UI_PAINTED__),
+                    true
+                  );
+                }
+              }
+            }, bootTimeoutMs);
+          }
+
+          if (document.readyState === 'loading') {
+            document.addEventListener('DOMContentLoaded', scheduleBootTimeout, { once: true });
+          } else {
+            scheduleBootTimeout();
+          }
 
           window.addEventListener(
             'error',

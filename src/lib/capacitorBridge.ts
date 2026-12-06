@@ -98,6 +98,31 @@ interface ScreenSecurityPluginInterface {
   }>;
   openFullScreenIntentSettings(): Promise<{ opened?: boolean }>;
   openAppNotificationSettings(): Promise<{ opened?: boolean }>;
+  authStorageGet(options: { key: string }): Promise<{ value?: string | null }>;
+  authStorageSet(options: {
+    key: string;
+    value: string;
+  }): Promise<{ saved?: boolean }>;
+  authStorageRemove(options: { key: string }): Promise<{ removed?: boolean }>;
+  authStorageClear(): Promise<{ cleared?: boolean }>;
+  startEmergencySiren(options: {
+    title?: string;
+    body?: string;
+    kind?: string;
+    maxDurationMs?: number;
+  }): Promise<{ started?: boolean }>;
+  stopEmergencySiren(): Promise<{ stopped?: boolean }>;
+  showMessageNotification(options: {
+    messageId?: string;
+    title: string;
+    body: string;
+    senderId?: string;
+    eventType?: string;
+  }): Promise<{
+    triggered?: boolean;
+    deduplicated?: boolean;
+    channelId?: string;
+  }>;
   addListener(
     eventName: 'nativeIncomingCall',
     listenerFunc: (payload: Partial<NativeIncomingCallPayload>) => void
@@ -224,6 +249,8 @@ export interface NativeDeviceHardwareInfo {
   androidSdkInt: number | null;
   securityPatch: string | null;
   networkOperator: string | null;
+  simCarriers?: string[];
+  simCount?: number;
 }
 
 interface DeviceHardwareInfoPluginInterface {
@@ -237,6 +264,8 @@ interface DeviceHardwareInfoPluginInterface {
     androidSdkInt?: number;
     securityPatch?: string;
     networkOperator?: string;
+    simCarriers?: string[];
+    simCount?: number;
   }>;
 }
 
@@ -306,6 +335,12 @@ interface PhoneNumberHintPluginInterface {
     available?: boolean;
     cancelled?: boolean;
     phoneNumber?: string;
+    reason?: string;
+  }>;
+  requestEmailHint(): Promise<{
+    available?: boolean;
+    cancelled?: boolean;
+    email?: string;
     reason?: string;
   }>;
 }
@@ -1194,19 +1229,40 @@ export async function getCapacitorCurrentPosition(options?: {
 async function ensureNativeAndroidNotificationChannels(): Promise<void> {
   if (!isCapacitorPluginAvailable('PushNotifications')) return;
   try {
+    try {
+      await CapacitorPushNotifications.createChannel({
+        id: 'family_deen_calls',
+        name: 'Incoming Family Calls',
+        description: 'High-priority ringing alerts for voice and video calls',
+        importance: 5,
+        visibility: 1,
+        vibration: true,
+        lights: true,
+      });
+    } catch {
+      await CapacitorPushNotifications.createChannel({
+        id: 'family_deen_calls',
+        name: 'Incoming Family Calls',
+        description: 'High-priority ringing alerts for voice and video calls',
+        importance: 4,
+        visibility: 1,
+        vibration: true,
+        lights: true,
+      });
+    }
     await CapacitorPushNotifications.createChannel({
-      id: 'family_deen_calls',
-      name: 'Incoming Family Calls',
-      description: 'High-priority ringing alerts for voice and video calls',
-      importance: 5,
+      id: 'family_deen_messages',
+      name: 'Family Messages & Alerts',
+      description: 'Real-time family messages, safe check-ins, and requests',
+      importance: 4,
       visibility: 1,
       vibration: true,
       lights: true,
     });
     await CapacitorPushNotifications.createChannel({
-      id: 'family_deen_messages',
-      name: 'Family Messages & Alerts',
-      description: 'Real-time family messages, safe check-ins, and requests',
+      id: 'fdc_sos_alarm_v2',
+      name: 'SOS & Safety Alarms',
+      description: 'Full-volume emergency SOS and overdue check-in siren alerts',
       importance: 4,
       visibility: 1,
       vibration: true,
@@ -1981,7 +2037,16 @@ export async function getNativeDeviceHardwareInfo(options?: {
       androidRelease: cleanHardwareString(raw.androidRelease, 24),
       androidSdkInt: sdkNum,
       securityPatch: cleanHardwareString(raw.securityPatch, 24),
-      networkOperator: cleanHardwareString(raw.networkOperator, 64),
+      networkOperator: cleanHardwareString(raw.networkOperator, 96),
+      simCarriers: Array.isArray(raw.simCarriers)
+        ? raw.simCarriers
+            .map((item) => cleanHardwareString(item, 40))
+            .filter((item): item is string => Boolean(item))
+        : undefined,
+      simCount:
+        typeof raw.simCount === 'number' && Number.isFinite(raw.simCount)
+          ? Math.max(0, Math.min(4, Math.round(raw.simCount)))
+          : undefined,
     };
     cachedNativeHardwareInfo = normalized;
     cachedNativeHardwareFetchedAtMs = now;
@@ -2244,3 +2309,159 @@ export async function requestNativePhoneNumberHint(): Promise<NativePhoneHintRes
   }
 }
 
+export interface NativeEmailHintResult {
+  available: boolean;
+  cancelled: boolean;
+  email: string | null;
+  reason?: string;
+}
+
+export function isNativeEmailHintAvailable(): boolean {
+  return isNativePhoneHintAvailable();
+}
+
+export async function requestNativeEmailHint(): Promise<NativeEmailHintResult> {
+  if (!isNativeEmailHintAvailable()) {
+    return {
+      available: false,
+      cancelled: false,
+      email: null,
+      reason: 'not_android_apk',
+    };
+  }
+  try {
+    const res = await PhoneNumberHint.requestEmailHint();
+    const raw = typeof res?.email === 'string' ? res.email.trim() : '';
+    const isValid =
+      raw.length >= 5 &&
+      raw.length <= 254 &&
+      /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(raw);
+    return {
+      available: Boolean(res?.available),
+      cancelled: Boolean(res?.cancelled),
+      email: isValid ? raw : null,
+      reason: typeof res?.reason === 'string' ? res.reason : undefined,
+    };
+  } catch {
+    return {
+      available: false,
+      cancelled: false,
+      email: null,
+      reason: 'plugin_error',
+    };
+  }
+}
+
+export async function nativeAuthStorageGet(key: string): Promise<string | null> {
+  if (!isNativeAndroidApk() || !isCapacitorPluginAvailable('ScreenSecurity')) {
+    return null;
+  }
+  try {
+    const res = await ScreenSecurity.authStorageGet({ key });
+    return typeof res?.value === 'string' ? res.value : null;
+  } catch {
+    return null;
+  }
+}
+
+export async function nativeAuthStorageSet(
+  key: string,
+  value: string
+): Promise<void> {
+  if (!isNativeAndroidApk() || !isCapacitorPluginAvailable('ScreenSecurity')) {
+    return;
+  }
+  try {
+    await ScreenSecurity.authStorageSet({ key, value });
+  } catch {
+    // non-fatal
+  }
+}
+
+export async function nativeAuthStorageRemove(key: string): Promise<void> {
+  if (!isNativeAndroidApk() || !isCapacitorPluginAvailable('ScreenSecurity')) {
+    return;
+  }
+  try {
+    await ScreenSecurity.authStorageRemove({ key });
+  } catch {
+    // non-fatal
+  }
+}
+
+export async function nativeAuthStorageClear(): Promise<void> {
+  if (!isNativeAndroidApk() || !isCapacitorPluginAvailable('ScreenSecurity')) {
+    return;
+  }
+  try {
+    await ScreenSecurity.authStorageClear();
+  } catch {
+    // non-fatal
+  }
+}
+
+export async function startNativeEmergencySiren(options?: {
+  title?: string;
+  body?: string;
+  kind?: 'sos' | 'overdue' | 'moved';
+  maxDurationMs?: number;
+}): Promise<boolean> {
+  if (!isNativeAndroidApk() || !isCapacitorPluginAvailable('ScreenSecurity')) {
+    return false;
+  }
+  try {
+    const res = await ScreenSecurity.startEmergencySiren({
+      title: options?.title || 'SOS Emergency Alert',
+      body:
+        options?.body ||
+        'Emergency siren active. Tap to open app or stop siren.',
+      kind: options?.kind || 'sos',
+      maxDurationMs: Math.min(
+        Math.max(Number(options?.maxDurationMs) || 120_000, 10_000),
+        300_000
+      ),
+    });
+    return Boolean(res?.started);
+  } catch {
+    return false;
+  }
+}
+
+export async function stopNativeEmergencySiren(): Promise<boolean> {
+  if (!isNativeAndroidApk() || !isCapacitorPluginAvailable('ScreenSecurity')) {
+    return false;
+  }
+  try {
+    const res = await ScreenSecurity.stopEmergencySiren();
+    return Boolean(res?.stopped);
+  } catch {
+    return false;
+  }
+}
+
+export async function showNativeMessageNotification(options: {
+  messageId?: string;
+  title: string;
+  body: string;
+  senderId?: string;
+  eventType?: string;
+}): Promise<{ triggered: boolean; deduplicated?: boolean }> {
+  if (!isNativeAndroidApk() || !isCapacitorPluginAvailable('ScreenSecurity')) {
+    return { triggered: false };
+  }
+  try {
+    const res = await ScreenSecurity.showMessageNotification({
+      messageId: options.messageId || '',
+      title: options.title,
+      body: options.body,
+      senderId: options.senderId || '',
+      eventType: options.eventType || 'message',
+    });
+    return {
+      triggered: Boolean(res?.triggered),
+      deduplicated: Boolean(res?.deduplicated),
+    };
+  } catch {
+    return { triggered: false };
+  }
+}

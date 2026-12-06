@@ -27,7 +27,12 @@ import {
   WifiOff,
   X,
 } from 'lucide-react';
-import { useBackHandler } from '../lib/backNavigation';
+import {
+  popNavStep,
+  pushUniqueNavStep,
+  resolveReaderDrawerBackAction,
+  useBackHandler,
+} from '../lib/backNavigation';
 import {
   getNativeAudioPlaybackState,
   isNativeAudioPlayerAvailable,
@@ -416,6 +421,12 @@ export const QuranReaderModal: React.FC<QuranReaderModalProps> = ({
     setPlaybackStatus('idle');
   }, [cancelActivePlaybackKeepFocus, clearPreloadedTracks]);
 
+  const surahDrawerOpenRef = useRef<boolean>(surahDrawerOpen);
+  surahDrawerOpenRef.current = surahDrawerOpen;
+  const surahHistoryRef = useRef<number[]>([]);
+  const canStepBackToSurahListRef = useRef<boolean>(false);
+  const closeOnDrawerBackRef = useRef<boolean>(false);
+
   const handleCloseModal = useCallback(() => {
     stopAllAudio();
     if (copyResetTimerRef.current !== null) {
@@ -423,18 +434,51 @@ export const QuranReaderModal: React.FC<QuranReaderModalProps> = ({
       copyResetTimerRef.current = null;
     }
     setCopiedAyahNum(null);
+    surahHistoryRef.current = [];
+    canStepBackToSurahListRef.current = false;
+    closeOnDrawerBackRef.current = false;
     setSurahDrawerOpen(false);
     setSearchFocused(false);
     setBgPlayTipOpen(false);
     onClose();
   }, [onClose, stopAllAudio]);
 
-  // Back Navigation Integration: close Surah drawer / tip / search dropdown first, then Quran modal
-  useBackHandler(
-    isOpen && surahDrawerOpen,
-    () => setSurahDrawerOpen(false),
-    32
-  );
+  const handleStepBack = useCallback(() => {
+    const action = resolveReaderDrawerBackAction({
+      drawerOpen: surahDrawerOpenRef.current,
+      canStepBackToList: canStepBackToSurahListRef.current,
+      closeOnDrawerBack: closeOnDrawerBackRef.current,
+      historyLength: surahHistoryRef.current.length,
+    });
+
+    if (action === 'close_drawer') {
+      closeOnDrawerBackRef.current = false;
+      setSurahDrawerOpen(false);
+      return;
+    }
+    if (action === 'open_list') {
+      canStepBackToSurahListRef.current = false;
+      closeOnDrawerBackRef.current = true;
+      setSurahDrawerOpen(true);
+      return;
+    }
+    if (action === 'pop_history') {
+      const { popped, next } = popNavStep(surahHistoryRef.current);
+      surahHistoryRef.current = next;
+      if (typeof popped === 'number' && popped !== selectedSurahNum) {
+        stopAllAudio();
+        setSearchFocused(false);
+        setSearchQuery('');
+        pendingJumpAyahRef.current = 1;
+        setSelectedSurahNum(popped);
+        return;
+      }
+    }
+    handleCloseModal();
+  }, [handleCloseModal, selectedSurahNum, stopAllAudio]);
+
+  // Back Navigation Integration: Surah Detail -> Surah List / previous Surah -> caller modal (zero loop)
+  useBackHandler(isOpen && surahDrawerOpen, handleStepBack, 32);
   useBackHandler(
     isOpen && bgPlayTipOpen,
     () => setBgPlayTipOpen(false),
@@ -448,7 +492,7 @@ export const QuranReaderModal: React.FC<QuranReaderModalProps> = ({
     },
     30
   );
-  useBackHandler(isOpen, handleCloseModal, 28);
+  useBackHandler(isOpen, handleStepBack, 28);
 
   // Persist user reading position & preferences locally
   useEffect(() => {
@@ -1482,6 +1526,16 @@ export const QuranReaderModal: React.FC<QuranReaderModalProps> = ({
 
   const handleJumpToSurahAyah = useCallback(
     (surahNum: number, ayahNum = 1) => {
+      const cameFromDrawer = surahDrawerOpenRef.current;
+      if (cameFromDrawer) {
+        canStepBackToSurahListRef.current = true;
+        closeOnDrawerBackRef.current = false;
+      } else if (surahNum !== selectedSurahNum) {
+        surahHistoryRef.current = pushUniqueNavStep(
+          surahHistoryRef.current,
+          selectedSurahNum
+        );
+      }
       stopAllAudio();
       setSearchFocused(false);
       setSearchQuery('');
@@ -2134,8 +2188,8 @@ export const QuranReaderModal: React.FC<QuranReaderModalProps> = ({
         <div className="flex items-center gap-1 min-w-0 flex-1">
           <button
             type="button"
-            onClick={handleCloseModal}
-            aria-label="Close Al-Quran"
+            onClick={handleStepBack}
+            aria-label="Back from Al-Quran"
             className="min-h-[44px] min-w-[44px] -ml-1 flex items-center justify-center rounded-xl text-[#14532D] hover:bg-[#F2F6F3] active:scale-95 transition-all shrink-0"
           >
             <ArrowLeft className="w-5 h-5" />
@@ -2143,7 +2197,10 @@ export const QuranReaderModal: React.FC<QuranReaderModalProps> = ({
 
           <button
             type="button"
-            onClick={() => setSurahDrawerOpen(true)}
+            onClick={() => {
+              closeOnDrawerBackRef.current = false;
+              setSurahDrawerOpen(true);
+            }}
             aria-label="Choose Surah"
             className="min-h-[44px] px-2 py-1.5 rounded-xl hover:bg-[#F2F6F3] flex items-center gap-2 min-w-0 flex-1 text-left transition-colors"
           >
@@ -2947,7 +3004,10 @@ export const QuranReaderModal: React.FC<QuranReaderModalProps> = ({
       {/* 114-Surah Drawer */}
       {surahDrawerOpen && (
         <div
-          onClick={() => setSurahDrawerOpen(false)}
+          onClick={() => {
+            closeOnDrawerBackRef.current = false;
+            setSurahDrawerOpen(false);
+          }}
           className="fixed inset-0 z-[80] bg-black/45 backdrop-blur-xs flex justify-start"
         >
           <div
@@ -2965,7 +3025,13 @@ export const QuranReaderModal: React.FC<QuranReaderModalProps> = ({
               </div>
               <button
                 type="button"
-                onClick={() => setSurahDrawerOpen(false)}
+                onClick={() => {
+                  if (closeOnDrawerBackRef.current) {
+                    handleCloseModal();
+                  } else {
+                    setSurahDrawerOpen(false);
+                  }
+                }}
                 aria-label="Close Surah list"
                 className="min-h-[44px] min-w-[44px] flex items-center justify-center rounded-xl text-[#4A6355] hover:bg-[#E2EBE4]/60"
               >
