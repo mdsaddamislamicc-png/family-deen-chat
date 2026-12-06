@@ -6004,6 +6004,7 @@ public class ScreenSecurityPlugin extends Plugin {
 
 const SCREEN_CAPTURE_FOREGROUND_SERVICE_JAVA = `package ${APP_PACKAGE};
 
+import android.Manifest;
 import android.app.Activity;
 import android.app.Notification;
 import android.app.NotificationChannel;
@@ -6012,6 +6013,7 @@ import android.app.PendingIntent;
 import android.app.Service;
 import android.content.Context;
 import android.content.Intent;
+import android.content.pm.PackageManager;
 import android.content.pm.ServiceInfo;
 import android.content.res.Configuration;
 import android.graphics.Bitmap;
@@ -6020,6 +6022,10 @@ import android.graphics.PixelFormat;
 import android.graphics.Rect;
 import android.hardware.display.DisplayManager;
 import android.hardware.display.VirtualDisplay;
+import android.media.AudioAttributes;
+import android.media.AudioFormat;
+import android.media.AudioPlaybackCaptureConfiguration;
+import android.media.AudioRecord;
 import android.media.Image;
 import android.media.ImageReader;
 import android.media.projection.MediaProjection;
@@ -6035,6 +6041,7 @@ import android.view.WindowManager;
 import android.view.WindowMetrics;
 import androidx.annotation.Nullable;
 import androidx.core.app.NotificationCompat;
+import androidx.core.content.ContextCompat;
 import java.io.ByteArrayOutputStream;
 import java.nio.ByteBuffer;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -6048,20 +6055,28 @@ import java.util.concurrent.atomic.AtomicLong;
 public class ScreenCaptureForegroundService extends Service {
     public static final String ACTION_START_CAPTURE = "${APP_PACKAGE}.ACTION_START_SCREEN_CAPTURE";
     public static final String ACTION_STOP_CAPTURE = "${APP_PACKAGE}.ACTION_STOP_SCREEN_CAPTURE";
+    public static final String ACTION_SET_SHARE_AUDIO = "${APP_PACKAGE}.ACTION_SET_SCREEN_SHARE_AUDIO";
 
     public static final String EXTRA_RESULT_CODE = "resultCode";
     public static final String EXTRA_RESULT_DATA = "resultData";
     public static final String EXTRA_MAX_DIMENSION = "maxDimension";
     public static final String EXTRA_FPS = "fps";
     public static final String EXTRA_QUALITY = "quality";
+    public static final String EXTRA_SHARE_AUDIO = "shareAudio";
 
     private static final String CHANNEL_ID = "family_deen_screen_share";
     private static final int NOTIFICATION_ID = 41092;
     private static final int DEFAULT_MAX_DIMENSION = 960;
     private static final int DEFAULT_FPS = 12;
     private static final int DEFAULT_QUALITY = 70;
+    private static final int PREFERRED_AUDIO_SAMPLE_RATE = 24000;
+    private static final int FALLBACK_AUDIO_SAMPLE_RATE = 16000;
+    private static final int AUDIO_CHUNK_MS = 40;
+    private static final int SILENCE_SKIP_THRESHOLD_CHUNKS = 10;
 
     private static volatile boolean capturing = false;
+    private static volatile boolean audioCapturing = false;
+    private static volatile boolean shareAudioEnabled = true;
     private static volatile int currentCaptureWidth = 0;
     private static volatile int currentCaptureHeight = 0;
 
@@ -6075,6 +6090,10 @@ public class ScreenCaptureForegroundService extends Service {
     private MediaProjection.Callback projectionCallback = null;
     private VirtualDisplay virtualDisplay = null;
     private ImageReader imageReader = null;
+    private AudioRecord audioRecord = null;
+    private Thread audioCaptureThread = null;
+    private volatile int audioSampleRate = PREFERRED_AUDIO_SAMPLE_RATE;
+    private volatile boolean shareAudioRequested = true;
     private Bitmap paddedBitmap = null;
     private Bitmap croppedBitmap = null;
     private final ByteArrayOutputStream jpegBuffer = new ByteArrayOutputStream(48 * 1024);
@@ -6092,12 +6111,37 @@ public class ScreenCaptureForegroundService extends Service {
         return capturing;
     }
 
+    public static boolean isAudioCapturing() {
+        return audioCapturing;
+    }
+
+    public static boolean isShareAudioEnabled() {
+        return shareAudioEnabled;
+    }
+
+    public static void setShareAudioEnabledLive(boolean enabled) {
+        shareAudioEnabled = enabled;
+    }
+
     public static int getCurrentWidth() {
         return currentCaptureWidth;
     }
 
     public static int getCurrentHeight() {
         return currentCaptureHeight;
+    }
+
+    public static void requestSetShareAudio(Context context, boolean enabled) {
+        shareAudioEnabled = enabled;
+        if (context == null || !capturing) return;
+        try {
+            Intent audioIntent = new Intent(context.getApplicationContext(), ScreenCaptureForegroundService.class);
+            audioIntent.setAction(ACTION_SET_SHARE_AUDIO);
+            audioIntent.putExtra(EXTRA_SHARE_AUDIO, enabled);
+            context.getApplicationContext().startService(audioIntent);
+        } catch (Throwable ignored) {
+            // volatile flag is already updated in-process
+        }
     }
 
     public static void requestStop(Context context) {
@@ -6132,6 +6176,18 @@ public class ScreenCaptureForegroundService extends Service {
             return START_NOT_STICKY;
         }
 
+        if (ACTION_SET_SHARE_AUDIO.equals(action) && intent != null) {
+            boolean nextEnabled = intent.getBooleanExtra(EXTRA_SHARE_AUDIO, true);
+            shareAudioEnabled = nextEnabled;
+            shareAudioRequested = nextEnabled;
+            synchronized (captureLock) {
+                if (nextEnabled && capturing && !audioCapturing && mediaProjection != null) {
+                    startInternalAudioCaptureLocked(mediaProjection);
+                }
+            }
+            return START_NOT_STICKY;
+        }
+
         if (!ACTION_START_CAPTURE.equals(action) || intent == null) {
             if (!capturing) {
                 stopSelf();
@@ -6161,11 +6217,14 @@ public class ScreenCaptureForegroundService extends Service {
         int reqMax = intent.getIntExtra(EXTRA_MAX_DIMENSION, DEFAULT_MAX_DIMENSION);
         int reqFps = intent.getIntExtra(EXTRA_FPS, DEFAULT_FPS);
         int reqQuality = intent.getIntExtra(EXTRA_QUALITY, DEFAULT_QUALITY);
+        boolean reqAudio = intent.getBooleanExtra(EXTRA_SHARE_AUDIO, true);
 
         maxDimension = Math.max(480, Math.min(1280, reqMax));
         int safeFps = Math.max(5, Math.min(20, reqFps));
         minFrameIntervalMs = Math.max(45L, 1000L / safeFps);
         jpegQuality = Math.max(40, Math.min(90, reqQuality));
+        shareAudioRequested = reqAudio;
+        shareAudioEnabled = reqAudio;
 
         startProjectionCapture(resultCode, resultData);
         return START_NOT_STICKY;
@@ -6401,14 +6460,158 @@ public class ScreenCaptureForegroundService extends Service {
                 capturing = true;
                 currentCaptureWidth = captureWidth;
                 currentCaptureHeight = captureHeight;
+                audioCapturing = false;
+                if (shareAudioRequested) {
+                    startInternalAudioCaptureLocked(projection);
+                }
             }
 
-            NativeScreenSharePlugin.onCaptureStarted(captureWidth, captureHeight);
+            NativeScreenSharePlugin.onCaptureStarted(captureWidth, captureHeight, audioCapturing);
         } catch (Throwable err) {
             stopCaptureInternal("start_failed", false);
             String msg = err.getMessage() != null ? err.getMessage() : "Unable to start screen capture";
             NativeScreenSharePlugin.onCaptureFailed(msg);
             stopSelf();
+        }
+    }
+
+    /**
+     * Captures internal device / YouTube / media playback audio on Android 10+ (API 29+) using
+     * AudioPlaybackCaptureConfiguration. Wrapped completely in try/catch so DRM, missing
+     * RECORD_AUDIO permission, or Android < 10 devices never block video screen sharing.
+     */
+    private void startInternalAudioCaptureLocked(MediaProjection projection) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q || projection == null) {
+            audioCapturing = false;
+            return;
+        }
+        if (
+            ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) !=
+            PackageManager.PERMISSION_GRANTED
+        ) {
+            audioCapturing = false;
+            return;
+        }
+
+        try {
+            AudioPlaybackCaptureConfiguration captureConfig =
+                new AudioPlaybackCaptureConfiguration.Builder(projection)
+                    .addMatchingUsage(AudioAttributes.USAGE_MEDIA)
+                    .addMatchingUsage(AudioAttributes.USAGE_GAME)
+                    .addMatchingUsage(AudioAttributes.USAGE_UNKNOWN)
+                    .build();
+
+            int[] candidateRates = new int[] {
+                PREFERRED_AUDIO_SAMPLE_RATE,
+                FALLBACK_AUDIO_SAMPLE_RATE
+            };
+            AudioRecord createdRecord = null;
+            int chosenRate = PREFERRED_AUDIO_SAMPLE_RATE;
+
+            for (int rate : candidateRates) {
+                try {
+                    int minBuf = AudioRecord.getMinBufferSize(
+                        rate,
+                        AudioFormat.CHANNEL_IN_MONO,
+                        AudioFormat.ENCODING_PCM_16BIT
+                    );
+                    if (minBuf <= 0) {
+                        continue;
+                    }
+                    int chunkBytes = (rate * 2 * AUDIO_CHUNK_MS) / 1000;
+                    int bufferSize = Math.max(minBuf * 2, chunkBytes * 4);
+                    AudioFormat format = new AudioFormat.Builder()
+                        .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                        .setSampleRate(rate)
+                        .setChannelMask(AudioFormat.CHANNEL_IN_MONO)
+                        .build();
+                    AudioRecord candidate = new AudioRecord.Builder()
+                        .setAudioFormat(format)
+                        .setBufferSizeInBytes(bufferSize)
+                        .setAudioPlaybackCaptureConfig(captureConfig)
+                        .build();
+                    if (candidate.getState() == AudioRecord.STATE_INITIALIZED) {
+                        createdRecord = candidate;
+                        chosenRate = rate;
+                        break;
+                    } else {
+                        try {
+                            candidate.release();
+                        } catch (Throwable ignored) {
+                        }
+                    }
+                } catch (Throwable ignored) {
+                    // Try fallback sample rate cleanly
+                }
+            }
+
+            if (createdRecord == null) {
+                audioCapturing = false;
+                return;
+            }
+
+            createdRecord.startRecording();
+            audioRecord = createdRecord;
+            audioSampleRate = chosenRate;
+            audioCapturing = true;
+
+            final AudioRecord activeRecord = createdRecord;
+            final int activeRate = chosenRate;
+            final int chunkBytes = Math.max(640, ((activeRate * 2 * AUDIO_CHUNK_MS) / 1000) & ~1);
+
+            Thread worker = new Thread(() -> {
+                android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_AUDIO);
+                byte[] pcmBuf = new byte[chunkBytes];
+                int consecutiveSilentChunks = 0;
+                while (capturing && audioCapturing && !Thread.currentThread().isInterrupted()) {
+                    try {
+                        int read = activeRecord.read(pcmBuf, 0, pcmBuf.length);
+                        if (read <= 0) {
+                            if (read < 0) {
+                                break;
+                            }
+                            continue;
+                        }
+                        if (!shareAudioEnabled) {
+                            consecutiveSilentChunks = SILENCE_SKIP_THRESHOLD_CHUNKS;
+                            continue;
+                        }
+                        int evenRead = read & ~1;
+                        if (evenRead <= 0) {
+                            continue;
+                        }
+                        boolean nonSilent = false;
+                        for (int i = 0; i < evenRead; i += 2) {
+                            int lo = pcmBuf[i] & 0xFF;
+                            int hi = pcmBuf[i + 1];
+                            int sample = (hi << 8) | lo;
+                            if (sample > 16 || sample < -16) {
+                                nonSilent = true;
+                                break;
+                            }
+                        }
+                        if (nonSilent) {
+                            consecutiveSilentChunks = 0;
+                        } else {
+                            consecutiveSilentChunks++;
+                            if (consecutiveSilentChunks > SILENCE_SKIP_THRESHOLD_CHUNKS) {
+                                continue;
+                            }
+                        }
+                        String b64 = Base64.encodeToString(pcmBuf, 0, evenRead, Base64.NO_WRAP);
+                        NativeScreenSharePlugin.onAudioChunkAvailable(b64, activeRate, 1);
+                    } catch (Throwable ignored) {
+                        if (!capturing || !audioCapturing) {
+                            break;
+                        }
+                    }
+                }
+            }, "FdcScreenAudioCapture");
+            worker.setDaemon(true);
+            audioCaptureThread = worker;
+            worker.start();
+        } catch (Throwable ignored) {
+            audioCapturing = false;
         }
     }
 
@@ -6581,11 +6784,18 @@ public class ScreenCaptureForegroundService extends Service {
         VirtualDisplay vdToRelease;
         ImageReader readerToClose;
         HandlerThread threadToQuit;
+        AudioRecord recordToRelease;
+        Thread audioThreadToStop;
 
         synchronized (captureLock) {
             capturing = false;
+            audioCapturing = false;
             currentCaptureWidth = 0;
             currentCaptureHeight = 0;
+            recordToRelease = audioRecord;
+            audioRecord = null;
+            audioThreadToStop = audioCaptureThread;
+            audioCaptureThread = null;
             vdToRelease = virtualDisplay;
             virtualDisplay = null;
             readerToClose = imageReader;
@@ -6600,6 +6810,25 @@ public class ScreenCaptureForegroundService extends Service {
             recycleBitmapsLocked();
         }
 
+        if (recordToRelease != null) {
+            try {
+                if (recordToRelease.getRecordingState() == AudioRecord.RECORDSTATE_RECORDING) {
+                    recordToRelease.stop();
+                }
+            } catch (Throwable ignored) {
+            }
+            try {
+                recordToRelease.release();
+            } catch (Throwable ignored) {
+            }
+        }
+        if (audioThreadToStop != null) {
+            try {
+                audioThreadToStop.interrupt();
+                audioThreadToStop.join(250L);
+            } catch (Throwable ignored) {
+            }
+        }
         if (vdToRelease != null) {
             try {
                 vdToRelease.release();
@@ -6712,6 +6941,7 @@ public class NativeScreenSharePlugin extends Plugin {
     private int requestedMaxDimension = 960;
     private int requestedFps = 12;
     private int requestedQuality = 70;
+    private boolean requestedShareAudio = true;
 
     @Override
     public void load() {
@@ -6735,6 +6965,7 @@ public class NativeScreenSharePlugin extends Plugin {
     public void isSupported(PluginCall call) {
         JSObject res = new JSObject();
         res.put("supported", true);
+        res.put("audioSupported", Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q);
         res.put("sdkInt", Build.VERSION.SDK_INT);
         call.resolve(res);
     }
@@ -6743,6 +6974,8 @@ public class NativeScreenSharePlugin extends Plugin {
     public void isActive(PluginCall call) {
         JSObject res = new JSObject();
         res.put("active", ScreenCaptureForegroundService.isCapturing());
+        res.put("audioActive", ScreenCaptureForegroundService.isAudioCapturing());
+        res.put("shareAudioEnabled", ScreenCaptureForegroundService.isShareAudioEnabled());
         res.put("width", ScreenCaptureForegroundService.getCurrentWidth());
         res.put("height", ScreenCaptureForegroundService.getCurrentHeight());
         call.resolve(res);
@@ -6759,6 +6992,7 @@ public class NativeScreenSharePlugin extends Plugin {
         if (ScreenCaptureForegroundService.isCapturing()) {
             JSObject already = new JSObject();
             already.put("started", true);
+            already.put("audioActive", ScreenCaptureForegroundService.isAudioCapturing());
             already.put("width", ScreenCaptureForegroundService.getCurrentWidth());
             already.put("height", ScreenCaptureForegroundService.getCurrentHeight());
             call.resolve(already);
@@ -6768,9 +7002,11 @@ public class NativeScreenSharePlugin extends Plugin {
         Integer maxDim = call.getInt("maxDimension", 960);
         Integer fps = call.getInt("fps", 12);
         Integer quality = call.getInt("quality", 70);
+        Boolean shareAudio = call.getBoolean("shareAudio", true);
         requestedMaxDimension = maxDim != null ? Math.max(480, Math.min(1280, maxDim)) : 960;
         requestedFps = fps != null ? Math.max(5, Math.min(20, fps)) : 12;
         requestedQuality = quality != null ? Math.max(40, Math.min(90, quality)) : 70;
+        requestedShareAudio = shareAudio == null || shareAudio;
 
         // Clear FLAG_SECURE immediately so capturing our own app screen does not turn black
         activity.runOnUiThread(() -> {
@@ -6844,10 +7080,28 @@ public class NativeScreenSharePlugin extends Plugin {
             svcIntent.putExtra(ScreenCaptureForegroundService.EXTRA_MAX_DIMENSION, requestedMaxDimension);
             svcIntent.putExtra(ScreenCaptureForegroundService.EXTRA_FPS, requestedFps);
             svcIntent.putExtra(ScreenCaptureForegroundService.EXTRA_QUALITY, requestedQuality);
+            svcIntent.putExtra(ScreenCaptureForegroundService.EXTRA_SHARE_AUDIO, requestedShareAudio);
             ContextCompat.startForegroundService(ctx, svcIntent);
         } catch (Throwable err) {
             onCaptureFailed("Failed to start screen share service: " + err.getMessage());
         }
+    }
+
+    @PluginMethod
+    public void setShareAudioEnabled(PluginCall call) {
+        Boolean enabled = call.getBoolean("enabled", true);
+        boolean next = enabled == null || enabled;
+        requestedShareAudio = next;
+        Context ctx = getContext();
+        if (ctx != null) {
+            ScreenCaptureForegroundService.requestSetShareAudio(ctx, next);
+        } else {
+            ScreenCaptureForegroundService.setShareAudioEnabledLive(next);
+        }
+        JSObject res = new JSObject();
+        res.put("enabled", next);
+        res.put("audioActive", ScreenCaptureForegroundService.isAudioCapturing());
+        call.resolve(res);
     }
 
     @PluginMethod
@@ -6880,12 +7134,13 @@ public class NativeScreenSharePlugin extends Plugin {
         return (nowElapsedMs - lastEmitAtMs) >= BACKPRESSURE_STALL_RESET_MS;
     }
 
-    public static void onCaptureStarted(final int width, final int height) {
+    public static void onCaptureStarted(final int width, final int height, final boolean audioActive) {
         MAIN_HANDLER.post(() -> {
             PluginCall saved = takePendingStartCall();
             if (saved != null) {
                 JSObject res = new JSObject();
                 res.put("started", true);
+                res.put("audioActive", audioActive);
                 res.put("width", width);
                 res.put("height", height);
                 saved.resolve(res);
@@ -6923,6 +7178,26 @@ public class NativeScreenSharePlugin extends Plugin {
         payload.put("seq", seq);
         try {
             plugin.notifyListeners("screenFrame", payload);
+        } catch (Throwable ignored) {
+            // ignore transient bridge detach
+        }
+    }
+
+    public static void onAudioChunkAvailable(
+        final String base64Pcm,
+        final int sampleRate,
+        final int channels
+    ) {
+        final NativeScreenSharePlugin plugin = activeInstance;
+        if (plugin == null || base64Pcm == null || base64Pcm.isEmpty()) {
+            return;
+        }
+        JSObject payload = new JSObject();
+        payload.put("data", base64Pcm);
+        payload.put("sampleRate", sampleRate);
+        payload.put("channels", channels);
+        try {
+            plugin.notifyListeners("screenAudio", payload);
         } catch (Throwable ignored) {
             // ignore transient bridge detach
         }
@@ -10125,6 +10400,14 @@ function patchAndroidManifest(manifestPath, hasGoogleServices) {
       );
     }
   }
+
+  // Allow Android 10+ AudioPlaybackCapture during live call screen sharing
+  xml = xml.replace(/<application\b([^>]*)>/, (match, attrs) => {
+    if (attrs.includes('android:allowAudioPlaybackCapture=')) {
+      return match;
+    }
+    return `<application${attrs}\n        android:allowAudioPlaybackCapture="true">`;
+  });
 
   // Ensure MainActivity can show over lock screen, wake screen for incoming calls,
   // and reuse its singleTask instance for incoming password reset deep links

@@ -3,6 +3,10 @@ import { App as CapacitorApp } from '@capacitor/app';
 import { Geolocation as CapacitorGeolocation } from '@capacitor/geolocation';
 import { PushNotifications as CapacitorPushNotifications } from '@capacitor/push-notifications';
 import { SplashScreen } from '@capacitor/splash-screen';
+import {
+  createNativePcmAudioTrackPlayer,
+  type NativePcmAudioTrackPlayer,
+} from './screenAudioMixer';
 
 export interface NativeBackgroundSessionOptions {
   active: boolean;
@@ -181,19 +185,48 @@ interface NativeScreenShareFrameEvent {
   seq?: number;
 }
 
+interface NativeScreenShareAudioEvent {
+  data?: string;
+  sampleRate?: number;
+  channels?: number;
+}
+
 interface NativeScreenSharePluginInterface {
-  isSupported(): Promise<{ supported?: boolean; sdkInt?: number }>;
-  isActive(): Promise<{ active?: boolean; width?: number; height?: number }>;
+  isSupported(): Promise<{
+    supported?: boolean;
+    audioSupported?: boolean;
+    sdkInt?: number;
+  }>;
+  isActive(): Promise<{
+    active?: boolean;
+    audioActive?: boolean;
+    shareAudioEnabled?: boolean;
+    width?: number;
+    height?: number;
+  }>;
   start(options?: {
     maxDimension?: number;
     fps?: number;
     quality?: number;
-  }): Promise<{ started?: boolean; width?: number; height?: number }>;
+    shareAudio?: boolean;
+  }): Promise<{
+    started?: boolean;
+    audioActive?: boolean;
+    width?: number;
+    height?: number;
+  }>;
+  setShareAudioEnabled(options: {
+    enabled: boolean;
+  }): Promise<{ enabled?: boolean; audioActive?: boolean }>;
   stop(): Promise<{ stopped?: boolean }>;
   ackFrame(options: { seq: number }): Promise<void>;
   addListener(
     eventName: 'screenFrame',
     listenerFunc: (event: NativeScreenShareFrameEvent) => void
+  ): Promise<{ remove: () => Promise<void> }>;
+  addListener(
+    eventName: 'screenAudio',
+    listenerFunc: (event: NativeScreenShareAudioEvent) => void
   ): Promise<{ remove: () => Promise<void> }>;
   addListener(
     eventName: 'screenShareStopped',
@@ -1534,6 +1567,9 @@ export async function subscribeNativeAndroidPushEvents(callbacks: {
 export interface NativeScreenShareSession {
   stream: MediaStream;
   track: MediaStreamTrack;
+  audioTrack: MediaStreamTrack | null;
+  audioActive: boolean;
+  setShareAudioEnabled: (enabled: boolean) => Promise<boolean>;
   stop: () => Promise<void>;
 }
 
@@ -1586,6 +1622,7 @@ export async function startNativeScreenShareStream(options?: {
   maxDimension?: number;
   fps?: number;
   quality?: number;
+  shareAudio?: boolean;
   onSystemStopped?: (reason: string) => void;
 }): Promise<NativeScreenShareSession> {
   if (!isNativeScreenShareAvailable()) {
@@ -1598,12 +1635,15 @@ export async function startNativeScreenShareStream(options?: {
   const maxDimension = options?.maxDimension ?? 960;
   const fps = options?.fps ?? 12;
   const quality = options?.quality ?? 70;
+  const shareAudio = options?.shareAudio !== false;
 
   let disposed = false;
   let decoding = false;
   let queuedFrame: NativeScreenShareFrameEvent | null = null;
   let frameHandle: { remove: () => Promise<void> } | null = null;
+  let audioHandle: { remove: () => Promise<void> } | null = null;
   let stopHandle: { remove: () => Promise<void> } | null = null;
+  let audioPlayer: NativePcmAudioTrackPlayer | null = null;
   let heartbeatTimer: number | null = null;
   let canvas: HTMLCanvasElement | null = null;
   let ctx: CanvasRenderingContext2D | null = null;
@@ -1623,6 +1663,24 @@ export async function startNativeScreenShareStream(options?: {
       frameHandle = null;
       try {
         void h.remove().catch(() => undefined);
+      } catch {
+        // ignore
+      }
+    }
+    if (audioHandle) {
+      const h = audioHandle;
+      audioHandle = null;
+      try {
+        void h.remove().catch(() => undefined);
+      } catch {
+        // ignore
+      }
+    }
+    if (audioPlayer) {
+      const p = audioPlayer;
+      audioPlayer = null;
+      try {
+        p.dispose();
       } catch {
         // ignore
       }
@@ -1744,6 +1802,15 @@ export async function startNativeScreenShareStream(options?: {
     }
   });
 
+  audioHandle = await NativeScreenShare.addListener('screenAudio', (ev) => {
+    if (disposed || !ev?.data || !audioPlayer) return;
+    audioPlayer.pushChunk(
+      ev.data,
+      typeof ev.sampleRate === 'number' ? ev.sampleRate : 24000,
+      typeof ev.channels === 'number' ? ev.channels : 1
+    );
+  });
+
   stopHandle = await NativeScreenShare.addListener('screenShareStopped', (ev) => {
     if (disposed) return;
     const reason = typeof ev?.reason === 'string' ? ev.reason : 'stopped';
@@ -1753,9 +1820,19 @@ export async function startNativeScreenShareStream(options?: {
     }
   });
 
-  let startRes: { started?: boolean; width?: number; height?: number };
+  let startRes: {
+    started?: boolean;
+    audioActive?: boolean;
+    width?: number;
+    height?: number;
+  };
   try {
-    startRes = await NativeScreenShare.start({ maxDimension, fps, quality });
+    startRes = await NativeScreenShare.start({
+      maxDimension,
+      fps,
+      quality,
+      shareAudio,
+    });
   } catch (err) {
     cleanupLocalOnly();
     const code =
@@ -1837,13 +1914,56 @@ export async function startNativeScreenShareStream(options?: {
     }
   }, 1000);
 
-  const stop = async () => {
-    stopTriggeredByUser = true;
-    cleanupLocalOnly();
-    await stopNativeScreenShare();
+  let nativeAudioActive = startRes.audioActive === true;
+  if (nativeAudioActive) {
+    audioPlayer = createNativePcmAudioTrackPlayer(24000, !shareAudio);
+  }
+  const initialAudioTrack = audioPlayer?.getTrack() ?? null;
+  if (!initialAudioTrack) {
+    nativeAudioActive = false;
+  }
+
+  const sessionObj: NativeScreenShareSession = {
+    stream,
+    track,
+    audioTrack: initialAudioTrack,
+    audioActive: nativeAudioActive,
+    setShareAudioEnabled: async (enabled: boolean): Promise<boolean> => {
+      if (disposed) return false;
+      if (enabled && !audioPlayer) {
+        audioPlayer = createNativePcmAudioTrackPlayer(24000, false);
+        sessionObj.audioTrack = audioPlayer?.getTrack() ?? null;
+      }
+      audioPlayer?.setMuted(!enabled);
+      try {
+        const res = await NativeScreenShare.setShareAudioEnabled({ enabled });
+        let isAudioLive = res?.audioActive === true;
+        if (enabled && !isAudioLive && !disposed) {
+          await new Promise((r) => window.setTimeout(r, 140));
+          if (!disposed) {
+            const activeCheck = await NativeScreenShare.isActive().catch(
+              () => null
+            );
+            if (activeCheck?.audioActive === true) {
+              isAudioLive = true;
+            }
+          }
+        }
+        nativeAudioActive = isAudioLive && Boolean(sessionObj.audioTrack);
+        sessionObj.audioActive = nativeAudioActive;
+      } catch {
+        // Older native wrapper without setShareAudioEnabled — local mute already applied
+      }
+      return sessionObj.audioActive;
+    },
+    stop: async () => {
+      stopTriggeredByUser = true;
+      cleanupLocalOnly();
+      await stopNativeScreenShare();
+    },
   };
 
-  return { stream, track, stop };
+  return sessionObj;
 }
 
 /**

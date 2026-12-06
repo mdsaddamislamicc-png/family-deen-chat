@@ -21,6 +21,7 @@ import {
   Video,
   VideoOff,
   Volume2,
+  VolumeX,
 } from 'lucide-react';
 import {
   disableNativeSecureScreen,
@@ -33,6 +34,10 @@ import {
   startNativeScreenShareStream,
   stopNativeScreenShare,
 } from '../lib/capacitorBridge';
+import {
+  type CallAudioMixer,
+  createCallAudioMixer,
+} from '../lib/screenAudioMixer';
 import { FamilyProfile, reconnectSupabaseRealtime, supabase } from '../lib/supabase';
 import {
   acquireCallMediaStream,
@@ -143,6 +148,11 @@ interface CallOverlayModalProps {
   onDeclineWaitingCall?: () => void;
   onEndAndAcceptWaitingCall?: () => void;
   onPhaseChange?: (callId: string, nextPhase: CallPhase) => void;
+  onIncomingCallUnanswered?: (
+    peerId: string,
+    callId: string,
+    reason: 'missed' | 'declined' | 'timeout' | 'cancelled'
+  ) => void;
   onClose: () => void;
   onRecordCallHistory: (peerId: string, summaryText: string) => Promise<void> | void;
   onNotifyToast: (message: string) => void;
@@ -157,6 +167,7 @@ export const CallOverlayModal: React.FC<CallOverlayModalProps> = ({
   onDeclineWaitingCall,
   onEndAndAcceptWaitingCall,
   onPhaseChange,
+  onIncomingCallUnanswered,
   onClose,
   onRecordCallHistory,
   onNotifyToast,
@@ -185,6 +196,8 @@ export const CallOverlayModal: React.FC<CallOverlayModalProps> = ({
   const nativeRingtoneActiveRef = useRef<boolean>(false);
   const [isScreenSharing, setIsScreenSharing] = useState(false);
   const [togglingScreenShare, setTogglingScreenShare] = useState(false);
+  const [shareDeviceAudio, setShareDeviceAudio] = useState(true);
+  const [screenAudioActive, setScreenAudioActive] = useState(false);
   const [remoteScreenSharing, setRemoteScreenSharing] = useState(false);
   const [acceptingCall, setAcceptingCall] = useState(false);
   const [roomSubscribed, setRoomSubscribed] = useState(false);
@@ -241,6 +254,8 @@ export const CallOverlayModal: React.FC<CallOverlayModalProps> = ({
   // Refs keeping callbacks and UI-toggle state stable so the WebRTC/signaling effect never tears down mid-call
   const onPhaseChangeRef = useRef(onPhaseChange);
   onPhaseChangeRef.current = onPhaseChange;
+  const onIncomingCallUnansweredRef = useRef(onIncomingCallUnanswered);
+  onIncomingCallUnansweredRef.current = onIncomingCallUnanswered;
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
   const onRecordCallHistoryRef = useRef(onRecordCallHistory);
@@ -261,6 +276,11 @@ export const CallOverlayModal: React.FC<CallOverlayModalProps> = ({
   isPipSwappedRef.current = isPipSwapped;
   const remoteCameraOffRef = useRef(remoteCameraOff);
   remoteCameraOffRef.current = remoteCameraOff;
+  const shareDeviceAudioRef = useRef(shareDeviceAudio);
+  shareDeviceAudioRef.current = shareDeviceAudio;
+  const screenAudioMixerRef = useRef<CallAudioMixer | null>(null);
+  const rawMicTrackBeforeMixRef = useRef<MediaStreamTrack | null>(null);
+  const screenAudioTrackRef = useRef<MediaStreamTrack | null>(null);
 
   const localStreamRef = useRef<MediaStream | null>(initialLocalStream);
   const remoteStreamRef = useRef<MediaStream | null>(null);
@@ -984,6 +1004,25 @@ export const CallOverlayModal: React.FC<CallOverlayModalProps> = ({
       window.clearTimeout(renegotiateRetryTimerRef.current);
       renegotiateRetryTimerRef.current = null;
     }
+    if (screenAudioMixerRef.current) {
+      try {
+        screenAudioMixerRef.current.dispose();
+      } catch {
+        // ignore
+      }
+      screenAudioMixerRef.current = null;
+    }
+    if (screenAudioTrackRef.current) {
+      try {
+        screenAudioTrackRef.current.onended = null;
+        screenAudioTrackRef.current.stop();
+      } catch {
+        // ignore
+      }
+      screenAudioTrackRef.current = null;
+    }
+    rawMicTrackBeforeMixRef.current = null;
+    setScreenAudioActive(false);
     if (nativeScreenShareRef.current) {
       const nativeSession = nativeScreenShareRef.current;
       nativeScreenShareRef.current = null;
@@ -1737,6 +1776,11 @@ export const CallOverlayModal: React.FC<CallOverlayModalProps> = ({
       if (!closedRef.current && phaseRef.current === 'incoming_ringing') {
         stopRingtone();
         void dismissCallNotificationInSw(callId);
+        onIncomingCallUnansweredRef.current?.(
+          peerRef.current.id,
+          callId,
+          'timeout'
+        );
         finalizeAndClose(
           `Missed ${callType} call from ${peerRef.current.full_name}.`
         );
@@ -2800,6 +2844,17 @@ export const CallOverlayModal: React.FC<CallOverlayModalProps> = ({
           ? data.durationSeconds
           : getCurrentDurationSeconds();
       const reason = data.reason;
+      if (
+        direction === 'incoming' &&
+        phaseRef.current === 'incoming_ringing' &&
+        (reason === 'missed' || reason === 'cancelled')
+      ) {
+        onIncomingCallUnansweredRef.current?.(
+          peerRef.current.id,
+          callId,
+          reason
+        );
+      }
       const msg =
         reason === 'connection_lost'
           ? 'Call Ended · Connection Lost'
@@ -3589,6 +3644,11 @@ export const CallOverlayModal: React.FC<CallOverlayModalProps> = ({
       },
       { mirrorToPeerInbox: true, preferHttpAlso: true }
     );
+    onIncomingCallUnansweredRef.current?.(
+      peerRef.current.id,
+      callId,
+      'declined'
+    );
     finalizeAndClose('Call declined.');
   };
 
@@ -3736,6 +3796,13 @@ export const CallOverlayModal: React.FC<CallOverlayModalProps> = ({
     stream.getAudioTracks().forEach((t) => {
       t.enabled = !nextMuted;
     });
+    if (rawMicTrackBeforeMixRef.current) {
+      rawMicTrackBeforeMixRef.current.enabled = !nextMuted;
+    }
+    // Keep internal device/YouTube screen-share audio playing even if user mutes their microphone
+    if (screenAudioMixerRef.current) {
+      screenAudioMixerRef.current.setMicMuted(nextMuted);
+    }
     setMicMuted(nextMuted);
     if (canAutoHideControls) {
       setControlsVisible(true);
@@ -4019,6 +4086,50 @@ export const CallOverlayModal: React.FC<CallOverlayModalProps> = ({
         renegotiateRetryTimerRef.current = null;
       }
 
+      const findAudioSender = (activePc: RTCPeerConnection | null) => {
+        if (!activePc || activePc.signalingState === 'closed') return undefined;
+        const txs = activePc.getTransceivers();
+        return activePc
+          .getSenders()
+          .find(
+            (s) =>
+              s.track?.kind === 'audio' ||
+              (!s.track &&
+                txs.some(
+                  (tr) => tr.sender === s && tr.receiver.track?.kind === 'audio'
+                ))
+          );
+      };
+
+      const prevMicTrack =
+        rawMicTrackBeforeMixRef.current ||
+        stream?.getAudioTracks()[0] ||
+        null;
+      if (screenAudioMixerRef.current) {
+        const audioSender = findAudioSender(pcRef.current);
+        if (audioSender && prevMicTrack && prevMicTrack.readyState === 'live') {
+          prevMicTrack.enabled = !micMutedRef.current;
+          await audioSender.replaceTrack(prevMicTrack).catch(() => undefined);
+        }
+        try {
+          screenAudioMixerRef.current.dispose();
+        } catch {
+          // ignore
+        }
+        screenAudioMixerRef.current = null;
+      }
+      if (screenAudioTrackRef.current) {
+        try {
+          screenAudioTrackRef.current.onended = null;
+          screenAudioTrackRef.current.stop();
+        } catch {
+          // ignore
+        }
+        screenAudioTrackRef.current = null;
+      }
+      rawMicTrackBeforeMixRef.current = null;
+      setScreenAudioActive(false);
+
       if (nativeScreenShareRef.current) {
         const nativeSession = nativeScreenShareRef.current;
         nativeScreenShareRef.current = null;
@@ -4232,12 +4343,15 @@ export const CallOverlayModal: React.FC<CallOverlayModalProps> = ({
     try {
       let displayStream: MediaStream;
       let screenTrack: MediaStreamTrack | undefined;
+      let capturedSystemAudioTrack: MediaStreamTrack | null = null;
+      const wantDeviceAudio = shareDeviceAudioRef.current;
 
       if (useNativeAndroidProjection) {
         startedNativeSession = await startNativeScreenShareStream({
           maxDimension: videoQualityModeRef.current === 'data_saver' ? 720 : 960,
           fps: videoQualityModeRef.current === 'data_saver' ? 10 : 12,
           quality: videoQualityModeRef.current === 'data_saver' ? 60 : 72,
+          shareAudio: wantDeviceAudio,
           onSystemStopped: () => {
             if (!closedRef.current && isScreenSharingRef.current) {
               void stopScreenShareAndRestoreCamera();
@@ -4246,12 +4360,41 @@ export const CallOverlayModal: React.FC<CallOverlayModalProps> = ({
         });
         displayStream = startedNativeSession.stream;
         screenTrack = startedNativeSession.track;
+        if (startedNativeSession.audioActive && startedNativeSession.audioTrack) {
+          capturedSystemAudioTrack = startedNativeSession.audioTrack;
+        }
       } else {
-        displayStream = await navigator.mediaDevices.getDisplayMedia({
-          video: { frameRate: { ideal: 30, max: 30 } },
-          audio: false,
-        });
+        try {
+          displayStream = await navigator.mediaDevices.getDisplayMedia({
+            video: { frameRate: { ideal: 30, max: 30 } },
+            audio: wantDeviceAudio
+              ? {
+                  echoCancellation: false,
+                  noiseSuppression: false,
+                  autoGainControl: false,
+                }
+              : false,
+          });
+        } catch (displayErr) {
+          const errName =
+            displayErr && typeof displayErr === 'object' && 'name' in displayErr
+              ? String((displayErr as { name?: unknown }).name || '')
+              : '';
+          if (
+            !wantDeviceAudio ||
+            errName === 'NotAllowedError' ||
+            errName === 'AbortError'
+          ) {
+            throw displayErr;
+          }
+          // Fallback cleanly to video-only if browser rejects system audio constraints
+          displayStream = await navigator.mediaDevices.getDisplayMedia({
+            video: { frameRate: { ideal: 30, max: 30 } },
+            audio: false,
+          });
+        }
         screenTrack = displayStream.getVideoTracks()[0];
+        capturedSystemAudioTrack = displayStream.getAudioTracks()[0] || null;
       }
       displayMediaPickerOpenRef.current = false;
 
@@ -4347,12 +4490,64 @@ export const CallOverlayModal: React.FC<CallOverlayModalProps> = ({
         }
       };
 
+      // Mix microphone + captured device/YouTube audio cleanly onto the outgoing WebRTC audio sender
+      let audioMixedSuccessfully = false;
+      if (capturedSystemAudioTrack) {
+        const audioSender = activePc
+          .getSenders()
+          .find(
+            (s) =>
+              s.track?.kind === 'audio' ||
+              (!s.track &&
+                transceivers.some(
+                  (tr) => tr.sender === s && tr.receiver.track?.kind === 'audio'
+                ))
+          );
+        const origMicTrack =
+          stream.getAudioTracks()[0] || audioSender?.track || null;
+        const mixer = createCallAudioMixer({
+          micTrack: origMicTrack,
+          systemAudioTrack: capturedSystemAudioTrack,
+          initialMicMuted: micMutedRef.current,
+          initialSystemMuted: !wantDeviceAudio,
+        });
+        if (mixer && audioSender) {
+          try {
+            await audioSender.replaceTrack(mixer.mixedTrack);
+            screenAudioMixerRef.current = mixer;
+            rawMicTrackBeforeMixRef.current = origMicTrack;
+            screenAudioTrackRef.current = capturedSystemAudioTrack;
+            audioMixedSuccessfully = true;
+            capturedSystemAudioTrack.onended = () => {
+              if (screenAudioTrackRef.current === capturedSystemAudioTrack) {
+                setScreenAudioActive(false);
+              }
+            };
+          } catch {
+            mixer.dispose();
+          }
+        } else if (mixer) {
+          mixer.dispose();
+        }
+      }
+      setScreenAudioActive(audioMixedSuccessfully);
+
       setIsScreenSharing(true);
       setCameraOff(false);
       attachLocalStreamToVideo(stream);
 
       if (needsRenegotiation) {
         await triggerMidCallRenegotiation(activePc);
+      }
+
+      if (audioMixedSuccessfully && wantDeviceAudio) {
+        onNotifyToast('Screen & device audio sharing started.');
+      } else if (wantDeviceAudio && !audioMixedSuccessfully) {
+        onNotifyToast(
+          useNativeAndroidProjection
+            ? 'Screen shared (device audio needs Android 10+ & mic permission).'
+            : 'Screen shared (check "Share audio" in browser prompt for media sound).'
+        );
       }
 
       void sendRoomSignal(
@@ -4400,6 +4595,103 @@ export const CallOverlayModal: React.FC<CallOverlayModalProps> = ({
         void disableNativeSecureScreen();
       }
       setTogglingScreenShare(false);
+    }
+  };
+
+  const handleToggleShareDeviceAudio = async () => {
+    const nextEnabled = !shareDeviceAudioRef.current;
+    shareDeviceAudioRef.current = nextEnabled;
+    setShareDeviceAudio(nextEnabled);
+
+    if (canAutoHideControls) {
+      setControlsVisible(true);
+      scheduleControlsAutoHide();
+    }
+
+    if (!isScreenSharingRef.current) {
+      onNotifyToast(
+        nextEnabled
+          ? 'Device audio will be shared when you start screen share.'
+          : 'Screen share will start without device audio.'
+      );
+      return;
+    }
+
+    // Active screen share: mute/unmute existing WebRTC audio mixer & native capture live
+    if (screenAudioMixerRef.current) {
+      screenAudioMixerRef.current.setSystemMuted(!nextEnabled);
+      if (nativeScreenShareRef.current) {
+        await nativeScreenShareRef.current
+          .setShareAudioEnabled(nextEnabled)
+          .catch(() => false);
+      }
+      onNotifyToast(
+        nextEnabled
+          ? 'Device audio sharing ON.'
+          : 'Device audio muted (your mic is still independent).'
+      );
+      return;
+    }
+
+    // If native Android screen share started with audio OFF and user turns it ON mid-share,
+    // activate AudioPlaybackCapture lazily on the active MediaProjection and attach mixer.
+    const nativeSession = nativeScreenShareRef.current;
+    const activePc = pcRef.current;
+    if (nextEnabled && nativeSession && activePc && activePc.signalingState !== 'closed') {
+      const becameActive = await nativeSession
+        .setShareAudioEnabled(true)
+        .catch(() => false);
+      const liveTrack = nativeSession.audioTrack;
+      if (becameActive && liveTrack) {
+        const txs = activePc.getTransceivers();
+        const audioSender = activePc
+          .getSenders()
+          .find(
+            (s) =>
+              s.track?.kind === 'audio' ||
+              (!s.track &&
+                txs.some(
+                  (tr) => tr.sender === s && tr.receiver.track?.kind === 'audio'
+                ))
+          );
+        const origMicTrack =
+          localStreamRef.current?.getAudioTracks()[0] ||
+          audioSender?.track ||
+          null;
+        const mixer = createCallAudioMixer({
+          micTrack: origMicTrack,
+          systemAudioTrack: liveTrack,
+          initialMicMuted: micMutedRef.current,
+          initialSystemMuted: false,
+        });
+        if (mixer && audioSender) {
+          try {
+            await audioSender.replaceTrack(mixer.mixedTrack);
+            screenAudioMixerRef.current = mixer;
+            rawMicTrackBeforeMixRef.current = origMicTrack;
+            screenAudioTrackRef.current = liveTrack;
+            setScreenAudioActive(true);
+            onNotifyToast('Device audio sharing ON.');
+            return;
+          } catch {
+            mixer.dispose();
+          }
+        } else if (mixer) {
+          mixer.dispose();
+        }
+      }
+      onNotifyToast(
+        'Device audio unavailable on this Android version or without mic permission.'
+      );
+      return;
+    }
+
+    if (nextEnabled) {
+      onNotifyToast(
+        'Stop & restart Screen Share with "Share audio" enabled to include media sound.'
+      );
+    } else {
+      onNotifyToast('Device audio OFF.');
     }
   };
 
@@ -5247,22 +5539,53 @@ export const CallOverlayModal: React.FC<CallOverlayModalProps> = ({
                 <span className="relative inline-flex rounded-full h-2.5 w-2.5 bg-emerald-400" />
               </span>
               <span className="text-xs sm:text-[13px] font-semibold text-white truncate">
-                You&apos;re sharing your screen
+                {screenAudioActive && shareDeviceAudio
+                  ? 'Sharing screen + audio'
+                  : "You're sharing your screen"}
               </span>
             </div>
-            <button
-              type="button"
-              disabled={togglingScreenShare}
-              onClick={() => void stopScreenShareAndRestoreCamera()}
-              className="min-h-[34px] px-3 py-1.5 rounded-xl bg-red-600 hover:bg-red-500 active:scale-95 text-white text-xs font-bold flex items-center gap-1.5 shrink-0 shadow-md disabled:opacity-60 transition-all"
-            >
-              {togglingScreenShare ? (
-                <Loader2 className="w-3.5 h-3.5 animate-spin" />
-              ) : (
-                <ScreenShareOff className="w-3.5 h-3.5" />
-              )}
-              <span>Stop</span>
-            </button>
+            <div className="flex items-center gap-1.5 shrink-0">
+              <button
+                type="button"
+                aria-label={
+                  shareDeviceAudio && screenAudioActive
+                    ? 'Mute device audio'
+                    : 'Share device audio'
+                }
+                title={
+                  screenAudioActive
+                    ? shareDeviceAudio
+                      ? 'Device audio ON (tap to mute)'
+                      : 'Device audio muted (tap to unmute)'
+                    : 'Enable device audio'
+                }
+                onClick={() => void handleToggleShareDeviceAudio()}
+                className={`min-h-[34px] min-w-[34px] px-2 py-1.5 rounded-xl text-xs font-semibold flex items-center justify-center active:scale-95 transition-all ${
+                  shareDeviceAudio && screenAudioActive
+                    ? 'bg-emerald-500/25 hover:bg-emerald-500/35 text-emerald-200 border border-emerald-400/40'
+                    : 'bg-white/12 hover:bg-white/20 text-white/75 border border-white/15'
+                }`}
+              >
+                {shareDeviceAudio && screenAudioActive ? (
+                  <Volume2 className="w-3.5 h-3.5" />
+                ) : (
+                  <VolumeX className="w-3.5 h-3.5" />
+                )}
+              </button>
+              <button
+                type="button"
+                disabled={togglingScreenShare}
+                onClick={() => void stopScreenShareAndRestoreCamera()}
+                className="min-h-[34px] px-3 py-1.5 rounded-xl bg-red-600 hover:bg-red-500 active:scale-95 text-white text-xs font-bold flex items-center gap-1.5 shrink-0 shadow-md disabled:opacity-60 transition-all"
+              >
+                {togglingScreenShare ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <ScreenShareOff className="w-3.5 h-3.5" />
+                )}
+                <span>Stop</span>
+              </button>
+            </div>
           </div>
         )}
 
@@ -5440,6 +5763,44 @@ export const CallOverlayModal: React.FC<CallOverlayModalProps> = ({
                               {isScreenSharing && (
                                 <span className="w-2 h-2 rounded-full bg-red-400 animate-pulse shrink-0" />
                               )}
+                            </button>
+                            <button
+                              type="button"
+                              role="menuitemcheckbox"
+                              aria-checked={shareDeviceAudio}
+                              onClick={() => void handleToggleShareDeviceAudio()}
+                              className="mt-1 w-full flex items-center justify-between gap-2.5 px-2.5 py-2 rounded-xl hover:bg-white/10 text-white/90 transition-colors"
+                            >
+                              <div className="flex items-center gap-2.5 min-w-0">
+                                {shareDeviceAudio ? (
+                                  <Volume2 className="w-4 h-4 text-emerald-300 shrink-0" />
+                                ) : (
+                                  <VolumeX className="w-4 h-4 text-white/60 shrink-0" />
+                                )}
+                                <div className="min-w-0 text-left">
+                                  <p className="text-xs font-medium leading-tight">
+                                    Share Device Audio
+                                  </p>
+                                  <p className="text-[10px] text-white/55 leading-tight mt-0.5 truncate">
+                                    {isScreenSharing
+                                      ? screenAudioActive
+                                        ? shareDeviceAudio
+                                          ? 'Streaming YouTube & media sound'
+                                          : 'Device audio muted'
+                                        : 'Not captured on this share'
+                                      : 'Include YouTube & media sound'}
+                                  </p>
+                                </div>
+                              </div>
+                              <span
+                                className={`text-[10px] font-semibold px-1.5 py-0.5 rounded shrink-0 ${
+                                  shareDeviceAudio
+                                    ? 'bg-emerald-500/25 text-emerald-200'
+                                    : 'bg-white/10 text-white/65'
+                                }`}
+                              >
+                                {shareDeviceAudio ? 'On' : 'Off'}
+                              </span>
                             </button>
                             {(callType === 'video' || canSwitchAudioOutput) && (
                               <div className="my-1.5 border-t border-white/10" />

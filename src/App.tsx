@@ -249,14 +249,20 @@ import { unlockCallRingtoneAudio } from './lib/callRingtoneService';
 import {
   AUTO_REPLY_CHAT_DELAY_MS,
   AutoReplyConfig,
+  AutoReplyTriggerContext,
   canSendAutoReplyToPeer,
+  claimAutoReplyForCall,
   DEFAULT_AUTO_REPLY_CONFIG,
   formatAutoReplyMessage,
+  hasRecentCallAutoReplyForPeer,
   isAutoReplyMessageContent,
   readAutoReplyConfigFromUserMetadata,
   readLocalAutoReplyConfig,
   recordAutoReplySentCooldown,
+  recordAutoReplySentForCallPeer,
+  releaseAutoReplyCallClaim,
   saveAutoReplyConfig,
+  stripAutoReplyPrefix,
   writeLocalAutoReplyConfig,
 } from './lib/autoReply';
 import {
@@ -1307,9 +1313,10 @@ export default function App() {
     Record<string, { timerId: number; triggerMsgMs: number }>
   >({});
   const autoReplySendingPeersRef = useRef<Set<string>>(new Set());
-  const sendAutoReplyToPeerRef = useRef<(peerId: string) => Promise<void>>(
-    async () => undefined
-  );
+  const autoReplyFallbackCallAtRef = useRef<Record<string, number>>({});
+  const sendAutoReplyToPeerRef = useRef<
+    (peerId: string, context?: AutoReplyTriggerContext) => Promise<void>
+  >(async () => undefined);
   const scheduleDelayedAutoReplyRef = useRef<
     (peerId: string, incomingCreatedAt: string) => void
   >(() => undefined);
@@ -3303,6 +3310,24 @@ export default function App() {
             if (isCurrentlyOpen) {
               claimMessageNotificationId(incoming.id);
               void markMessagesReadByIds([incoming.id]);
+              // Immediately alert the caller with an in-app banner even while viewing the chat
+              if (
+                !isDeletedMessage(incoming) &&
+                !isModerationRemovedContent(incoming.content) &&
+                isAutoReplyMessageContent(incoming.content)
+              ) {
+                const senderProfile = profilesRef.current.find(
+                  (p) => p.id === incoming.sender_id
+                );
+                const senderLabel =
+                  senderProfile?.full_name?.trim() || 'Family Member';
+                const cleanReply = stripAutoReplyPrefix(incoming.content);
+                if (cleanReply) {
+                  showToast(
+                    `${senderLabel} [Auto-Reply]: ${cleanReply.slice(0, 120)}`
+                  );
+                }
+              }
             } else if (isIncomingToMe) {
               if (resolveMessageStatus(incoming) === 'sent') {
                 void markMessagesDelivered([incoming.id]);
@@ -3319,25 +3344,34 @@ export default function App() {
                 );
                 const senderLabel =
                   senderProfile?.full_name?.trim() || 'Family Member';
+                const isIncomingAutoReply = isAutoReplyMessageContent(
+                  incoming.content
+                );
+                const notifTitle = isIncomingAutoReply
+                  ? `${senderLabel} [Auto-Reply]`
+                  : senderLabel;
                 const parsedCall = parseCallHistoryContent(incoming.content);
                 if (!parsedCall || parsedCall.outcome === 'missed') {
                   const previewText = parsedCall
                     ? `Missed ${parsedCall.callType === 'voice' ? 'voice' : 'video'} call`
-                    : isPdfDocumentMedia(incoming)
-                      ? 'Sent a PDF document'
-                      : isVoiceNoteMedia(incoming)
-                        ? 'Sent a voice note'
-                        : isVideoMedia(incoming)
-                          ? 'Sent a video'
-                          : incoming.media_url
-                            ? 'Sent a photo'
-                            : buildMessageNotificationPreview({
-                                content: incoming.content,
-                              });
+                    : isIncomingAutoReply
+                      ? stripAutoReplyPrefix(incoming.content).slice(0, 140) ||
+                        incoming.content
+                      : isPdfDocumentMedia(incoming)
+                        ? 'Sent a PDF document'
+                        : isVoiceNoteMedia(incoming)
+                          ? 'Sent a voice note'
+                          : isVideoMedia(incoming)
+                            ? 'Sent a video'
+                            : incoming.media_url
+                              ? 'Sent a photo'
+                              : buildMessageNotificationPreview({
+                                  content: incoming.content,
+                                });
                   if (isNativeAndroidApk()) {
                     void showNativeMessageNotification({
                       messageId: incoming.id,
-                      title: senderLabel,
+                      title: notifTitle,
                       body: previewText,
                       senderId: incoming.sender_id,
                       eventType: 'message',
@@ -3361,7 +3395,7 @@ export default function App() {
                         renotify: true,
                         silent: false,
                       };
-                      const webNotif = new Notification(senderLabel, notifOpts);
+                      const webNotif = new Notification(notifTitle, notifOpts);
                       webNotif.onclick = () => {
                         try {
                           window.focus();
@@ -3375,7 +3409,7 @@ export default function App() {
                       // ignore restricted Notification API error
                     }
                   } else if (isTabVisible) {
-                    showToast(`${senderLabel}: ${previewText}`);
+                    showToast(`${notifTitle}: ${previewText}`);
                   }
                 }
               }
@@ -3393,13 +3427,18 @@ export default function App() {
               !isAutoReplyMessageContent(incoming.content)
             ) {
               const callInfo = parseCallHistoryContent(incoming.content);
-              if (callInfo?.outcome === 'missed') {
+              if (
+                callInfo?.outcome === 'missed' ||
+                callInfo?.outcome === 'declined'
+              ) {
                 const msgMs = new Date(incoming.created_at).getTime();
                 if (
                   !Number.isFinite(msgMs) ||
                   Date.now() - msgMs <= 3 * 60 * 1000
                 ) {
-                  void sendAutoReplyToPeerRef.current(incoming.sender_id);
+                  void sendAutoReplyToPeerRef.current(incoming.sender_id, {
+                    reason: callInfo.outcome,
+                  });
                 }
               } else if (!callInfo) {
                 scheduleDelayedAutoReplyRef.current(
@@ -5543,8 +5582,11 @@ export default function App() {
         if (waiting && waiting.callId === data.callId) {
           waitingCallRef.current = null;
           setWaitingCall(null);
-          if (data.reason === 'missed') {
-            void sendAutoReplyToPeerRef.current(waiting.peer.id);
+          if (data.reason === 'missed' || data.reason === 'cancelled') {
+            void sendAutoReplyToPeerRef.current(waiting.peer.id, {
+              callId: data.callId,
+              reason: data.reason === 'missed' ? 'missed' : 'cancelled',
+            });
           }
           showToast(
             data.reason === 'missed'
@@ -5565,8 +5607,11 @@ export default function App() {
           activeCallSessionRef.current = null;
           setAutoAcceptCallId((prev) => (prev === data.callId ? null : prev));
           setActiveCallSession(null);
-          if (data.reason === 'missed') {
-            void sendAutoReplyToPeerRef.current(missedCallerId);
+          if (data.reason === 'missed' || data.reason === 'cancelled') {
+            void sendAutoReplyToPeerRef.current(missedCallerId, {
+              callId: data.callId,
+              reason: data.reason === 'missed' ? 'missed' : 'cancelled',
+            });
           }
           showToast(
             data.reason === 'missed'
@@ -5661,6 +5706,10 @@ export default function App() {
       if (!uid || !senderId) return;
       sendOneShotCallRoomSignal(callId, senderId, 'reject', {
         receiverId: uid,
+        reason: 'declined',
+      });
+      void sendAutoReplyToPeerRef.current(senderId, {
+        callId,
         reason: 'declined',
       });
     },
@@ -7181,7 +7230,7 @@ export default function App() {
   }, [clearAllPendingAutoReplyTimers]);
 
   const sendAutoReplyToPeer = useCallback(
-    async (peerId: string) => {
+    async (peerId: string, context?: AutoReplyTriggerContext) => {
       const user = currentUserRef.current;
       const cfg = autoReplyConfigRef.current;
       if (!user || !cfg.enabled || !peerId || peerId === user.id) return;
@@ -7197,17 +7246,72 @@ export default function App() {
       );
       if (!hasAcceptedConsent) return;
 
-      if (!canSendAutoReplyToPeer(user.id, peerId, messagesRef.current)) {
+      const cleanCallId =
+        typeof context?.callId === 'string' ? context.callId.trim() : '';
+      const reason = context?.reason;
+      const isCallTrigger =
+        Boolean(cleanCallId) ||
+        reason === 'missed' ||
+        reason === 'declined' ||
+        reason === 'timeout' ||
+        reason === 'cancelled';
+
+      const nowMs = Date.now();
+      let claimedCallId = false;
+
+      if (isCallTrigger) {
+        if (cleanCallId) {
+          // If the caller's missed/declined call-history bubble beat cancel_call by a couple seconds,
+          // mark this callId as handled without sending a second reply.
+          const lastFallbackAt =
+            autoReplyFallbackCallAtRef.current[peerId] ?? 0;
+          if (nowMs - lastFallbackAt < 8_000) {
+            claimAutoReplyForCall(user.id, cleanCallId, nowMs);
+            return;
+          }
+          if (!claimAutoReplyForCall(user.id, cleanCallId, nowMs)) {
+            return;
+          }
+          claimedCallId = true;
+        } else {
+          // Call-history bubble without callId: skip if any call auto-reply was just sent to this peer
+          if (hasRecentCallAutoReplyForPeer(user.id, peerId, nowMs)) {
+            return;
+          }
+          const alreadyJustSent = messagesRef.current.some((m) => {
+            if (m.sender_id !== user.id || m.receiver_id !== peerId) return false;
+            if (isDeletedMessage(m) || !isAutoReplyMessageContent(m.content)) {
+              return false;
+            }
+            const ms = new Date(m.created_at).getTime();
+            return Number.isFinite(ms) && nowMs - ms < 15_000;
+          });
+          if (alreadyJustSent) {
+            return;
+          }
+        }
+      } else if (!canSendAutoReplyToPeer(user.id, peerId, messagesRef.current)) {
         return;
       }
 
       const replyContent = formatAutoReplyMessage(cfg);
       const linkCheck = inspectChatLinkSafety(replyContent);
-      if (linkCheck.hasUnsafeLinks) return;
+      if (linkCheck.hasUnsafeLinks) {
+        if (claimedCallId) {
+          releaseAutoReplyCallClaim(user.id, cleanCallId);
+        }
+        return;
+      }
 
       clearPendingAutoReplyTimer(peerId);
       autoReplySendingPeersRef.current.add(peerId);
-      recordAutoReplySentCooldown(user.id, peerId);
+      if (isCallTrigger) {
+        recordAutoReplySentForCallPeer(user.id, peerId, nowMs);
+        if (!cleanCallId) {
+          autoReplyFallbackCallAtRef.current[peerId] = nowMs;
+        }
+      }
+      recordAutoReplySentCooldown(user.id, peerId, nowMs);
 
       try {
         const insertPayload: Record<string, unknown> = {
@@ -7247,17 +7351,23 @@ export default function App() {
           setMessages((prev) =>
             prev.some((m) => m.id === saved.id) ? prev : [...prev, saved]
           );
-          if (!onlineUserIdsRef.current[peerId]) {
-            void triggerServerPushNotification({
-              receiverId: peerId,
-              senderId: user.id,
-              senderName: user.full_name,
-              senderAvatar: user.avatar_url,
-              title: user.full_name,
-              body: replyContent.slice(0, 140),
-              eventType: 'message',
-            });
-          }
+          // Always dispatch high-priority push notification to the caller (even when marked online right after hangup)
+          void triggerServerPushNotification({
+            receiverId: peerId,
+            senderId: user.id,
+            senderName: user.full_name,
+            senderAvatar: user.avatar_url,
+            title: `${user.full_name} [Auto-Reply]`,
+            body: replyContent.slice(0, 140),
+            eventType: 'message',
+            messageId: saved.id,
+          });
+        } else if (claimedCallId) {
+          releaseAutoReplyCallClaim(user.id, cleanCallId);
+        }
+      } catch {
+        if (claimedCallId) {
+          releaseAutoReplyCallClaim(user.id, cleanCallId);
         }
       } finally {
         autoReplySendingPeersRef.current.delete(peerId);
@@ -11056,6 +11166,10 @@ export default function App() {
       receiverId: uid,
       reason: 'busy',
       historyRecorded: true,
+    });
+    void sendAutoReplyToPeerRef.current(target.peer.id, {
+      callId: target.callId,
+      reason: 'declined',
     });
   }, [
     handleRecordCallHistory,
@@ -16593,6 +16707,12 @@ export default function App() {
                 }, 350);
               }, 60);
             }
+          }}
+          onIncomingCallUnanswered={(peerId, unansweredCallId, reason) => {
+            void sendAutoReplyToPeerRef.current(peerId, {
+              callId: unansweredCallId,
+              reason,
+            });
           }}
           onRecordCallHistory={handleRecordCallHistory}
           onNotifyToast={showToast}
