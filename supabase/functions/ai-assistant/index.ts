@@ -14,11 +14,15 @@ const MAX_TRANSLATE_LENGTH = 4_000;
 
 const ALLOWED_SCAN_MIMES = new Set(['image/jpeg', 'image/png', 'image/webp']);
 
-const PRIMARY_CANDIDATE_MODELS = [
-  'gemini-3.8-flash',
+const DEFAULT_PRIMARY_MODEL = 'gemini-3.8-flash';
+
+const FALLBACK_CANDIDATE_MODELS = [
   'gemini-3.8-flash-lite',
   'gemini-3.8-pro',
 ] as const;
+
+const QUOTA_LIMIT_HINGLISH_MESSAGE =
+  'Abhi free AI limit poori ho gayi hai, 30 second ruk kar dobara poochein.';
 
 const MODEL_DISCOVERY_TIMEOUT_MS = 6_000;
 const MODEL_DISCOVERY_CACHE_TTL_MS = 15 * 60 * 1000;
@@ -26,6 +30,40 @@ const MAX_MODELS_TO_TRY = 8;
 
 const DISALLOWED_MODEL_PATTERN =
   /^gemini-(?:1\.|2\.0|pro$)|tts|image|live|transcribe|embedding|audio|robotics|computer-use|deep-research|customtools|nano-banana|omni|^veo|^lyria|^genie|^aqa|^text-|^learnlm|decision/i;
+
+const MEDICAL_QUERY_LATIN_REGEX =
+  /\b(hemoglobin|haemoglobin|cbc|wbc|rbc|platelets?|hba1c|cholesterol|triglycerides?|thyroid|tsh|creatinine|bilirubin|uric\s*acid|ferritin|sgot|sgpt|esr|mcv|mchc|lft|kft|lipid\s*profile|ultrasound|sonography|x-?ray|ecg|ekg|mri|ct\s*scan|prescription|rx|dawai\w*|dava\w*|medicines?|medications?|capsules?|syrups?|ointment|eye\s*drops|ear\s*drops|inhaler|antibiotics?|painkillers?|paracetamol|dolo|crocin|ibuprofen|combiflam|metformin|insulin|amoxicillin|azithromycin|pantoprazole|omeprazole|cetirizine|aspirin|multivitamin|dosage|dose|side\s*effects?|pharmacy|chemist|pathology|diagnostics?|blood\s*(?:test|report|count|sugar|pressure|group)|urine\s*test|stool\s*test|lab\s*report|medical\s*(?:report|test|checkup|advice|condition|help|emergency)|health\s*(?:report|checkup|issue|problem|condition)|sugar\s*(?:level|high|low|kam|zyada|jyada|badh\w*|patient|mareez|ki\s*bimari)|(?:high|low)\s*bp|bp\s*(?:high|low|kam|zyada|jyada|badh\w*|check|normal|ki\s*dawai|machine)|khoon\s*ki\s*(?:kami|jaanch)|vitamin\s*(?:b-?12|d-?3)|vitamin\s*[a-e0-9]*\s*(?:deficiency|kami|level|test|report|low|high|tablet|capsule|supplement|injection|drops|syrup|dose|dosage)|deficiency|ana?emia|diabetes|hypertension|b(?:i|ee?)mar\w*|bukhar|fever|viral|typhoid|dengue|malaria|jaundice|piliya|tabiyat|khansi|cough|zuka+m|nazla|sore\s*throat|gale\s*mein\s*dard|s[ai]r\s*dard|headache|migraine|pet\s*dard|stomach\s*(?:pain|ache|infection|upset)|acidity|gastric|constipation|kabz|diarrhea|loose\s*motion|vomiting|ulti|chakkar|dizziness|kamzori|weakness|body\s*pain|badan\s*dard|joint\s*pain|jodon\s*ka\s*dard|kamar\s*dard|back\s*pain|chest\s*pain|seene\s*mein\s*dard|toothache|daant\s*dard|infection|allergy|asthma|dama|breathing\s*problem|saans\s*(?:phool\w*|lene)|disease|illness|symptoms?|lakshan|treatment|ila+j|upchar|diagnosis|surgery|fracture|zakhm|khujli|itching|swelling|sujan|pregnan(?:t|cy)|pcos|pcod|kidney\s*stone|pathri|fatty\s*liver|heart\s*(?:problem|disease|attack|patient|pain)|doctors?|physicians?|cardiologist|dermatologist|pediatrician|gynecologist|dentist|hospital|clinic|opd|icu|patients?|mareez|mariz)\b|\b\d+(?:\.\d+)?\s*(?:mg|mcg|g\/dl|mg\/dl|mmol\/l|iu\/l)\b/i;
+
+const MEDICAL_QUERY_DEVANAGARI_REGEX =
+  /(दवाई|दवाइयाँ|दवाइयां|दवा|डॉक्टर|अस्पताल|क्लीनिक|बीमारी|बीमार|बुखार|तबीयत|खांसी|जुकाम|नज़ला|दर्द|सिरदर्द|इंफेक्शन|संक्रमण|एलर्जी|अस्थमा|दमा|इलाज|उपचार|लक्षण|मरीज़|मरीज|हीमोग्लोबिन|शुगर|मधुमेह|डायबिटीज|ब्लड\s*प्रेशर|बीपी|थायराइड|कोलेस्ट्रॉल|रक्तचाप|खून\s*की\s*जांच|खून\s*की\s*कमी|एनीमिया|कैप्सूल|सिरप|मलहम|एंटीबायोटिक|पैरासिटामोल|इंसुलिन|लैब\s*रिपोर्ट|मेडिकल\s*रिपोर्ट|जांच\s*रिपोर्ट|एक्स-?रे|अल्ट्रासाउंड|पर्ची|खुराक|विटामिन\s*(?:बी\s*12|डी\s*3?|की\s*कमी|कैप्सूल|टैबलेट|सप्लीमेंट|रिपोर्ट|जांच))/;
+
+const MEDICAL_QUERY_URDU_REGEX =
+  /(دوائی|دوائیاں|دوا|ڈاکٹر|ہسپتال|کلینک|بیماری|بیمار|بخار|طبیعت|کھانسی|زکام|نزلہ|درد|سردرد|انفیکشن|الرجی|دمہ|علاج|علامات|مریض|ہیموگلوبن|شوگر|ذیابیطس|بلڈ\s*پریشر|بلڈ\s*ٹیسٹ|تھائرائیڈ|کولیسٹرول|خون\s*کی\s*کمی|خون\s*کا\s*ٹیسٹ|کیپسول|سیرپ|مرہم|اینٹی\s*بائیوٹک|میڈیکل\s*رپورٹ|لیب\s*رپورٹ|ٹیسٹ\s*رپورٹ|ایکس\s*رے|الٹراساؤنڈ|نسخہ|خوراک)/;
+
+const TECH_TABLET_CONTEXT_REGEX =
+  /\b(?:screen[\s-]*time|ipad|android|mobile|smart\s*phone|phone|laptop|computer|pc|gadget|device|battery|charg(?:er|ing)|wifi|wi-fi|youtube|cartoon|video\s*game|gaming|online\s*class|study|homework|school|apps?)\b/i;
+
+const MEDICINE_TABLET_CUE_REGEX =
+  /\b(?:\d+\s*(?:mg|mcg)|strip|patti|goli|khane|khana|lena|leni|kaam\s*aati|use|uses|subah|shaam|raat|dard|bukhar|fever|pain|cold|cough|infection|prescrib\w*|salt|composition|generic)\b/i;
+
+function isMedicalGeneralQuery(text: string): boolean {
+  if (!text || typeof text !== 'string') return false;
+  if (
+    MEDICAL_QUERY_LATIN_REGEX.test(text) ||
+    MEDICAL_QUERY_DEVANAGARI_REGEX.test(text) ||
+    MEDICAL_QUERY_URDU_REGEX.test(text)
+  ) {
+    return true;
+  }
+  if (
+    /\btablets?\b/i.test(text) &&
+    !TECH_TABLET_CONTEXT_REGEX.test(text) &&
+    MEDICINE_TABLET_CUE_REGEX.test(text)
+  ) {
+    return true;
+  }
+  return false;
+}
 
 let cachedDiscoveredModels: string[] | null = null;
 let cachedDiscoveredAtMs = 0;
@@ -95,7 +133,9 @@ function isAllowedOrigin(origin: string | null): string | null {
       proto === 'https:' &&
       (host.endsWith('.run.app') ||
         host.endsWith('.vercel.app') ||
-        host.endsWith('.netlify.app'))
+        host.endsWith('.netlify.app') ||
+        host.endsWith('.github.io') ||
+        host.endsWith('.pages.dev'))
     ) {
       return origin;
     }
@@ -117,7 +157,7 @@ function buildCorsHeaders(req: Request): Record<string, string> {
   const headers: Record<string, string> = {
     'Access-Control-Allow-Methods': 'POST, OPTIONS',
     'Access-Control-Allow-Headers':
-      'authorization, x-client-info, apikey, content-type, x-supabase-client-platform, x-supabase-api-version',
+      'authorization, x-client-info, apikey, content-type, x-supabase-client-platform, x-supabase-api-version, x-retry-count, x-region, traceparent, tracestate, baggage',
     'Access-Control-Max-Age': '86400',
     Vary: 'Origin',
     'Content-Type': 'application/json; charset=utf-8',
@@ -140,6 +180,77 @@ function jsonResponse(
   });
 }
 
+function classifyGeminiFailure(params: {
+  status: number;
+  error: string;
+  deprecatedHit: boolean;
+}): {
+  httpStatus: number;
+  errorCode: string;
+  fallbackReason: string;
+  userMessage: string;
+} {
+  const msg = String(params.error || '');
+  if (
+    params.status === 401 ||
+    params.status === 403 ||
+    /api\s*key\s*not\s*valid|invalid\s*api\s*key|api_key_invalid|permission\s*denied/i.test(
+      msg
+    )
+  ) {
+    return {
+      httpStatus: 502,
+      errorCode: 'api_key_invalid',
+      fallbackReason: 'invalid_api_key',
+      userMessage:
+        'Supabase GEMINI_API_KEY invalid ya restricted hai. Admin se valid API key set karne ko kahein.',
+    };
+  }
+  if (params.deprecatedHit || params.status === 404) {
+    return {
+      httpStatus: 502,
+      errorCode: 'model_not_found',
+      fallbackReason: 'model_deprecated',
+      userMessage:
+        'Configured Gemini AI model abhi uplabdh nahi hai. Thodi der baad dubara koshish karein.',
+    };
+  }
+  if (/timed?\s*out|timeout|aborted/i.test(msg)) {
+    return {
+      httpStatus: 504,
+      errorCode: 'upstream_timeout',
+      fallbackReason: 'upstream_timeout',
+      userMessage:
+        'AI server se jawab aane mein zyada waqt lag gaya. Kripya dubara koshish karein.',
+    };
+  }
+  if (params.status === 503 || params.status === 500 || params.status === 502 || params.status === 504) {
+    return {
+      httpStatus: params.status === 503 ? 503 : 502,
+      errorCode: `upstream_${params.status}`,
+      fallbackReason: 'model_unavailable',
+      userMessage:
+        'Gemini AI server abhi temporarily busy hai. Thodi der baad dubara koshish karein.',
+    };
+  }
+  if (params.status === 400) {
+    return {
+      httpStatus: 502,
+      errorCode: 'bad_upstream_request',
+      fallbackReason: 'model_unavailable',
+      userMessage:
+        'AI request process nahi ho paayi. Kripya chhota ya saaf sawal bhej kar dubara koshish karein.',
+    };
+  }
+  return {
+    httpStatus: 502,
+    errorCode: 'upstream_error',
+    fallbackReason: 'model_unavailable',
+    userMessage:
+      'AI service abhi respond nahi kar pa rahi hai. Kripya thodi der baad dubara koshish karein.',
+  };
+}
+
 async function verifyCallerJwt(
   req: Request,
   supabaseUrl: string,
@@ -156,7 +267,7 @@ async function verifyCallerJwt(
         apikey: supabaseAnonKey,
         Authorization: `Bearer ${bearer}`,
       },
-      signal: AbortSignal.timeout(4500),
+      signal: AbortSignal.timeout(7000),
     });
     return resp.ok;
   } catch {
@@ -298,21 +409,23 @@ async function callGeminiWithFallback(params: {
     }
   };
 
-  enqueue(params.preferredModel);
-  for (const m of PRIMARY_CANDIDATE_MODELS) {
-    enqueue(m);
-  }
+  // Single fast call directly to preferredModel or gemini-3.8-flash.
+  // Extra fallback models and v1beta/models discovery are ONLY queued on 404 / "no longer available".
+  const initialModel =
+    sanitizeModelId(params.preferredModel) || DEFAULT_PRIMARY_MODEL;
+  enqueue(initialModel);
 
+  let enqueuedFallbacks = false;
   let attemptedDiscovery = false;
   let attempts = 0;
 
   while (attempts < MAX_MODELS_TO_TRY) {
     if (queue.length === 0) {
-      if (attemptedDiscovery) break;
+      if (!deprecatedHit || attemptedDiscovery) break;
       attemptedDiscovery = true;
       const discovered = await discoverActiveGenerateContentModels(
         trimmedKey,
-        deprecatedHit
+        true
       );
       for (const m of discovered) {
         enqueue(m);
@@ -366,41 +479,45 @@ async function callGeminiWithFallback(params: {
           return { ok: true, text, model: modelId };
         }
         lastError = 'Gemini returned an empty response.';
-        continue;
+        break;
       }
 
       lastStatus = resp.status;
       lastError = parsed?.error?.message || `Gemini HTTP ${resp.status}`;
 
-      if (
+      // Stop immediately on free-tier rate limit (429) without burning extra quota
+      if (resp.status === 429) {
+        quotaHit = true;
+        break;
+      }
+
+      const isModelUnavailable =
+        resp.status === 404 ||
         /no longer available|deprecated|not found|not supported for generatecontent/i.test(
           lastError
-        )
-      ) {
+        );
+
+      if (isModelUnavailable) {
         deprecatedHit = true;
         const suggested = extractSuggestedReplacementModel(lastError);
         if (suggested) {
           enqueue(suggested, true);
         }
+        if (!enqueuedFallbacks) {
+          enqueuedFallbacks = true;
+          enqueue(DEFAULT_PRIMARY_MODEL);
+          for (const fallbackModel of FALLBACK_CANDIDATE_MODELS) {
+            enqueue(fallbackModel);
+          }
+        }
+        continue;
       }
 
-      if (resp.status === 429) {
-        quotaHit = true;
-        continue;
-      }
-      if (
-        resp.status === 404 ||
-        resp.status === 503 ||
-        resp.status === 500 ||
-        resp.status === 400
-      ) {
-        continue;
-      }
       break;
     } catch (err) {
       lastError =
         err instanceof Error ? err.message : 'Gemini request timed out.';
-      continue;
+      break;
     }
   }
 
@@ -493,13 +610,29 @@ RULES:
       });
 
       if (!result.ok) {
-        return jsonResponse(req, result.quotaHit ? 429 : 502, {
-          error: result.quotaHit
-            ? 'AI translation quota temporarily reached. Please try again shortly.'
-            : 'Hindi translation is temporarily unavailable. Please try again.',
-          fallbackReason: result.quotaHit
-            ? 'quota_exhausted'
-            : 'model_unavailable',
+        if (result.quotaHit) {
+          return jsonResponse(req, 200, {
+            reply: QUOTA_LIMIT_HINGLISH_MESSAGE,
+            model: null,
+            quotaFallback: true,
+            fallbackReason: 'quota_exhausted',
+          });
+        }
+        const failure = classifyGeminiFailure({
+          status: result.status,
+          error: result.error,
+          deprecatedHit: result.deprecatedHit,
+        });
+        console.error(
+          `[ai-assistant/translate_hi] upstream failure code=${failure.errorCode} status=${result.status}`
+        );
+        return jsonResponse(req, failure.httpStatus, {
+          error:
+            failure.errorCode === 'api_key_invalid'
+              ? failure.userMessage
+              : 'Hindi translation is temporarily unavailable. Please try again.',
+          errorCode: failure.errorCode,
+          fallbackReason: failure.fallbackReason,
         });
       }
 
@@ -639,6 +772,10 @@ CALM & REASSURING MEDICAL REPORT / MEDICINE RULES (STRICT):
   4. Reassure the user gently that small or mild variations are very common, everyday things, easily manageable, and routinely treated by doctors with simple care or diet.
   5. NEVER recommend starting, stopping, or changing any medicine dose on their own—warmly remind them to show the report or medicine to their doctor.`;
 
+    const includeMedicalGuidance =
+      mode === 'general' &&
+      (Boolean(inlineScanImage) || isMedicalGeneralQuery(message));
+
     const systemInstruction =
       mode === 'deen'
         ? `You are the "Deen Ilm Assistant" inside Family Deen Chat, a private Muslim family app.
@@ -657,9 +794,12 @@ TONE & CITATION ACCURACY RULES:
 ${sameScriptInstruction}${lensInstruction}
 
 HELPFULNESS RULES:
-- Be polite, warm, practical, concise, and helpful for everyday questions, drafting polite family messages, travel/health reminders, recipes, study help, document/notice reading, and general knowledge.
-- Avoid fabricating facts; if unsure, say so honestly in the user's exact script.
-${generalMedicalReassuranceRules}`;
+- Be polite, warm, practical, concise, and helpful for everyday questions, drafting polite family messages, travel reminders, recipes, study help, document/notice reading, and general knowledge.
+- Avoid fabricating facts; if unsure, say so honestly in the user's exact script.${
+            includeMedicalGuidance
+              ? `\n${generalMedicalReassuranceRules}`
+              : '\n- Do NOT add medical or doctor disclaimers for normal non-medical questions.'
+          }`;
 
     const snippetBlock =
       mode === 'deen' && safeSnippets.length > 0
@@ -723,24 +863,27 @@ ${generalMedicalReassuranceRules}`;
     });
 
     if (!result.ok) {
-      return jsonResponse(
-        req,
-        result.quotaHit
-          ? 429
-          : result.status >= 400 && result.status < 600
-            ? result.status
-            : 502,
-        {
-          error: result.quotaHit
-            ? 'Abhi AI service par temporary quota limit hai. Thodi der baad dubara koshish karein.'
-            : 'AI service abhi respond nahi kar pa rahi hai. Kripya thodi der baad dubara koshish karein.',
-          fallbackReason: result.quotaHit
-            ? 'quota_exhausted'
-            : result.deprecatedHit
-              ? 'model_deprecated'
-              : 'model_unavailable',
-        }
+      if (result.quotaHit) {
+        return jsonResponse(req, 200, {
+          reply: QUOTA_LIMIT_HINGLISH_MESSAGE,
+          model: null,
+          quotaFallback: true,
+          fallbackReason: 'quota_exhausted',
+        });
+      }
+      const failure = classifyGeminiFailure({
+        status: result.status,
+        error: result.error,
+        deprecatedHit: result.deprecatedHit,
+      });
+      console.error(
+        `[ai-assistant/chat] upstream failure code=${failure.errorCode} status=${result.status}`
       );
+      return jsonResponse(req, failure.httpStatus, {
+        error: failure.userMessage,
+        errorCode: failure.errorCode,
+        fallbackReason: failure.fallbackReason,
+      });
     }
 
     return jsonResponse(req, 200, {

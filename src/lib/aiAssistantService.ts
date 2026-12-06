@@ -57,14 +57,37 @@ const AI_HISTORY_STORAGE_KEY = 'fdc_ai_assistant_history_v1';
 const MAX_MESSAGES_PER_MODE = 40;
 
 const MEDICAL_LATIN_REGEX =
-  /\b(hemoglobin|haemoglobin|cbc|wbc|rbc|platelet|platelets|hba1c|cholesterol|triglyceride|triglycerides|thyroid|tsh|creatinine|bilirubin|uric\s*acid|ferritin|sgot|sgpt|esr|mcv|mchc|ultrasound|sonography|x-?ray|ecg|ekg|mri|ct\s*scan|prescription|rx|dawai\w*|dava\w*|medicine\w*|medication\w*|tablet\w*|capsule\w*|syrup\w*|ointment|antibiotic\w*|paracetamol|ibuprofen|metformin|insulin|amoxicillin|azithromycin|pantoprazole|omeprazole|multivitamin|supplement\w*|vitamin\s*[a-d0-9]*|deficiency|anemia|anaemia|diabetes|hypertension|dosage|dose|pathology|diagnostic\w*|pharmacy|pharma|clinic|hospital|physician|blood\s*(?:test|report|count|sugar|pressure|group)|lab\s*report|medical\s*report|health\s*report|sugar\s*level|khoon\s*ki\s*(?:kami|jaanch)|ila+j|doctor)\b|\b\d+(?:\.\d+)?\s*(?:mg|mcg|g\/dl|mg\/dl|mmol\/l|iu\/l)\b/i;
+  /\b(hemoglobin|haemoglobin|cbc|wbc|rbc|platelets?|hba1c|cholesterol|triglycerides?|thyroid|tsh|creatinine|bilirubin|uric\s*acid|ferritin|sgot|sgpt|esr|mcv|mchc|lft|kft|lipid\s*profile|ultrasound|sonography|x-?ray|ecg|ekg|mri|ct\s*scan|prescription|rx|dawai\w*|dava\w*|medicines?|medications?|capsules?|syrups?|ointment|eye\s*drops|ear\s*drops|inhaler|antibiotics?|painkillers?|paracetamol|dolo|crocin|ibuprofen|combiflam|metformin|insulin|amoxicillin|azithromycin|pantoprazole|omeprazole|cetirizine|aspirin|multivitamin|dosage|dose|side\s*effects?|pharmacy|chemist|pathology|diagnostics?|blood\s*(?:test|report|count|sugar|pressure|group)|urine\s*test|stool\s*test|lab\s*report|medical\s*(?:report|test|checkup|advice|condition|help|emergency)|health\s*(?:report|checkup|issue|problem|condition)|sugar\s*(?:level|high|low|kam|zyada|jyada|badh\w*|patient|mareez|ki\s*bimari)|(?:high|low)\s*bp|bp\s*(?:high|low|kam|zyada|jyada|badh\w*|check|normal|ki\s*dawai|machine)|khoon\s*ki\s*(?:kami|jaanch)|vitamin\s*(?:b-?12|d-?3)|vitamin\s*[a-e0-9]*\s*(?:deficiency|kami|level|test|report|low|high|tablet|capsule|supplement|injection|drops|syrup|dose|dosage)|(?:deficiency|kami)\s+of\s+vitamin|deficiency|ana?emia|diabetes|hypertension|b(?:i|ee?)mar\w*|bukhar|fever|viral|typhoid|dengue|malaria|jaundice|piliya|tabiyat|khansi|cough|zuka+m|nazla|sore\s*throat|gale\s*mein\s*dard|s[ai]r\s*dard|headache|migraine|pet\s*dard|stomach\s*(?:pain|ache|infection|upset)|acidity|gastric|constipation|kabz|diarrhea|loose\s*motion|vomiting|ulti|chakkar|dizziness|kamzori|weakness|body\s*pain|badan\s*dard|joint\s*pain|jodon\s*ka\s*dard|kamar\s*dard|back\s*pain|chest\s*pain|seene\s*mein\s*dard|toothache|daant\s*dard|infection|allergy|asthma|dama|breathing\s*problem|saans\s*(?:phool\w*|lene)|disease|illness|symptoms?|lakshan|treatment|ila+j|upchar|diagnosis|surgery|fracture|zakhm|khujli|itching|swelling|sujan|pregnan(?:t|cy)|pcos|pcod|kidney\s*stone|pathri|fatty\s*liver|heart\s*(?:problem|disease|attack|patient|pain)|doctors?|physicians?|cardiologist|dermatologist|pediatrician|gynecologist|dentist|hospital|clinic|opd|icu|patients?|mareez|mariz)\b|\b\d+(?:\.\d+)?\s*(?:mg|mcg|g\/dl|mg\/dl|mmol\/l|iu\/l)\b/i;
 
 const MEDICAL_DEVANAGARI_REGEX =
-  /(दवाई|दवाइयाँ|दवा|डॉक्टर|हीमोग्लोबिन|विटामिन|शुगर|थायराइड|कोलेस्ट्रॉल|रक्त|खून की जांच|खून की कमी|टैबलेट|कैप्सूल|सिरप|लैब रिपोर्ट|मेडिकल रिपोर्ट)/;
+  /(दवाई|दवाइयाँ|दवाइयां|दवा|डॉक्टर|अस्पताल|क्लीनिक|बीमारी|बीमार|बुखार|तबीयत|खांसी|जुकाम|नज़ला|दर्द|सिरदर्द|इंफेक्शन|संक्रमण|एलर्जी|अस्थमा|दमा|इलाज|उपचार|लक्षण|मरीज़|मरीज|हीमोग्लोबिन|शुगर|मधुमेह|डायबिटीज|ब्लड\s*प्रेशर|बीपी|थायराइड|कोलेस्ट्रॉल|रक्तचाप|खून\s*की\s*जांच|खून\s*की\s*कमी|एनीमिया|कैप्सूल|सिरप|मलहम|एंटीबायोटिक|पैरासिटामोल|इंसुलिन|लैब\s*रिपोर्ट|मेडिकल\s*रिपोर्ट|जांच\s*रिपोर्ट|एक्स-?रे|अल्ट्रासाउंड|पर्ची|खुराक|विटामिन\s*(?:बी\s*12|डी\s*3?|की\s*कमी|कैप्सूल|टैबलेट|सप्लीमेंट|रिपोर्ट|जांच)|(?:गोली|खुराक|एमजी|खान[ेा]|लेन[ेा]|काम\s*आती).*टैबलेट|टैबलेट.*(?:गोली|खुराक|एमजी|खान[ेा]|लेन[ेा]|काम\s*आती))/;
+
+const MEDICAL_URDU_REGEX =
+  /(دوائی|دوائیاں|دوا|ڈاکٹر|ہسپتال|کلینک|بیماری|بیمار|بخار|طبیعت|کھانسی|زکام|نزلہ|درد|سردرد|انفیکشن|الرجی|دمہ|علاج|علامات|مریض|ہیموگلوبن|شوگر|ذیابیطس|بلڈ\s*پریشر|بلڈ\s*ٹیسٹ|تھائرائیڈ|کولیسٹرول|خون\s*کی\s*کمی|خون\s*کا\s*ٹیسٹ|کیپسول|سیرپ|مرہم|اینٹی\s*بائیوٹک|میڈیکل\s*رپورٹ|لیب\s*رپورٹ|ٹیسٹ\s*رپورٹ|ایکس\s*رے|الٹراساؤنڈ|نسخہ|خوراک)/;
+
+const TECH_TABLET_CONTEXT_REGEX =
+  /\b(?:screen[\s-]*time|ipad|android|mobile|smart\s*phone|phone|laptop|computer|pc|gadget|device|battery|charg(?:er|ing)|wifi|wi-fi|youtube|cartoon|video\s*game|gaming|online\s*class|study|homework|school|apps?)\b/i;
+
+const MEDICINE_TABLET_CUE_REGEX =
+  /\b(?:\d+\s*(?:mg|mcg)|strip|patti|goli|khane|khana|lena|leni|kaam\s*aati|use|uses|subah|shaam|raat|dard|bukhar|fever|pain|cold|cough|infection|prescrib\w*|salt|composition|generic)\b/i;
 
 export function isMedicalGeneralAiContent(text: string): boolean {
   if (!text || typeof text !== 'string') return false;
-  return MEDICAL_LATIN_REGEX.test(text) || MEDICAL_DEVANAGARI_REGEX.test(text);
+  if (
+    MEDICAL_LATIN_REGEX.test(text) ||
+    MEDICAL_DEVANAGARI_REGEX.test(text) ||
+    MEDICAL_URDU_REGEX.test(text)
+  ) {
+    return true;
+  }
+  if (
+    /\btablets?\b/i.test(text) &&
+    !TECH_TABLET_CONTEXT_REGEX.test(text) &&
+    MEDICINE_TABLET_CUE_REGEX.test(text)
+  ) {
+    return true;
+  }
+  return false;
 }
 
 const QUERY_STOP_WORDS = new Set([
@@ -663,6 +686,7 @@ type AiTransportAttemptResult =
       ok: false;
       kind: 'not_deployed' | 'network' | 'missing_key' | 'quota' | 'auth' | 'http';
       status?: number;
+      errorCode?: string;
       error: string;
     };
 
@@ -814,50 +838,41 @@ async function callSupabaseAiAssistantEdgeFunction(params: {
     };
   }
 
-  let abortReject: ((reason?: unknown) => void) | null = null;
-  const abortPromise = new Promise<never>((_, reject) => {
-    abortReject = reject;
-    if (params.signal?.aborted) {
-      reject(new DOMException('Aborted', 'AbortError'));
-    }
-  });
-  const onExternalAbort = () =>
-    abortReject?.(new DOMException('Aborted', 'AbortError'));
+  const controller = new AbortController();
+  let timedOut = false;
+  const onExternalAbort = () => controller.abort();
   params.signal?.addEventListener('abort', onExternalAbort, { once: true });
+  if (params.signal?.aborted) {
+    controller.abort();
+  }
 
   let timer: ReturnType<typeof globalThis.setTimeout> | undefined;
-  const timeoutPromise = new Promise<{
-    data: null;
-    error: { message: string; isTimeout: true };
-  }>((resolve) => {
-    timer = globalThis.setTimeout(
-      () =>
-        resolve({
-          data: null,
-          error: {
-            message: 'Supabase Edge Function timed out.',
-            isTimeout: true,
-          },
-        }),
-      params.timeoutMs
-    );
-  });
+  timer = globalThis.setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, params.timeoutMs);
 
   try {
-    const invokePromise = supabase.functions.invoke(AI_EDGE_FN_NAME, {
+    const raced = await supabase.functions.invoke(AI_EDGE_FN_NAME, {
       body: params.body,
       headers: {
         Authorization: `Bearer ${params.accessToken}`,
       },
+      signal: controller.signal,
     });
 
-    const raced = await Promise.race([
-      invokePromise,
-      timeoutPromise,
-      abortPromise,
-    ]);
-
     if (raced.error) {
+      if (params.signal?.aborted) {
+        throw new DOMException('Aborted', 'AbortError');
+      }
+      if (timedOut) {
+        return {
+          ok: false,
+          kind: 'network',
+          errorCode: 'client_timeout',
+          error: 'AI Edge Function se jawab aane mein zyada waqt lag gaya (timeout).',
+        };
+      }
       const errObj = raced.error as {
         message?: string;
         status?: number;
@@ -867,6 +882,7 @@ async function callSupabaseAiAssistantEdgeFunction(params: {
       let status = errObj.status;
       let serverMsg = '';
       let fallbackReason = '';
+      let errorCode = '';
 
       if (errObj.context && typeof (errObj.context as Response).status === 'number') {
         status = (errObj.context as Response).status;
@@ -874,10 +890,17 @@ async function callSupabaseAiAssistantEdgeFunction(params: {
           try {
             const parsed = (await (errObj.context as Response)
               .clone()
-              .json()) as { error?: string; fallbackReason?: string };
+              .json()) as {
+              error?: string;
+              fallbackReason?: string;
+              errorCode?: string;
+            };
             if (typeof parsed?.error === 'string') serverMsg = parsed.error;
             if (typeof parsed?.fallbackReason === 'string') {
               fallbackReason = parsed.fallbackReason;
+            }
+            if (typeof parsed?.errorCode === 'string') {
+              errorCode = parsed.errorCode;
             }
           } catch {
             // ignore non-JSON error body
@@ -886,52 +909,61 @@ async function callSupabaseAiAssistantEdgeFunction(params: {
       }
 
       const combinedMsg = serverMsg || String(errObj.message || '');
+      if (
+        fallbackReason === 'missing_api_key' ||
+        fallbackReason === 'invalid_api_key' ||
+        errorCode === 'api_key_invalid' ||
+        /GEMINI_API_KEY|api\s*key\s*not\s*valid|invalid\s*api\s*key/i.test(
+          combinedMsg
+        )
+      ) {
+        return {
+          ok: false,
+          kind: 'missing_key',
+          status: status || 503,
+          errorCode: errorCode || fallbackReason || 'missing_api_key',
+          error:
+            serverMsg ||
+            'GEMINI_API_KEY secret Supabase Edge Functions mein set ya valid nahi hai.',
+        };
+      }
       if (status === 401) {
         return {
           ok: false,
           kind: 'auth',
           status: 401,
+          errorCode: errorCode || 'auth_401',
           error: serverMsg || 'Session expired. Please sign in again.',
         };
       }
       const isDeprecatedModelErr =
         fallbackReason === 'model_deprecated' ||
+        errorCode === 'model_not_found' ||
         isDeprecatedModelErrorMessage(combinedMsg);
       if (isDeprecatedModelErr) {
         return {
           ok: false,
           kind: 'http',
-          status: status || 400,
+          status: status || 502,
+          errorCode: errorCode || 'model_not_found',
           error:
             serverMsg ||
             combinedMsg ||
             `Model unavailable. Retry with ${PREFERRED_GEMINI_MODEL}.`,
         };
       }
-      if (
-        status === 404 ||
-        /requested function was not found|function not found|\b404\b/i.test(
+      const isExplicitFunctionMissing =
+        /requested function was not found|function not found/i.test(
           combinedMsg
-        )
-      ) {
+        ) || (status === 404 && !fallbackReason && !errorCode);
+      if (isExplicitFunctionMissing) {
         aiEdgeUnavailableUntilMs = Date.now() + AI_EDGE_NOT_FOUND_COOLDOWN_MS;
         return {
           ok: false,
           kind: 'not_deployed',
           status: 404,
+          errorCode: 'function_404',
           error: 'Supabase Edge Function "ai-assistant" is not deployed yet.',
-        };
-      }
-      if (
-        fallbackReason === 'missing_api_key' ||
-        /GEMINI_API_KEY/i.test(combinedMsg)
-      ) {
-        return {
-          ok: false,
-          kind: 'missing_key',
-          status: status || 503,
-          error:
-            'GEMINI_API_KEY secret is not configured in Supabase Edge Functions.',
         };
       }
       if (status === 429 || fallbackReason === 'quota_exhausted') {
@@ -939,45 +971,57 @@ async function callSupabaseAiAssistantEdgeFunction(params: {
           ok: false,
           kind: 'quota',
           status: 429,
+          errorCode: 'quota_429',
           error:
             serverMsg ||
-            'Abhi AI service par temporary quota limit hai. Thodi der baad dubara koshish karein.',
+            'Abhi free AI limit poori ho gayi hai, 30 second ruk kar dobara poochein.',
         };
       }
       const isEdgeSendFailed =
         /failed to send a request to the edge function|unable to send a request to the edge function/i.test(
           combinedMsg
         );
-      const isOnline =
-        typeof navigator === 'undefined' || navigator.onLine !== false;
-      if (isEdgeSendFailed && isOnline) {
-        return {
-          ok: false,
-          kind: 'not_deployed',
-          status: status || 404,
-          error: 'Supabase Edge Function "ai-assistant" is not deployed yet.',
-        };
-      }
-      if (errObj.isTimeout || isRawNetworkErrorMessage(combinedMsg)) {
+      if (isEdgeSendFailed) {
         return {
           ok: false,
           kind: 'network',
           status,
-          error: errObj.isTimeout
-            ? 'AI Edge Function timed out.'
-            : 'Could not reach Supabase Edge Function.',
+          errorCode: 'edge_fetch_failed',
+          error:
+            'Supabase Edge Function se connection nahi ban paaya (network, DNS, ya CORS block). Internet aur VITE_SUPABASE_URL check karein.',
+        };
+      }
+      if (
+        errObj.isTimeout ||
+        fallbackReason === 'upstream_timeout' ||
+        errorCode === 'upstream_timeout' ||
+        isRawNetworkErrorMessage(combinedMsg)
+      ) {
+        return {
+          ok: false,
+          kind: 'network',
+          status,
+          errorCode:
+            errorCode || (errObj.isTimeout ? 'client_timeout' : 'network_error'),
+          error:
+            serverMsg ||
+            (errObj.isTimeout
+              ? 'AI Edge Function timed out.'
+              : 'Could not reach Supabase Edge Function.'),
         };
       }
       return {
         ok: false,
         kind: 'http',
         status,
+        errorCode: errorCode || (status ? `http_${status}` : 'http_error'),
         error: serverMsg || 'AI Edge Function returned an error.',
       };
     }
 
     const data = (raced.data || {}) as Partial<SendAiAssistantResult> & {
       error?: string;
+      errorCode?: string;
     };
     if (
       (data.error && !data.reply) ||
@@ -987,11 +1031,14 @@ async function callSupabaseAiAssistantEdgeFunction(params: {
       return {
         ok: false,
         kind:
-          data.fallbackReason === 'missing_api_key'
+          data.fallbackReason === 'missing_api_key' ||
+          data.fallbackReason === 'invalid_api_key' ||
+          data.errorCode === 'api_key_invalid'
             ? 'missing_key'
             : data.fallbackReason === 'quota_exhausted'
               ? 'quota'
               : 'http',
+        errorCode: data.errorCode || data.fallbackReason || 'http_error',
         error: data.error || data.reply || 'AI model unavailable.',
       };
     }
@@ -1000,12 +1047,21 @@ async function callSupabaseAiAssistantEdgeFunction(params: {
     aiEdgeUnavailableUntilMs = 0;
     return { ok: true, data };
   } catch (err) {
-    if (params.signal?.aborted || isAbortError(err, params.signal)) {
+    if (params.signal?.aborted) {
       throw err;
+    }
+    if (timedOut || isAbortError(err)) {
+      return {
+        ok: false,
+        kind: 'network',
+        errorCode: 'client_timeout',
+        error: 'AI Edge Function se jawab aane mein zyada waqt lag gaya (timeout).',
+      };
     }
     return {
       ok: false,
       kind: 'network',
+      errorCode: 'network_error',
       error: 'Could not reach Supabase Edge Function.',
     };
   } finally {
@@ -1110,7 +1166,28 @@ async function dispatchAiAssistantPayload(params: {
         },
       });
     }
-    if (apiRes.ok || apiRes.kind === 'auth') {
+    if (apiRes.ok) {
+      const shouldFallbackToEdgeFromSoft200 =
+        Boolean(apiRes.data.quotaFallback) &&
+        (apiRes.data.fallbackReason === 'missing_api_key' ||
+          apiRes.data.fallbackReason === 'model_unavailable' ||
+          apiRes.data.fallbackReason === 'assistant_error' ||
+          apiRes.data.fallbackReason === 'empty_response' ||
+          apiRes.data.fallbackReason === 'translate_error');
+      if (shouldFallbackToEdgeFromSoft200) {
+        const edgeRes = await invokeEdgeWithModelHintFallback(enrichedParams);
+        if (
+          edgeRes.ok &&
+          (!edgeRes.data.quotaFallback ||
+            (apiRes.data.fallbackReason === 'missing_api_key' &&
+              edgeRes.data.fallbackReason === 'quota_exhausted'))
+        ) {
+          return edgeRes;
+        }
+      }
+      return apiRes;
+    }
+    if (apiRes.kind === 'auth') {
       return apiRes;
     }
     if (
@@ -1148,12 +1225,23 @@ function buildFriendlyAiUnavailableError(
     return attempt.error;
   }
   if (attempt.kind === 'missing_key') {
-    return 'Live AI key abhi server / Supabase Edge Function secrets mein set nahi hai. Admin se GEMINI_API_KEY set karne ko kahein.';
+    return attempt.errorCode === 'api_key_invalid'
+      ? 'Supabase GEMINI_API_KEY invalid ya restricted hai. Admin se valid API key update karne ko kahein.'
+      : 'Live AI key abhi server / Supabase Edge Function secrets mein set nahi hai. Admin se GEMINI_API_KEY set karne ko kahein.';
   }
   if (attempt.kind === 'not_deployed') {
     return 'Android APK ke liye Supabase Edge Function "ai-assistant" abhi deploy nahi hui hai. Admin ko "supabase functions deploy ai-assistant --no-verify-jwt" run karna hoga.';
   }
   if (attempt.kind === 'network') {
+    if (attempt.errorCode === 'edge_fetch_failed') {
+      return 'Supabase Edge Function se connection nahi ban paaya (network, DNS, ya CORS block). Internet aur Supabase URL check karein.';
+    }
+    if (
+      attempt.errorCode === 'client_timeout' ||
+      attempt.errorCode === 'upstream_timeout'
+    ) {
+      return 'AI server se jawab aane mein zyada waqt lag gaya. Kripya dubara koshish karein.';
+    }
     return 'AI service se abhi connect nahi ho paaya. Internet check karein ya thodi der baad dubara koshish karein.';
   }
   if (isDeprecatedModelErrorMessage(attempt.error)) {
@@ -1167,19 +1255,20 @@ function buildFriendlyAiUnavailableError(
 function buildLiveAiSetupFooter(
   attempt: Extract<AiTransportAttemptResult, { ok: false }>
 ): string {
+  const codeTag = attempt.errorCode ? ` [${attempt.errorCode}]` : '';
   if (typeof navigator !== 'undefined' && navigator.onLine === false) {
     return '*Offline Mode: Aapka internet abhi band hai. Network on hote hi live AI automatic chal padega.*';
   }
   if (attempt.kind === 'quota') {
-    return '*Status: Live AI par abhi temporary quota limit hai — thodi der baad dubara koshish karein.*';
+    return '*Status: Abhi free AI limit poori ho gayi hai, 30 second ruk kar dobara poochein.*';
   }
   if (attempt.kind === 'missing_key') {
-    return '*Live AI Setup Note (Admin): Supabase Edge Function secret `GEMINI_API_KEY` set karein:* `supabase secrets set GEMINI_API_KEY=your_key`';
+    return `*Live AI Setup Note (Admin)${codeTag}: Supabase Edge Function secret \`GEMINI_API_KEY\` check/set karein:* \`supabase secrets set GEMINI_API_KEY=your_key\``;
   }
   if (attempt.kind === 'not_deployed') {
-    return '*Live AI Setup Note (Admin): Full Android APK AI ke liye Supabase par `ai-assistant` Edge Function deploy karein (`supabase functions deploy ai-assistant --no-verify-jwt` aur `supabase secrets set GEMINI_API_KEY=...`).*';
+    return `*Live AI Setup Note (Admin)${codeTag}: Full Android APK AI ke liye Supabase par \`ai-assistant\` Edge Function deploy karein (\`supabase functions deploy ai-assistant --no-verify-jwt\`).*`;
   }
-  return `*Offline Helper Mode: ${buildFriendlyAiUnavailableError(attempt)} Full live AI ke liye ensure karein ki internet on ho aur Supabase Edge Function \`ai-assistant\` deployed ho.*`;
+  return `*Offline Helper Mode${codeTag}: ${buildFriendlyAiUnavailableError(attempt)}*`;
 }
 
 /**
@@ -1327,7 +1416,7 @@ export async function sendAiAssistantMessage(params: {
   let attempt = await dispatchAiAssistantPayload({
     accessToken,
     body: requestBody,
-    timeoutMs: hasImage ? 35_000 : 25_000,
+    timeoutMs: hasImage ? 45_000 : 35_000,
     signal: params.signal,
   });
 
@@ -1339,7 +1428,7 @@ export async function sendAiAssistantMessage(params: {
         attempt = await dispatchAiAssistantPayload({
           accessToken: freshToken,
           body: requestBody,
-          timeoutMs: hasImage ? 35_000 : 25_000,
+          timeoutMs: hasImage ? 45_000 : 35_000,
           signal: params.signal,
         });
       }
@@ -1443,7 +1532,7 @@ export async function translateAiReplyToHindiDevanagari(params: {
       textToTranslate: cleanText,
       preferredModel: PREFERRED_GEMINI_MODEL,
     },
-    timeoutMs: 25_000,
+    timeoutMs: 35_000,
     signal: params.signal,
   });
 
@@ -1453,6 +1542,13 @@ export async function translateAiReplyToHindiDevanagari(params: {
 
   const json = attempt.data;
   const translated = typeof json.reply === 'string' ? json.reply.trim() : '';
+
+  if (json.quotaFallback && json.fallbackReason === 'quota_exhausted') {
+    throw new Error(
+      translated ||
+        'Abhi free AI limit poori ho gayi hai, 30 second ruk kar dobara poochein.'
+    );
+  }
 
   if (json.quotaFallback || !translated || !/[\u0900-\u097F]/.test(translated)) {
     throw new Error(

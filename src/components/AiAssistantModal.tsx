@@ -115,6 +115,17 @@ const MEDICAL_SCAN_FOLLOW_UP_OPTIONS = [
   'Doctor se kya-kya puchna chahiye?',
 ] as const;
 
+function isMedicalUserPrompt(text: string): boolean {
+  const trimmed = text.trim();
+  if (!trimmed) return false;
+  if (
+    (MEDICAL_SCAN_FOLLOW_UP_OPTIONS as readonly string[]).includes(trimmed)
+  ) {
+    return true;
+  }
+  return isMedicalGeneralAiContent(trimmed);
+}
+
 interface PendingLensScan {
   base64: string;
   mimeType: 'image/jpeg';
@@ -614,8 +625,11 @@ export const AiAssistantModal: React.FC<AiAssistantModalProps> = ({
 
       const isMedicalDetected =
         currentMode === 'general' &&
-        (isMedicalGeneralAiContent(effectivePrompt) ||
-          isMedicalGeneralAiContent(result.reply));
+        !result.quotaFallback &&
+        (attachedScan
+          ? isMedicalUserPrompt(effectivePrompt) ||
+            isMedicalGeneralAiContent(result.reply)
+          : isMedicalUserPrompt(effectivePrompt));
 
       const assistantMsg: AiChatMessage = {
         id: `ai-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
@@ -958,7 +972,7 @@ export const AiAssistantModal: React.FC<AiAssistantModalProps> = ({
               </div>
             </div>
           ) : (
-            activeMessages.map((msg) => {
+            activeMessages.map((msg, msgIdx) => {
               const isUser = msg.role === 'user';
               const isShowingHindi = Boolean(
                 !isUser && msg.showHindi && msg.hindiContent
@@ -968,17 +982,35 @@ export const AiAssistantModal: React.FC<AiAssistantModalProps> = ({
                 : msg.content;
               const isCopied = copiedMessageId === msg.id;
               const isTranslating = Boolean(translatingMessageIds[msg.id]);
+              let prevUserMsg: AiChatMessage | undefined;
+              if (!isUser) {
+                for (let i = msgIdx - 1; i >= 0; i -= 1) {
+                  if (activeMessages[i].role === 'user') {
+                    prevUserMsg = activeMessages[i];
+                    break;
+                  }
+                }
+              }
               const showMedicalDoctorBanner =
                 !isUser &&
                 msg.mode === 'general' &&
-                (Boolean(msg.isMedicalResult) ||
-                  isMedicalGeneralAiContent(msg.content));
+                !msg.quotaFallback &&
+                (msg.isScanResult
+                  ? Boolean(msg.isMedicalResult) &&
+                    (prevUserMsg
+                      ? isMedicalUserPrompt(prevUserMsg.content) ||
+                        isMedicalGeneralAiContent(msg.content)
+                      : isMedicalGeneralAiContent(msg.content))
+                  : prevUserMsg
+                    ? isMedicalUserPrompt(prevUserMsg.content)
+                    : Boolean(msg.isMedicalResult));
               const isLatestAssistantMsg =
                 !isUser &&
                 activeMessages[activeMessages.length - 1]?.id === msg.id;
               const showFollowUpChips =
                 !isUser &&
                 !isSending &&
+                !msg.quotaFallback &&
                 ((msg.isScanResult && msg.id === latestScanAssistantMessageId) ||
                   (showMedicalDoctorBanner && isLatestAssistantMsg));
               const followUpOptions = showMedicalDoctorBanner

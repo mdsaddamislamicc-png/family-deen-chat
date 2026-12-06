@@ -14,11 +14,33 @@ import {
   nativeAuthStorageSet,
 } from './capacitorBridge';
 
-export const SUPABASE_URL =
-  import.meta.env.VITE_SUPABASE_URL || 'https://phwjkqscarbeykadtsyj.supabase.co';
-export const SUPABASE_ANON_KEY =
-  import.meta.env.VITE_SUPABASE_ANON_KEY ||
+const DEFAULT_SUPABASE_URL = 'https://phwjkqscarbeykadtsyj.supabase.co';
+const DEFAULT_SUPABASE_ANON_KEY =
   'sb_publishable_ndJG4bbRjTgu4uYt4zWINA_F-y4BTZE';
+
+function sanitizeEnvSecret(raw: unknown): string {
+  if (typeof raw !== 'string') return '';
+  return raw
+    .replace(/[\r\n\t]+/g, '')
+    .trim()
+    .replace(/^["'`]+|["'`]+$/g, '')
+    .trim();
+}
+
+const configuredSupabaseUrl = sanitizeEnvSecret(
+  import.meta.env.VITE_SUPABASE_URL
+).replace(/\/+$/, '');
+const configuredSupabaseAnonKey = sanitizeEnvSecret(
+  import.meta.env.VITE_SUPABASE_ANON_KEY
+);
+
+export const SUPABASE_URL = /^https?:\/\/[a-z0-9.-]+/i.test(
+  configuredSupabaseUrl
+)
+  ? configuredSupabaseUrl
+  : DEFAULT_SUPABASE_URL;
+export const SUPABASE_ANON_KEY =
+  configuredSupabaseAnonKey || DEFAULT_SUPABASE_ANON_KEY;
 
 const isCapacitorNativeRuntime = (() => {
   try {

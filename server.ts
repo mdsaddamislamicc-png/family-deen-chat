@@ -3442,18 +3442,53 @@ Return valid JSON only.`,
     return cleaned;
   };
 
+  const AI_ASSISTANT_QUOTA_HINGLISH_MESSAGE =
+    'Abhi free AI limit poori ho gayi hai, 30 second ruk kar dobara poochein.';
+
+  const SERVER_MEDICAL_QUERY_LATIN_REGEX =
+    /\b(hemoglobin|haemoglobin|cbc|wbc|rbc|platelets?|hba1c|cholesterol|triglycerides?|thyroid|tsh|creatinine|bilirubin|uric\s*acid|ferritin|sgot|sgpt|esr|mcv|mchc|lft|kft|lipid\s*profile|ultrasound|sonography|x-?ray|ecg|ekg|mri|ct\s*scan|prescription|rx|dawai\w*|dava\w*|medicines?|medications?|capsules?|syrups?|ointment|eye\s*drops|ear\s*drops|inhaler|antibiotics?|painkillers?|paracetamol|dolo|crocin|ibuprofen|combiflam|metformin|insulin|amoxicillin|azithromycin|pantoprazole|omeprazole|cetirizine|aspirin|multivitamin|dosage|dose|side\s*effects?|pharmacy|chemist|pathology|diagnostics?|blood\s*(?:test|report|count|sugar|pressure|group)|urine\s*test|stool\s*test|lab\s*report|medical\s*(?:report|test|checkup|advice|condition|help|emergency)|health\s*(?:report|checkup|issue|problem|condition)|sugar\s*(?:level|high|low|kam|zyada|jyada|badh\w*|patient|mareez|ki\s*bimari)|(?:high|low)\s*bp|bp\s*(?:high|low|kam|zyada|jyada|badh\w*|check|normal|ki\s*dawai|machine)|khoon\s*ki\s*(?:kami|jaanch)|vitamin\s*(?:b-?12|d-?3)|vitamin\s*[a-e0-9]*\s*(?:deficiency|kami|level|test|report|low|high|tablet|capsule|supplement|injection|drops|syrup|dose|dosage)|deficiency|ana?emia|diabetes|hypertension|b(?:i|ee?)mar\w*|bukhar|fever|viral|typhoid|dengue|malaria|jaundice|piliya|tabiyat|khansi|cough|zuka+m|nazla|sore\s*throat|gale\s*mein\s*dard|s[ai]r\s*dard|headache|migraine|pet\s*dard|stomach\s*(?:pain|ache|infection|upset)|acidity|gastric|constipation|kabz|diarrhea|loose\s*motion|vomiting|ulti|chakkar|dizziness|kamzori|weakness|body\s*pain|badan\s*dard|joint\s*pain|jodon\s*ka\s*dard|kamar\s*dard|back\s*pain|chest\s*pain|seene\s*mein\s*dard|toothache|daant\s*dard|infection|allergy|asthma|dama|breathing\s*problem|saans\s*(?:phool\w*|lene)|disease|illness|symptoms?|lakshan|treatment|ila+j|upchar|diagnosis|surgery|fracture|zakhm|khujli|itching|swelling|sujan|pregnan(?:t|cy)|pcos|pcod|kidney\s*stone|pathri|fatty\s*liver|heart\s*(?:problem|disease|attack|patient|pain)|doctors?|physicians?|cardiologist|dermatologist|pediatrician|gynecologist|dentist|hospital|clinic|opd|icu|patients?|mareez|mariz)\b|\b\d+(?:\.\d+)?\s*(?:mg|mcg|g\/dl|mg\/dl|mmol\/l|iu\/l)\b/i;
+
+  const SERVER_MEDICAL_QUERY_DEVANAGARI_REGEX =
+    /(दवाई|दवाइयाँ|दवाइयां|दवा|डॉक्टर|अस्पताल|क्लीनिक|बीमारी|बीमार|बुखार|तबीयत|खांसी|जुकाम|नज़ला|दर्द|सिरदर्द|इंफेक्शन|संक्रमण|एलर्जी|अस्थमा|दमा|इलाज|उपचार|लक्षण|मरीज़|मरीज|हीमोग्लोबिन|शुगर|मधुमेह|डायबिटीज|ब्लड\s*प्रेशर|बीपी|थायराइड|कोलेस्ट्रॉल|रक्तचाप|खून\s*की\s*जांच|खून\s*की\s*कमी|एनीमिया|कैप्सूल|सिरप|मलहम|एंटीबायोटिक|पैरासिटामोल|इंसुलिन|लैब\s*रिपोर्ट|मेडिकल\s*रिपोर्ट|जांच\s*रिपोर्ट|एक्स-?रे|अल्ट्रासाउंड|पर्ची|खुराक|विटामिन\s*(?:बी\s*12|डी\s*3?|की\s*कमी|कैप्सूल|टैबलेट|सप्लीमेंट|रिपोर्ट|जांच))/;
+
+  const SERVER_MEDICAL_QUERY_URDU_REGEX =
+    /(دوائی|دوائیاں|دوا|ڈاکٹر|ہسپتال|کلینک|بیماری|بیمار|بخار|طبیعت|کھانسی|زکام|نزلہ|درد|سردرد|انفیکشن|الرجی|دمہ|علاج|علامات|مریض|ہیموگلوبن|شوگر|ذیابیطس|بلڈ\s*پریشر|بلڈ\s*ٹیسٹ|تھائرائیڈ|کولیسٹرول|خون\s*کی\s*کمی|خون\s*کا\s*ٹیسٹ|کیپسول|سیرپ|مرہم|اینٹی\s*بائیوٹک|میڈیکل\s*رپورٹ|لیب\s*رپورٹ|ٹیسٹ\s*رپورٹ|ایکس\s*رے|الٹراساؤنڈ|نسخہ|خوراک)/;
+
+  const isMedicalGeneralQueryServer = (text: string): boolean => {
+    if (!text || typeof text !== 'string') return false;
+    if (
+      SERVER_MEDICAL_QUERY_LATIN_REGEX.test(text) ||
+      SERVER_MEDICAL_QUERY_DEVANAGARI_REGEX.test(text) ||
+      SERVER_MEDICAL_QUERY_URDU_REGEX.test(text)
+    ) {
+      return true;
+    }
+    return (
+      /\btablets?\b/i.test(text) &&
+      !/\b(?:screen[\s-]*time|ipad|android|mobile|smart\s*phone|phone|laptop|computer|pc|gadget|device|battery|charg(?:er|ing)|wifi|wi-fi|youtube|cartoon|video\s*game|gaming|online\s*class|study|homework|school|apps?)\b/i.test(
+        text
+      ) &&
+      /\b(?:\d+\s*(?:mg|mcg)|strip|patti|goli|khane|khana|lena|leni|kaam\s*aati|use|uses|subah|shaam|raat|dard|bukhar|fever|pain|cold|cough|infection|prescrib\w*|salt|composition|generic)\b/i.test(
+        text
+      )
+    );
+  };
+
   const buildAiAssistantFallbackReply = (
     mode: 'deen' | 'general',
     reason: 'missing_api_key' | 'quota_exhausted' | 'model_unavailable' | 'error'
   ): string => {
+    if (reason === 'quota_exhausted') {
+      return AI_ASSISTANT_QUOTA_HINGLISH_MESSAGE;
+    }
     if (reason === 'missing_api_key') {
       return mode === 'deen'
         ? 'Abhi AI service configure nahi hai (server API key missing). Aap app mein Al-Quran aur Al-Hadith reader kholkar direct Arabic aur Hindi tarjuma padh sakte hain. Kisi bhi sharai masle ya fatwa ke liye apne nazdeeki Mufti ya Aalim-e-Deen se zaroor mashwara karein.'
         : 'AI Assistant abhi configured nahi hai kyunki server Gemini API key set nahi hai. Kripya baad mein dubara koshish karein.';
     }
     return mode === 'deen'
-      ? 'Abhi AI servers par zyada load ya free-tier quota limit ki wajah se jawab turant taiyaar nahi ho saka. Kripya thodi der baad dubara koshish karein, ya app ke Al-Quran / Al-Hadith reader mein direct Surah aur Hadith check karein. Zaati fatwa ya sharai masail ke liye apne nazdeeki Mufti / Aalim se zaroor ruju karein.'
-      : 'Abhi AI service par temporary quota limit ya network load hai. Kripya kuch der baad dubara koshish karein (aapka chat history safe hai).';
+      ? 'Abhi AI servers par zyada load ki wajah se jawab turant taiyaar nahi ho saka. Kripya thodi der baad dubara koshish karein, ya app ke Al-Quran / Al-Hadith reader mein direct Surah aur Hadith check karein. Zaati fatwa ya sharai masail ke liye apne nazdeeki Mufti / Aalim se zaroor ruju karein.'
+      : 'Abhi AI service temporarily unavailable hai. Kripya kuch der baad dubara koshish karein (aapka chat history safe hai).';
   };
 
   app.post('/api/ai-assistant', async (req: Request, res: Response) => {
@@ -3555,16 +3590,19 @@ RULES:
             usedModel = modelId;
             break;
           } catch (modelErr) {
+            if (isQuotaExhaustedError(modelErr)) {
+              lastModelErr = modelErr;
+              quotaCooldownUntilByModel.set(
+                modelId,
+                Date.now() + parseRetryDelayMs(modelErr)
+              );
+              break;
+            }
             if (isRetryableModelFallbackError(modelErr)) {
               lastModelErr = modelErr;
               if (isModelNotFoundError(modelErr)) {
                 permanentlyUnavailableModels.add(modelId.toLowerCase());
                 cachedFlashModels = null;
-              } else if (isQuotaExhaustedError(modelErr)) {
-                quotaCooldownUntilByModel.set(
-                  modelId,
-                  Date.now() + parseRetryDelayMs(modelErr)
-                );
               }
               continue;
             }
@@ -3576,15 +3614,12 @@ RULES:
 
         const translated = (response?.text ?? '').trim();
         if (!response || !translated) {
-          const reason =
-            lastModelErr && isQuotaExhaustedError(lastModelErr)
-              ? 'quota_exhausted'
-              : 'model_unavailable';
+          const isQuota = Boolean(lastModelErr && isQuotaExhaustedError(lastModelErr));
           res.json({
-            reply: '',
+            reply: isQuota ? AI_ASSISTANT_QUOTA_HINGLISH_MESSAGE : '',
             model: null,
             quotaFallback: true,
-            fallbackReason: reason,
+            fallbackReason: isQuota ? 'quota_exhausted' : 'model_unavailable',
           });
           return;
         }
@@ -3782,6 +3817,10 @@ CALM & REASSURING MEDICAL REPORT / MEDICINE RULES (STRICT):
   4. Reassure the user gently that small or mild variations (like slightly low hemoglobin, mild vitamin deficiency, or borderline sugar) are very common, everyday things, easily manageable, and routinely treated by doctors with simple care or diet.
   5. NEVER recommend starting, stopping, or changing any medicine dose on their own—warmly remind them to show the report or medicine to their doctor, who knows the best treatment for them.`;
 
+      const includeMedicalGuidance =
+        mode === 'general' &&
+        (Boolean(inlineScanImage) || isMedicalGeneralQueryServer(message));
+
       const systemInstruction =
         mode === 'deen'
           ? `You are the "Deen Ilm Assistant" inside Family Deen Chat, a private Muslim family app.
@@ -3800,9 +3839,12 @@ TONE & CITATION ACCURACY RULES:
 ${sameScriptInstruction}${lensInstruction}
 
 HELPFULNESS RULES:
-- Be polite, warm, practical, concise, and helpful for everyday questions, drafting polite family messages, travel/health reminders, recipes, study help, document/notice reading, and general knowledge.
-- Avoid fabricating facts; if unsure, say so honestly in the user's exact script.
-${generalMedicalReassuranceRules}`;
+- Be polite, warm, practical, concise, and helpful for everyday questions, drafting polite family messages, travel reminders, recipes, study help, document/notice reading, and general knowledge.
+- Avoid fabricating facts; if unsure, say so honestly in the user's exact script.${
+              includeMedicalGuidance
+                ? `\n${generalMedicalReassuranceRules}`
+                : '\n- Do NOT add medical or doctor disclaimers for normal non-medical questions.'
+            }`;
 
       const snippetBlock =
         mode === 'deen' && safeSnippets.length > 0
@@ -3882,16 +3924,19 @@ ${generalMedicalReassuranceRules}`;
           usedModel = modelId;
           break;
         } catch (modelErr) {
+          if (isQuotaExhaustedError(modelErr)) {
+            lastModelErr = modelErr;
+            quotaCooldownUntilByModel.set(
+              modelId,
+              Date.now() + parseRetryDelayMs(modelErr)
+            );
+            break;
+          }
           if (isRetryableModelFallbackError(modelErr)) {
             lastModelErr = modelErr;
             if (isModelNotFoundError(modelErr)) {
               permanentlyUnavailableModels.add(modelId.toLowerCase());
               cachedFlashModels = null;
-            } else if (isQuotaExhaustedError(modelErr)) {
-              quotaCooldownUntilByModel.set(
-                modelId,
-                Date.now() + parseRetryDelayMs(modelErr)
-              );
             }
             continue;
           }

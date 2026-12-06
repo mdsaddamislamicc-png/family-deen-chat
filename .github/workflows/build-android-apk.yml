@@ -70,9 +70,9 @@ jobs:
           VITE_APP_BUILD_NUMBER: ${{ github.run_number }}
           VITE_APP_BUILD_SHA: ${{ github.sha }}
           VITE_APP_BUILD_TIME: ${{ steps.build_meta.outputs.build_time }}
-          VITE_SUPABASE_URL: ${{ secrets.VITE_SUPABASE_URL }}
-          VITE_SUPABASE_ANON_KEY: ${{ secrets.VITE_SUPABASE_ANON_KEY }}
-          VITE_API_BASE_URL: ${{ secrets.VITE_API_BASE_URL }}
+          RAW_VITE_SUPABASE_URL: ${{ secrets.VITE_SUPABASE_URL }}
+          RAW_VITE_SUPABASE_ANON_KEY: ${{ secrets.VITE_SUPABASE_ANON_KEY }}
+          RAW_VITE_API_BASE_URL: ${{ secrets.VITE_API_BASE_URL }}
           VITE_FIREBASE_API_KEY: ${{ secrets.VITE_FIREBASE_API_KEY }}
           VITE_FIREBASE_AUTH_DOMAIN: ${{ secrets.VITE_FIREBASE_AUTH_DOMAIN }}
           VITE_FIREBASE_PROJECT_ID: ${{ secrets.VITE_FIREBASE_PROJECT_ID }}
@@ -81,7 +81,48 @@ jobs:
           VITE_FIREBASE_APP_ID: ${{ secrets.VITE_FIREBASE_APP_ID }}
           VITE_FIREBASE_VAPID_KEY: ${{ secrets.VITE_FIREBASE_VAPID_KEY }}
           VITE_ENABLE_NATIVE_PUSH: ${{ secrets.VITE_ENABLE_NATIVE_PUSH }}
-        run: npm run build
+        run: |
+          set -euo pipefail
+          trim_env() {
+            node -e '
+              const raw = String(process.argv[1] || "");
+              const cleaned = raw
+                .replace(/[\r\n\t]+/g, "")
+                .trim()
+                .replace(/^["\x27`]+|["\x27`]+$/g, "")
+                .trim();
+              process.stdout.write(cleaned);
+            ' "${1:-}"
+          }
+
+          CLEAN_SUPABASE_URL="$(trim_env "${RAW_VITE_SUPABASE_URL:-}")"
+          CLEAN_SUPABASE_URL="${CLEAN_SUPABASE_URL%/}"
+          CLEAN_SUPABASE_ANON_KEY="$(trim_env "${RAW_VITE_SUPABASE_ANON_KEY:-}")"
+          CLEAN_API_BASE_URL="$(trim_env "${RAW_VITE_API_BASE_URL:-}")"
+          CLEAN_API_BASE_URL="${CLEAN_API_BASE_URL%/}"
+
+          if [ -n "${CLEAN_SUPABASE_URL}" ]; then
+            if ! printf '%s' "${CLEAN_SUPABASE_URL}" | grep -qE '^https?://[A-Za-z0-9.-]+'; then
+              echo "::warning::VITE_SUPABASE_URL secret does not look like a valid http(s) URL — falling back to default Supabase URL."
+              CLEAN_SUPABASE_URL=""
+            elif printf '%s' "${CLEAN_SUPABASE_URL}" | grep -qi 'phwjkqscarbeykadtxyj'; then
+              echo "::warning::VITE_SUPABASE_URL secret contains typo 'phwjkqscarbeykadtxyj' (x instead of s) — correcting to 'phwjkqscarbeykadtsyj'."
+              CLEAN_SUPABASE_URL="https://phwjkqscarbeykadtsyj.supabase.co"
+            fi
+          fi
+
+          if [ -n "${CLEAN_SUPABASE_URL}" ]; then
+            SUPABASE_HOST="$(node -e 'try { process.stdout.write(new URL(process.argv[1]).host); } catch { process.stdout.write("invalid"); }' "${CLEAN_SUPABASE_URL}")"
+            echo "Bundling VITE_SUPABASE_URL host: ${SUPABASE_HOST}"
+          else
+            echo "VITE_SUPABASE_URL secret empty — using default bundled Supabase host: phwjkqscarbeykadtsyj.supabase.co"
+          fi
+          echo "VITE_SUPABASE_ANON_KEY configured via secret: $([ -n "${CLEAN_SUPABASE_ANON_KEY}" ] && echo 'yes' || echo 'no (using default publishable key)')"
+
+          export VITE_SUPABASE_URL="${CLEAN_SUPABASE_URL}"
+          export VITE_SUPABASE_ANON_KEY="${CLEAN_SUPABASE_ANON_KEY}"
+          export VITE_API_BASE_URL="${CLEAN_API_BASE_URL}"
+          npm run build
 
       - name: Add Android Platform, Copy google-services.json & Sync Capacitor
         run: |
@@ -415,11 +456,16 @@ jobs:
         run: |
           set -euo pipefail
           TOKEN="$(printf '%s' "${SUPABASE_ACCESS_TOKEN:-}" | tr -d '[:space:]')"
-          PROJECT_REF="$(printf '%s' "${SUPABASE_PROJECT_REF:-}" | tr -d '[:space:]')"
+          PROJECT_REF="$(printf '%s' "${SUPABASE_PROJECT_REF:-}" | tr -d '[:space:]' | sed -E 's/^["'"'"'`]+|["'"'"'`]+$//g')"
+          if [ "${PROJECT_REF}" = "phwjkqscarbeykadtxyj" ]; then
+            echo "::warning::SUPABASE_PROJECT_REF secret had typo 'phwjkqscarbeykadtxyj' (x instead of s) — correcting to 'phwjkqscarbeykadtsyj'."
+            PROJECT_REF="phwjkqscarbeykadtsyj"
+          fi
           if [ -z "${TOKEN}" ]; then
-            echo "SUPABASE_ACCESS_TOKEN secret is not set — skipping ai-assistant Edge Function deploy."
+            echo "::warning::SUPABASE_ACCESS_TOKEN secret is not set — skipping ai-assistant Edge Function deploy. Add SUPABASE_ACCESS_TOKEN in GitHub Repository Secrets to enable auto-deploy."
             exit 0
           fi
+          echo "Deploying ai-assistant Edge Function to Supabase project ref: ${PROJECT_REF}"
           export SUPABASE_ACCESS_TOKEN="${TOKEN}"
           supabase functions deploy ai-assistant \
             --remote="${PROJECT_REF}" \
