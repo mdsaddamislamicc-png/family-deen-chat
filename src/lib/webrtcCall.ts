@@ -204,6 +204,204 @@ export function buildIceCandidateKey(cand: RTCIceCandidateInit): string {
   return `${cand.candidate || ''}|${cand.sdpMid || ''}|${cand.sdpMLineIndex ?? ''}`;
 }
 
+export const CALL_STALE_SIGNAL_WINDOW_MS = 60_000;
+
+export function buildSdpSignature(
+  sdp: RTCSessionDescriptionInit | null | undefined
+): string {
+  if (!sdp?.sdp) return '';
+  return `${sdp.type || ''}:${sdp.sdp}`;
+}
+
+export function createCallSignalId(
+  callId: string,
+  kind: 'offer' | 'answer' | 'reneg-offer' | 'reneg-answer',
+  seq: number,
+  now = Date.now()
+): string {
+  return `${callId}:${kind}:${seq}:${now}`;
+}
+
+export function shouldIgnoreIncomingCallSignal(params: {
+  payloadCallId?: string | null;
+  activeCallId: string;
+  senderId?: string | null;
+  currentUserId?: string | null;
+  sentAt?: unknown;
+  sessionStartedAt: number;
+  staleWindowMs?: number;
+}): boolean {
+  if (!params.payloadCallId || params.payloadCallId !== params.activeCallId) {
+    return true;
+  }
+  if (
+    params.senderId &&
+    params.currentUserId &&
+    params.senderId === params.currentUserId
+  ) {
+    return true;
+  }
+  if (
+    typeof params.sentAt === 'number' &&
+    Number.isFinite(params.sentAt) &&
+    params.sentAt > 0
+  ) {
+    const windowMs = params.staleWindowMs ?? CALL_STALE_SIGNAL_WINDOW_MS;
+    if (params.sentAt < params.sessionStartedAt - windowMs) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export type IncomingOfferDecision =
+  | 'ignore'
+  | 'resend_cached_answer'
+  | 'apply'
+  | 'rollback_and_apply';
+
+/**
+ * Pure Perfect Negotiation + deduplication decision for initial / ICE-restart `offer` signals.
+ * In our signaling topology the caller (`outgoing`) owns initial & ICE-restart offers and NEVER
+ * applies an `offer` via `setRemoteDescription` (prevents self-echo / duplicate `offer` causing
+ * `ERROR_CONTENT: Failed to set SSL role for the transport` while in `have-local-offer`).
+ */
+export function decideInitialOfferAction(params: {
+  direction: 'outgoing' | 'incoming';
+  signalingState: RTCSignalingState;
+  isIceRestart: boolean;
+  offerId?: string | null;
+  sdpSignature: string;
+  seenOfferIds: ReadonlySet<string>;
+  lastAppliedOfferSdpStr: string;
+  hasCachedAnswer: boolean;
+  hasLocalDescription: boolean;
+  hasRemoteDescription: boolean;
+  applyingOffer: boolean;
+  makingOffer: boolean;
+}): IncomingOfferDecision {
+  if (params.direction === 'outgoing') {
+    return 'ignore';
+  }
+  if (params.signalingState === 'closed' || !params.sdpSignature) {
+    return 'ignore';
+  }
+  const seenById = Boolean(
+    params.offerId && params.seenOfferIds.has(params.offerId)
+  );
+  const seenBySdp = Boolean(
+    params.lastAppliedOfferSdpStr &&
+      params.lastAppliedOfferSdpStr === params.sdpSignature
+  );
+  if (seenById || seenBySdp) {
+    return params.hasCachedAnswer ? 'resend_cached_answer' : 'ignore';
+  }
+  if (
+    !params.isIceRestart &&
+    params.hasRemoteDescription &&
+    params.hasLocalDescription &&
+    params.signalingState === 'stable'
+  ) {
+    return params.hasCachedAnswer ? 'resend_cached_answer' : 'ignore';
+  }
+  if (params.applyingOffer) {
+    return 'ignore';
+  }
+  const isPolitePeer = params.direction === 'incoming';
+  const offerCollision =
+    params.makingOffer || params.signalingState !== 'stable';
+  if (offerCollision) {
+    return isPolitePeer ? 'rollback_and_apply' : 'ignore';
+  }
+  return 'apply';
+}
+
+export type RenegotiateOfferDecision =
+  | 'ignore'
+  | 'apply'
+  | 'rollback_and_apply';
+
+/**
+ * Pure Perfect Negotiation + deduplication decision for mid-call `renegotiate-offer` signals
+ * (e.g., screen-share or camera/track upgrades). Receiver (`incoming`) is polite and rolls back;
+ * caller (`outgoing`) is impolite and ignores colliding offers without terminating the call.
+ */
+export function decideRenegotiateOfferAction(params: {
+  direction: 'outgoing' | 'incoming';
+  signalingState: RTCSignalingState;
+  offerId?: string | null;
+  sdpSignature: string;
+  seenOfferIds: ReadonlySet<string>;
+  lastAppliedOfferSdpStr: string;
+  applyingOffer: boolean;
+  makingOffer: boolean;
+}): RenegotiateOfferDecision {
+  if (params.signalingState === 'closed' || !params.sdpSignature) {
+    return 'ignore';
+  }
+  if (params.offerId && params.seenOfferIds.has(params.offerId)) {
+    return 'ignore';
+  }
+  if (
+    params.lastAppliedOfferSdpStr &&
+    params.lastAppliedOfferSdpStr === params.sdpSignature
+  ) {
+    return 'ignore';
+  }
+  if (params.applyingOffer) {
+    return 'ignore';
+  }
+  const isPolitePeer = params.direction === 'incoming';
+  const offerCollision =
+    params.makingOffer || params.signalingState !== 'stable';
+  if (offerCollision) {
+    return isPolitePeer ? 'rollback_and_apply' : 'ignore';
+  }
+  return 'apply';
+}
+
+export function decideIncomingAnswerAction(params: {
+  signalingState: RTCSignalingState;
+  answerId?: string | null;
+  forOfferId?: string | null;
+  activeOfferId?: string | null;
+  sdpSignature: string;
+  seenAnswerIds: ReadonlySet<string>;
+}): 'apply' | 'ignore' {
+  if (params.signalingState !== 'have-local-offer' || !params.sdpSignature) {
+    return 'ignore';
+  }
+  if (params.answerId && params.seenAnswerIds.has(params.answerId)) {
+    return 'ignore';
+  }
+  if (params.seenAnswerIds.has(params.sdpSignature)) {
+    return 'ignore';
+  }
+  if (
+    params.forOfferId &&
+    params.activeOfferId &&
+    params.forOfferId !== params.activeOfferId
+  ) {
+    return 'ignore';
+  }
+  return 'apply';
+}
+
+export function isBenignSdpNegotiationRaceError(err: unknown): boolean {
+  if (!err) return false;
+  const name =
+    typeof err === 'object' && 'name' in err
+      ? String((err as { name?: unknown }).name || '')
+      : '';
+  const msg = err instanceof Error ? err.message : String(err);
+  if (name === 'InvalidStateError' || name === 'InvalidModificationError') {
+    return true;
+  }
+  return /failed to set ssl role|error_content|called in wrong state|cannot set remote (?:offer|answer) in state|order of m-lines|dtls role/i.test(
+    msg
+  );
+}
+
 export const AUDIO_CALL_CONSTRAINTS: MediaTrackConstraints = {
   echoCancellation: true,
   noiseSuppression: true,

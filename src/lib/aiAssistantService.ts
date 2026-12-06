@@ -13,7 +13,7 @@ import {
   buildBackendApiUrl,
   isNativeCapacitorPlatform,
 } from './capacitorBridge';
-import { supabase } from './supabase';
+import { supabase, SUPABASE_ANON_KEY, SUPABASE_URL } from './supabase';
 
 export type AiAssistantMode = 'deen' | 'general';
 
@@ -1070,6 +1070,352 @@ async function callSupabaseAiAssistantEdgeFunction(params: {
   }
 }
 
+const DEFAULT_SUPABASE_EDGE_BASE_URL =
+  'https://phwjkqscarbeykadtsyj.supabase.co';
+
+function buildSupabaseEdgeFunctionUrl(fnName: string): string {
+  const configured =
+    typeof SUPABASE_URL === 'string'
+      ? SUPABASE_URL.trim().replace(/\/+$/, '')
+      : '';
+  const base = /^https?:\/\/[a-z0-9.-]+/i.test(configured)
+    ? configured
+    : DEFAULT_SUPABASE_EDGE_BASE_URL;
+  return `${base}/functions/v1/${fnName}`;
+}
+
+function sanitizeEdgeErrorSnippet(raw: string): string {
+  return raw
+    .replace(/<[^>]+>/g, ' ')
+    .replace(/(?:AIza[0-9A-Za-z_-]{10,}|sb_(?:secret|publishable)_[0-9A-Za-z_-]+|eyJ[0-9A-Za-z_-]+\.[0-9A-Za-z_-]+\.[0-9A-Za-z_-]+)/g, '[redacted]')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 180);
+}
+
+function classifyDirectEdgeErrorPayload(params: {
+  status: number;
+  serverMsg: string;
+  fallbackReason: string;
+  errorCode: string;
+}): Extract<AiTransportAttemptResult, { ok: false }> {
+  const { status, serverMsg, fallbackReason, errorCode } = params;
+  const combinedMsg = serverMsg || '';
+
+  if (
+    fallbackReason === 'missing_api_key' ||
+    fallbackReason === 'invalid_api_key' ||
+    errorCode === 'api_key_invalid' ||
+    /GEMINI_API_KEY|api\s*key\s*not\s*valid|invalid\s*api\s*key/i.test(
+      combinedMsg
+    )
+  ) {
+    return {
+      ok: false,
+      kind: 'missing_key',
+      status: status || 503,
+      errorCode: errorCode || fallbackReason || 'missing_api_key',
+      error:
+        serverMsg ||
+        'GEMINI_API_KEY secret Supabase Edge Functions mein set ya valid nahi hai.',
+    };
+  }
+
+  if (status === 401) {
+    return {
+      ok: false,
+      kind: 'auth',
+      status: 401,
+      errorCode: errorCode || 'auth_401',
+      error: serverMsg || 'Session expired. Please sign in again.',
+    };
+  }
+
+  const isDeprecatedModelErr =
+    fallbackReason === 'model_deprecated' ||
+    errorCode === 'model_not_found' ||
+    isDeprecatedModelErrorMessage(combinedMsg);
+  if (isDeprecatedModelErr) {
+    return {
+      ok: false,
+      kind: 'http',
+      status: status || 502,
+      errorCode: errorCode || 'model_not_found',
+      error:
+        serverMsg ||
+        `Model unavailable (HTTP ${status || 502}). Retry with ${PREFERRED_GEMINI_MODEL}.`,
+    };
+  }
+
+  const isExplicitFunctionMissing =
+    /requested function was not found|function not found/i.test(combinedMsg) ||
+    (status === 404 && !fallbackReason && !errorCode);
+  if (isExplicitFunctionMissing) {
+    aiEdgeUnavailableUntilMs = Date.now() + AI_EDGE_NOT_FOUND_COOLDOWN_MS;
+    return {
+      ok: false,
+      kind: 'not_deployed',
+      status: 404,
+      errorCode: 'function_404',
+      error: 'Supabase Edge Function "ai-assistant" is not deployed yet (HTTP 404).',
+    };
+  }
+
+  if (status === 429 || fallbackReason === 'quota_exhausted') {
+    return {
+      ok: false,
+      kind: 'quota',
+      status: 429,
+      errorCode: 'quota_429',
+      error:
+        serverMsg ||
+        'Abhi free AI limit poori ho gayi hai, 30 second ruk kar dobara poochein.',
+    };
+  }
+
+  if (
+    status === 504 ||
+    fallbackReason === 'upstream_timeout' ||
+    errorCode === 'upstream_timeout'
+  ) {
+    return {
+      ok: false,
+      kind: 'network',
+      status: status || 504,
+      errorCode: errorCode || 'upstream_timeout',
+      error:
+        serverMsg ||
+        `AI Edge Function se jawab aane mein zyada waqt lag gaya (HTTP ${status || 504}).`,
+    };
+  }
+
+  return {
+    ok: false,
+    kind: 'http',
+    status,
+    errorCode: errorCode || (status ? `http_${status}` : 'http_error'),
+    error: serverMsg
+      ? /http\s*\d{3}/i.test(serverMsg) || !status
+        ? serverMsg
+        : `${serverMsg} (HTTP ${status})`
+      : `AI Edge Function returned HTTP ${status || 'error'}.`,
+  };
+}
+
+/**
+ * Direct HTTPS fallback for Native Android APK (`Capacitor.isNativePlatform()`).
+ * Calls `https://<project>.supabase.co/functions/v1/ai-assistant` directly with
+ * `apikey` + `Authorization: Bearer <user_or_anon_token>` whenever `supabase.functions.invoke`
+ * fails on Android WebView or network wrappers, preserving the real HTTP status/error message.
+ */
+async function callSupabaseAiAssistantDirectFetch(params: {
+  accessToken: string;
+  body: Record<string, unknown>;
+  timeoutMs: number;
+  signal?: AbortSignal;
+}): Promise<AiTransportAttemptResult> {
+  const endpoint = buildSupabaseEdgeFunctionUrl(AI_EDGE_FN_NAME);
+  const anonKey =
+    typeof SUPABASE_ANON_KEY === 'string' ? SUPABASE_ANON_KEY.trim() : '';
+  const userToken = (params.accessToken || '').trim();
+  const bearerToken = userToken || anonKey;
+
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+  };
+  if (anonKey) {
+    headers.apikey = anonKey;
+  }
+  if (bearerToken) {
+    headers.Authorization = `Bearer ${bearerToken}`;
+  }
+
+  const controller = new AbortController();
+  let timedOut = false;
+  const onExternalAbort = () => controller.abort();
+  params.signal?.addEventListener('abort', onExternalAbort, { once: true });
+  if (params.signal?.aborted) {
+    controller.abort();
+  }
+
+  const timer = globalThis.setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, params.timeoutMs);
+
+  try {
+    const resp = await fetch(endpoint, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(params.body),
+      signal: controller.signal,
+    });
+
+    const rawText = await resp.text().catch(() => '');
+    let parsed: (Partial<SendAiAssistantResult> & {
+      error?: string;
+      message?: string;
+      errorCode?: string;
+    }) | null = null;
+
+    if (rawText.trim().startsWith('{') || rawText.trim().startsWith('[')) {
+      try {
+        const candidate = JSON.parse(rawText);
+        if (candidate && typeof candidate === 'object') {
+          parsed = candidate as Partial<SendAiAssistantResult> & {
+            error?: string;
+            message?: string;
+            errorCode?: string;
+          };
+        }
+      } catch {
+        parsed = null;
+      }
+    }
+
+    if (!resp.ok) {
+      const serverMsg =
+        (typeof parsed?.error === 'string' && parsed.error.trim()) ||
+        (typeof parsed?.message === 'string' && parsed.message.trim()) ||
+        sanitizeEdgeErrorSnippet(rawText);
+      const fallbackReason =
+        typeof parsed?.fallbackReason === 'string'
+          ? parsed.fallbackReason.trim()
+          : '';
+      const errorCode =
+        typeof parsed?.errorCode === 'string' ? parsed.errorCode.trim() : '';
+      return classifyDirectEdgeErrorPayload({
+        status: resp.status,
+        serverMsg,
+        fallbackReason,
+        errorCode,
+      });
+    }
+
+    if (!parsed) {
+      return {
+        ok: false,
+        kind: 'http',
+        status: resp.status,
+        errorCode: `non_json_${resp.status}`,
+        error: `AI Edge Function returned non-JSON response (HTTP ${resp.status}).`,
+      };
+    }
+
+    if (
+      (parsed.error && !parsed.reply) ||
+      (typeof parsed.reply === 'string' &&
+        isDeprecatedModelErrorMessage(parsed.reply))
+    ) {
+      return classifyDirectEdgeErrorPayload({
+        status: resp.status,
+        serverMsg: parsed.error || parsed.reply || 'AI model unavailable.',
+        fallbackReason:
+          typeof parsed.fallbackReason === 'string'
+            ? parsed.fallbackReason
+            : '',
+        errorCode:
+          typeof parsed.errorCode === 'string' ? parsed.errorCode : '',
+      });
+    }
+
+    aiEdgeUnavailableUntilMs = 0;
+    return { ok: true, data: parsed };
+  } catch (err) {
+    if (params.signal?.aborted) {
+      throw err;
+    }
+    if (timedOut || isAbortError(err)) {
+      return {
+        ok: false,
+        kind: 'network',
+        errorCode: 'direct_fetch_timeout',
+        error: 'Direct AI server request timed out.',
+      };
+    }
+    const rawMsg = err instanceof Error ? err.message : '';
+    const snippet = sanitizeEdgeErrorSnippet(rawMsg);
+    return {
+      ok: false,
+      kind: 'network',
+      errorCode: 'direct_fetch_failed',
+      error: snippet && !isRawNetworkErrorMessage(snippet)
+        ? `Direct AI server connection failed: ${snippet}`
+        : 'Supabase Edge Function se direct connection nahi ban paaya (network, DNS, ya SSL error).',
+    };
+  } finally {
+    globalThis.clearTimeout(timer);
+    params.signal?.removeEventListener('abort', onExternalAbort);
+  }
+}
+
+async function directFetchEdgeWithModelHintFallback(params: {
+  accessToken: string;
+  body: Record<string, unknown>;
+  timeoutMs: number;
+  signal?: AbortSignal;
+}): Promise<AiTransportAttemptResult> {
+  const firstRes = await callSupabaseAiAssistantDirectFetch(params);
+  if (firstRes.ok || !isDeprecatedModelErrorMessage(firstRes.error)) {
+    return firstRes;
+  }
+  const suggestedModel =
+    extractSuggestedGeminiModel(firstRes.error) || PREFERRED_GEMINI_MODEL;
+  const currentHint =
+    typeof params.body.preferredModel === 'string'
+      ? params.body.preferredModel
+      : '';
+  const nextModelHint =
+    suggestedModel && suggestedModel !== currentHint
+      ? suggestedModel
+      : PREFERRED_GEMINI_MODEL;
+  return callSupabaseAiAssistantDirectFetch({
+    ...params,
+    body: {
+      ...params.body,
+      preferredModel: nextModelHint,
+      model: nextModelHint,
+    },
+  });
+}
+
+function pickMoreInformativeNativeFailure(
+  invokeRes: Extract<AiTransportAttemptResult, { ok: false }>,
+  directRes: Extract<AiTransportAttemptResult, { ok: false }>
+): Extract<AiTransportAttemptResult, { ok: false }> {
+  // Always prefer concrete HTTP response status/body from direct fetch over generic invoke fetch error
+  const invokeHasRealStatus =
+    typeof invokeRes.status === 'number' && invokeRes.status >= 400;
+  const directHasRealStatus =
+    typeof directRes.status === 'number' && directRes.status >= 400;
+
+  if (directHasRealStatus && !invokeHasRealStatus) {
+    return directRes;
+  }
+  if (invokeHasRealStatus && !directHasRealStatus) {
+    return invokeRes;
+  }
+  if (directHasRealStatus && invokeHasRealStatus) {
+    if (
+      directRes.errorCode &&
+      directRes.errorCode !== `http_${directRes.status}` &&
+      (!invokeRes.errorCode ||
+        invokeRes.errorCode === `http_${invokeRes.status}`)
+    ) {
+      return directRes;
+    }
+    return directRes;
+  }
+  if (
+    invokeRes.errorCode === 'edge_fetch_failed' &&
+    directRes.errorCode &&
+    directRes.errorCode !== 'direct_fetch_failed'
+  ) {
+    return directRes;
+  }
+  return directRes.error ? directRes : invokeRes;
+}
+
 async function invokeEdgeWithModelHintFallback(params: {
   accessToken: string;
   body: Record<string, unknown>;
@@ -1120,13 +1466,26 @@ async function dispatchAiAssistantPayload(params: {
   };
 
   if (isNative) {
-    // Native Android APK: call Supabase Edge Function directly first (zero localhost dependency)
-    const edgeRes = await invokeEdgeWithModelHintFallback({
+    // Native Android APK: try supabase.functions.invoke('ai-assistant') first (zero localhost dependency)
+    let edgeRes = await invokeEdgeWithModelHintFallback({
       ...enrichedParams,
       // Always try again if no hosted fallback is configured
       bypassCooldown: !hostedUrl,
     });
-    if (edgeRes.ok || edgeRes.kind === 'auth') {
+    if (edgeRes.ok) {
+      return edgeRes;
+    }
+
+    // Native Android APK direct HTTPS fallback whenever invoke() fails (skip duplicate hit on confirmed 429 quota)
+    if (!(edgeRes.kind === 'quota' && edgeRes.status === 429)) {
+      const directRes = await directFetchEdgeWithModelHintFallback(enrichedParams);
+      if (directRes.ok) {
+        return directRes;
+      }
+      edgeRes = pickMoreInformativeNativeFailure(edgeRes, directRes);
+    }
+
+    if (edgeRes.kind === 'auth') {
       return edgeRes;
     }
 
@@ -1233,11 +1592,15 @@ function buildFriendlyAiUnavailableError(
     return 'Android APK ke liye Supabase Edge Function "ai-assistant" abhi deploy nahi hui hai. Admin ko "supabase functions deploy ai-assistant --no-verify-jwt" run karna hoga.';
   }
   if (attempt.kind === 'network') {
-    if (attempt.errorCode === 'edge_fetch_failed') {
+    if (
+      attempt.errorCode === 'edge_fetch_failed' ||
+      attempt.errorCode === 'direct_fetch_failed'
+    ) {
       return 'Supabase Edge Function se connection nahi ban paaya (network, DNS, ya CORS block). Internet aur Supabase URL check karein.';
     }
     if (
       attempt.errorCode === 'client_timeout' ||
+      attempt.errorCode === 'direct_fetch_timeout' ||
       attempt.errorCode === 'upstream_timeout'
     ) {
       return 'AI server se jawab aane mein zyada waqt lag gaya. Kripya dubara koshish karein.';
@@ -1247,8 +1610,13 @@ function buildFriendlyAiUnavailableError(
   if (isDeprecatedModelErrorMessage(attempt.error)) {
     return `Live AI Edge Function mein purana model deployed hai. Admin ko updated "ai-assistant" function (${PREFERRED_GEMINI_MODEL}) redeploy karni hogi.`;
   }
-  return attempt.error && !isRawNetworkErrorMessage(attempt.error)
-    ? attempt.error
+  if (attempt.error && !isRawNetworkErrorMessage(attempt.error)) {
+    return attempt.status && !/http\s*\d{3}/i.test(attempt.error)
+      ? `${attempt.error} (HTTP ${attempt.status})`
+      : attempt.error;
+  }
+  return attempt.status
+    ? `AI service abhi uplabdh nahi hai (HTTP ${attempt.status}). Thodi der baad dubara koshish karein.`
     : 'AI service abhi uplabdh nahi hai. Thodi der baad dubara koshish karein.';
 }
 

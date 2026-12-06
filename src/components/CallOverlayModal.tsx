@@ -49,6 +49,7 @@ import {
   AudioDeviceOption,
   buildCameraTrackConstraints,
   buildIceCandidateKey,
+  buildSdpSignature,
   CALL_ANSWER_RETRY_MS,
   CALL_CONTROLS_AUTOHIDE_MS,
   CALL_HEARTBEAT_INTERVAL_MS,
@@ -65,6 +66,10 @@ import {
   CallsSignalingRow,
   CallsTableStatus,
   classifyCallsTableError,
+  createCallSignalId,
+  decideIncomingAnswerAction,
+  decideInitialOfferAction,
+  decideRenegotiateOfferAction,
   detectPreferredAudioDevices,
   formatCallDurationTimer,
   formatCompletedCallBubble,
@@ -73,12 +78,14 @@ import {
   FREE_STUN_ICE_SERVERS,
   IncomingCallInvitePayload,
   isAudioOutputSelectionSupported,
+  isBenignSdpNegotiationRaceError,
   isCallsSignalingColsMissing,
   isCallsTableMissing,
   markCallsSignalingColsMissing,
   reacquireActiveAudioTrack,
   requestScreenWakeLock,
   sendRealtimeBroadcastReliable,
+  shouldIgnoreIncomingCallSignal,
   startCallRingtone,
   stopMediaStream,
   VideoQualityMode,
@@ -298,6 +305,11 @@ export const CallOverlayModal: React.FC<CallOverlayModalProps> = ({
   const pendingLocalIceRef = useRef<RTCIceCandidateInit[]>([]);
   const pendingOutgoingReceiverIceRef = useRef<RTCIceCandidateInit[]>([]);
   const pendingIncomingOfferRef = useRef<RTCSessionDescriptionInit | null>(null);
+  const pendingIncomingOfferMetaRef = useRef<{
+    offerId?: string;
+    sentAt?: number;
+    isIceRestart?: boolean;
+  } | null>(null);
   const stopRingtoneRef = useRef<(() => void) | null>(null);
   const ringTimeoutRef = useRef<number | null>(null);
   const incomingRingTimeoutRef = useRef<number | null>(null);
@@ -310,6 +322,19 @@ export const CallOverlayModal: React.FC<CallOverlayModalProps> = ({
   const localIceAllForDbRef = useRef<RTCIceCandidateInit[]>([]);
   const seenRemoteIceKeysRef = useRef<Set<string>>(new Set());
   const seenLocalIceKeysRef = useRef<Set<string>>(new Set());
+  const seenOfferIdsRef = useRef<Set<string>>(new Set());
+  const seenAnswerIdsRef = useRef<Set<string>>(new Set());
+  const seenRenegotiateOfferIdsRef = useRef<Set<string>>(new Set());
+  const seenRenegotiateAnswerIdsRef = useRef<Set<string>>(new Set());
+  const callSessionStartedAtRef = useRef<number>(Date.now());
+  const signalSeqRef = useRef<number>(0);
+  const makingOfferRef = useRef<boolean>(false);
+  const ignoreOfferRef = useRef<boolean>(false);
+  const activeOfferIdRef = useRef<string>('');
+  const activeAnswerIdRef = useRef<string>('');
+  const activeAnswerForOfferIdRef = useRef<string>('');
+  const activeRenegotiateOfferIdRef = useRef<string>('');
+  const lastAppliedRenegotiateOfferSdpRef = useRef<string>('');
   const lastAnswerSdpRef = useRef<RTCSessionDescriptionInit | null>(null);
   const lastAppliedOfferSdpStrRef = useRef<string>('');
   const offerReceivedRef = useRef(false);
@@ -972,9 +997,21 @@ export const CallOverlayModal: React.FC<CallOverlayModalProps> = ({
     localIceAllForDbRef.current = [];
     seenRemoteIceKeysRef.current.clear();
     seenLocalIceKeysRef.current.clear();
+    seenOfferIdsRef.current.clear();
+    seenAnswerIdsRef.current.clear();
+    seenRenegotiateOfferIdsRef.current.clear();
+    seenRenegotiateAnswerIdsRef.current.clear();
     pendingIncomingOfferRef.current = null;
+    pendingIncomingOfferMetaRef.current = null;
     lastAnswerSdpRef.current = null;
     lastAppliedOfferSdpStrRef.current = '';
+    lastAppliedRenegotiateOfferSdpRef.current = '';
+    activeOfferIdRef.current = '';
+    activeAnswerIdRef.current = '';
+    activeAnswerForOfferIdRef.current = '';
+    activeRenegotiateOfferIdRef.current = '';
+    makingOfferRef.current = false;
+    ignoreOfferRef.current = false;
     offerReceivedRef.current = false;
     offerInFlightRef.current = false;
     prepareOfferPromiseRef.current = null;
@@ -1476,27 +1513,59 @@ export const CallOverlayModal: React.FC<CallOverlayModalProps> = ({
       }
 
       if (direction === 'outgoing') {
-        if (pc.signalingState !== 'stable') return;
+        if (
+          pc.signalingState !== 'stable' ||
+          makingOfferRef.current ||
+          applyingOfferRef.current
+        ) {
+          return;
+        }
+        makingOfferRef.current = true;
         try {
           ensureLocalTracksAdded(pc);
           const restartOffer = await pc.createOffer({ iceRestart: true });
+          if (closedRef.current || pcRef.current !== pc || pc.signalingState !== 'stable') {
+            return;
+          }
           await pc.setLocalDescription(restartOffer);
+          const sentAt = Date.now();
+          signalSeqRef.current += 1;
+          const restartOfferId = createCallSignalId(
+            callId,
+            'offer',
+            signalSeqRef.current,
+            sentAt
+          );
+          activeOfferIdRef.current = restartOfferId;
+          const restartOfferPayload: RTCSessionDescriptionInit = {
+            type: restartOffer.type,
+            sdp: restartOffer.sdp,
+          };
+          lastOfferSdpRef.current = restartOfferPayload;
+          lastOfferSentAtRef.current = sentAt;
+          answerReceivedRef.current = false;
           await sendRoomSignal('offer', {
+            type: 'offer',
+            offerId: restartOfferId,
+            sentAt,
             senderId: currentUserRef.current.id,
-            sdp: restartOffer,
+            sdp: restartOfferPayload,
             iceRestart: true,
           });
         } catch {
           // ignore transient renegotiation errors
+        } finally {
+          makingOfferRef.current = false;
         }
       } else {
         await sendRoomSignal('ice-restart-request', {
           senderId: currentUserRef.current.id,
+          sentAt: Date.now(),
           reason,
         });
       }
     },
-    [direction, ensureLocalTracksAdded, sendRoomSignal]
+    [callId, direction, ensureLocalTracksAdded, sendRoomSignal]
   );
 
   const createConfiguredPeerConnection = useCallback(() => {
@@ -1591,6 +1660,7 @@ export const CallOverlayModal: React.FC<CallOverlayModalProps> = ({
         }
         void sendRoomSignal('ice-candidate', {
           senderId: currentUserRef.current.id,
+          sentAt: Date.now(),
           candidate: candJson,
         });
       }
@@ -2387,6 +2457,36 @@ export const CallOverlayModal: React.FC<CallOverlayModalProps> = ({
     closedRef.current = false;
     roomSubscribedRef.current = false;
     outgoingInboxSubscribedRef.current = false;
+    callSessionStartedAtRef.current = Date.now();
+    signalSeqRef.current = 0;
+    makingOfferRef.current = false;
+    ignoreOfferRef.current = false;
+    applyingOfferRef.current = false;
+    offerInFlightRef.current = false;
+    prepareOfferPromiseRef.current = null;
+    offerReceivedRef.current = false;
+    answerReceivedRef.current = false;
+    activeOfferIdRef.current = '';
+    activeAnswerIdRef.current = '';
+    activeAnswerForOfferIdRef.current = '';
+    activeRenegotiateOfferIdRef.current = '';
+    lastOfferSdpRef.current = null;
+    lastAnswerSdpRef.current = null;
+    lastAppliedOfferSdpStrRef.current = '';
+    lastAppliedRenegotiateOfferSdpRef.current = '';
+    lastOfferSentAtRef.current = 0;
+    pendingIncomingOfferRef.current = null;
+    pendingIncomingOfferMetaRef.current = null;
+    pendingIceRef.current = [];
+    pendingLocalIceRef.current = [];
+    pendingOutgoingReceiverIceRef.current = [];
+    localIceAllForDbRef.current = [];
+    seenRemoteIceKeysRef.current.clear();
+    seenLocalIceKeysRef.current.clear();
+    seenOfferIdsRef.current.clear();
+    seenAnswerIdsRef.current.clear();
+    seenRenegotiateOfferIdsRef.current.clear();
+    seenRenegotiateAnswerIdsRef.current.clear();
     setRoomSubscribed(false);
 
     const roomChannel = supabase.channel(`call-room:${callId}`, {
@@ -2488,17 +2588,41 @@ export const CallOverlayModal: React.FC<CallOverlayModalProps> = ({
 
       const task = (async () => {
         offerInFlightRef.current = true;
+        makingOfferRef.current = true;
         try {
           await ensureCallerStreamReady();
           if (closedRef.current) return null;
 
           const pc = createConfiguredPeerConnection();
           ensureLocalTracksAdded(pc);
+          if (pc.signalingState !== 'stable') {
+            if (pc.localDescription?.type === 'offer' && pc.localDescription.sdp) {
+              const existingOffer: RTCSessionDescriptionInit = {
+                type: pc.localDescription.type,
+                sdp: pc.localDescription.sdp,
+              };
+              lastOfferSdpRef.current = existingOffer;
+              return existingOffer;
+            }
+            return lastOfferSdpRef.current;
+          }
           const offer = await pc.createOffer({
             offerToReceiveAudio: true,
             offerToReceiveVideo: callType === 'video',
           });
+          if (closedRef.current || pc.signalingState !== 'stable') {
+            return lastOfferSdpRef.current;
+          }
           await pc.setLocalDescription(offer);
+          const sentAt = Date.now();
+          signalSeqRef.current += 1;
+          const offerId = createCallSignalId(
+            callId,
+            'offer',
+            signalSeqRef.current,
+            sentAt
+          );
+          activeOfferIdRef.current = offerId;
           const offerPayload: RTCSessionDescriptionInit = {
             type: offer.type,
             sdp: offer.sdp,
@@ -2514,9 +2638,11 @@ export const CallOverlayModal: React.FC<CallOverlayModalProps> = ({
             !pc.remoteDescription &&
             Date.now() - lastOfferSentAtRef.current >= 700
           ) {
-            lastOfferSentAtRef.current = Date.now();
+            lastOfferSentAtRef.current = sentAt;
             void sendRoomSignal('offer', {
               type: 'offer',
+              offerId,
+              sentAt,
               senderId: currentUserRef.current.id,
               sdp: offerPayload,
             });
@@ -2525,6 +2651,7 @@ export const CallOverlayModal: React.FC<CallOverlayModalProps> = ({
               for (const cand of queued) {
                 void sendRoomSignal('ice-candidate', {
                   senderId: currentUserRef.current.id,
+                  sentAt: Date.now(),
                   candidate: cand,
                 });
               }
@@ -2539,6 +2666,7 @@ export const CallOverlayModal: React.FC<CallOverlayModalProps> = ({
           );
           return null;
         } finally {
+          makingOfferRef.current = false;
           offerInFlightRef.current = false;
           prepareOfferPromiseRef.current = null;
         }
@@ -2566,11 +2694,22 @@ export const CallOverlayModal: React.FC<CallOverlayModalProps> = ({
         return;
       }
       lastOfferSentAtRef.current = now;
+      if (!activeOfferIdRef.current) {
+        signalSeqRef.current += 1;
+        activeOfferIdRef.current = createCallSignalId(
+          callId,
+          'offer',
+          signalSeqRef.current,
+          now
+        );
+      }
       void persistCallTablePatch({ offer_sdp: offer });
       await sendRoomSignal(
         'offer',
         {
           type: 'offer',
+          offerId: activeOfferIdRef.current,
+          sentAt: now,
           senderId: currentUserRef.current.id,
           sdp: offer,
         },
@@ -2582,6 +2721,7 @@ export const CallOverlayModal: React.FC<CallOverlayModalProps> = ({
         for (const cand of queued) {
           void sendRoomSignal('ice-candidate', {
             senderId: currentUserRef.current.id,
+            sentAt: Date.now(),
             candidate: cand,
           });
         }
@@ -2630,15 +2770,28 @@ export const CallOverlayModal: React.FC<CallOverlayModalProps> = ({
           type: ans.type,
           sdp: ans.sdp,
         };
+        const sentAt = Date.now();
+        if (!activeAnswerIdRef.current) {
+          signalSeqRef.current += 1;
+          activeAnswerIdRef.current = createCallSignalId(
+            callId,
+            'answer',
+            signalSeqRef.current,
+            sentAt
+          );
+        }
         void sendRoomSignal(
           'accept',
-          { receiverId: currentUserRef.current.id },
+          { receiverId: currentUserRef.current.id, sentAt },
           { mirrorToPeerInbox: true }
         );
         void sendRoomSignal(
           'answer',
           {
             type: 'answer',
+            answerId: activeAnswerIdRef.current,
+            forOfferId: activeAnswerForOfferIdRef.current || undefined,
+            sentAt,
             senderId: currentUserRef.current.id,
             sdp: ansPayload,
           },
@@ -2649,6 +2802,7 @@ export const CallOverlayModal: React.FC<CallOverlayModalProps> = ({
           for (const cand of batch) {
             void sendRoomSignal('ice-candidate', {
               senderId: currentUserRef.current.id,
+              sentAt: Date.now(),
               candidate: cand,
             });
           }
@@ -2658,63 +2812,166 @@ export const CallOverlayModal: React.FC<CallOverlayModalProps> = ({
 
     const applyIncomingOfferAndSendAnswer = async (
       offerSdp: RTCSessionDescriptionInit,
-      isIceRestart = false
+      isIceRestart = false,
+      offerMeta?: { offerId?: string; sentAt?: number }
     ) => {
-      if (applyingOfferRef.current || closedRef.current) return;
-      const sdpSignature = `${offerSdp.type || 'offer'}:${offerSdp.sdp || ''}`;
-      if (
-        !isIceRestart &&
-        lastAppliedOfferSdpStrRef.current === sdpSignature &&
-        lastAnswerSdpRef.current
-      ) {
-        // Already applied this exact offer — just re-emit answer in case caller missed it
-        await sendRoomSignal(
-          'answer',
-          {
-            type: 'answer',
-            senderId: currentUserRef.current.id,
-            sdp: lastAnswerSdpRef.current,
-          },
-          { preferHttpAlso: true, mirrorToPeerInbox: true }
-        );
+      // Caller NEVER applies an incoming initial/ICE-restart `offer` (prevents SSL role collision from self-echo/duplicate retry)
+      if (direction === 'outgoing' || closedRef.current) return;
+
+      const sdpSignature = buildSdpSignature(offerSdp);
+      if (!sdpSignature) return;
+      const incomingOfferId =
+        typeof offerMeta?.offerId === 'string' && offerMeta.offerId.trim()
+          ? offerMeta.offerId.trim()
+          : undefined;
+
+      const existingPc = pcRef.current;
+      const preDecision = decideInitialOfferAction({
+        direction,
+        signalingState: existingPc ? existingPc.signalingState : 'stable',
+        isIceRestart,
+        offerId: incomingOfferId,
+        sdpSignature,
+        seenOfferIds: seenOfferIdsRef.current,
+        lastAppliedOfferSdpStr: lastAppliedOfferSdpStrRef.current,
+        hasCachedAnswer: Boolean(
+          lastAnswerSdpRef.current ||
+            (existingPc?.localDescription?.type === 'answer' &&
+              existingPc.localDescription.sdp)
+        ),
+        hasLocalDescription: Boolean(existingPc?.localDescription),
+        hasRemoteDescription: Boolean(existingPc?.remoteDescription),
+        applyingOffer: applyingOfferRef.current,
+        makingOffer: makingOfferRef.current,
+      });
+
+      if (preDecision === 'ignore') {
+        ignoreOfferRef.current = true;
         return;
       }
 
+      if (preDecision === 'resend_cached_answer') {
+        const cachedAns: RTCSessionDescriptionInit | null =
+          lastAnswerSdpRef.current ||
+          (existingPc?.localDescription?.type === 'answer' &&
+          existingPc.localDescription.sdp
+            ? {
+                type: existingPc.localDescription.type,
+                sdp: existingPc.localDescription.sdp,
+              }
+            : null);
+        if (cachedAns) {
+          lastAnswerSdpRef.current = cachedAns;
+          const sentAt = Date.now();
+          if (!activeAnswerIdRef.current) {
+            signalSeqRef.current += 1;
+            activeAnswerIdRef.current = createCallSignalId(
+              callId,
+              'answer',
+              signalSeqRef.current,
+              sentAt
+            );
+          }
+          await sendRoomSignal(
+            'answer',
+            {
+              type: 'answer',
+              answerId: activeAnswerIdRef.current,
+              forOfferId:
+                incomingOfferId || activeAnswerForOfferIdRef.current || undefined,
+              sentAt,
+              senderId: currentUserRef.current.id,
+              sdp: cachedAns,
+            },
+            { preferHttpAlso: true, mirrorToPeerInbox: true }
+          );
+          startReceiverAnswerRetryLoop();
+        }
+        return;
+      }
+
+      ignoreOfferRef.current = false;
       applyingOfferRef.current = true;
       try {
         const pc = createConfiguredPeerConnection();
         ensureLocalTracksAdded(pc);
 
-        if (
-          !isIceRestart &&
-          pc.remoteDescription &&
-          pc.signalingState === 'stable' &&
-          pc.localDescription
-        ) {
-          const existingAns: RTCSessionDescriptionInit = {
-            type: pc.localDescription.type,
-            sdp: pc.localDescription.sdp,
-          };
-          lastAnswerSdpRef.current = existingAns;
-          void persistCallTablePatch({
-            status: 'accepted',
-            answer_sdp: existingAns,
-          });
-          await sendRoomSignal(
-            'answer',
-            {
-              type: 'answer',
-              senderId: currentUserRef.current.id,
-              sdp: existingAns,
-            },
-            { preferHttpAlso: true, mirrorToPeerInbox: true }
-          );
-          startReceiverAnswerRetryLoop();
+        const decision = decideInitialOfferAction({
+          direction,
+          signalingState: pc.signalingState,
+          isIceRestart,
+          offerId: incomingOfferId,
+          sdpSignature,
+          seenOfferIds: seenOfferIdsRef.current,
+          lastAppliedOfferSdpStr: lastAppliedOfferSdpStrRef.current,
+          hasCachedAnswer: Boolean(
+            lastAnswerSdpRef.current ||
+              (pc.localDescription?.type === 'answer' && pc.localDescription.sdp)
+          ),
+          hasLocalDescription: Boolean(pc.localDescription),
+          hasRemoteDescription: Boolean(pc.remoteDescription),
+          applyingOffer: false,
+          makingOffer: makingOfferRef.current,
+        });
+
+        if (decision === 'ignore') {
+          ignoreOfferRef.current = true;
           return;
+        }
+        if (decision === 'resend_cached_answer') {
+          const existingAns: RTCSessionDescriptionInit | null =
+            lastAnswerSdpRef.current ||
+            (pc.localDescription
+              ? {
+                  type: pc.localDescription.type,
+                  sdp: pc.localDescription.sdp,
+                }
+              : null);
+          if (existingAns) {
+            lastAnswerSdpRef.current = existingAns;
+            const sentAt = Date.now();
+            if (!activeAnswerIdRef.current) {
+              signalSeqRef.current += 1;
+              activeAnswerIdRef.current = createCallSignalId(
+                callId,
+                'answer',
+                signalSeqRef.current,
+                sentAt
+              );
+            }
+            void persistCallTablePatch({
+              status: 'accepted',
+              answer_sdp: existingAns,
+            });
+            await sendRoomSignal(
+              'answer',
+              {
+                type: 'answer',
+                answerId: activeAnswerIdRef.current,
+                forOfferId:
+                  incomingOfferId ||
+                  activeAnswerForOfferIdRef.current ||
+                  undefined,
+                sentAt,
+                senderId: currentUserRef.current.id,
+                sdp: existingAns,
+              },
+              { preferHttpAlso: true, mirrorToPeerInbox: true }
+            );
+            startReceiverAnswerRetryLoop();
+          }
+          return;
+        }
+
+        if (decision === 'rollback_and_apply') {
+          await pc.setLocalDescription({ type: 'rollback' });
         }
 
         await pc.setRemoteDescription(new RTCSessionDescription(offerSdp));
         lastAppliedOfferSdpStrRef.current = sdpSignature;
+        if (incomingOfferId) {
+          seenOfferIdsRef.current.add(incomingOfferId);
+        }
         await flushPendingIceCandidates(pc);
         const answer = await pc.createAnswer();
         await pc.setLocalDescription(answer);
@@ -2722,6 +2979,16 @@ export const CallOverlayModal: React.FC<CallOverlayModalProps> = ({
           type: answer.type,
           sdp: answer.sdp,
         };
+        const sentAt = Date.now();
+        signalSeqRef.current += 1;
+        const answerId = createCallSignalId(
+          callId,
+          'answer',
+          signalSeqRef.current,
+          sentAt
+        );
+        activeAnswerIdRef.current = answerId;
+        activeAnswerForOfferIdRef.current = incomingOfferId || '';
         lastAnswerSdpRef.current = answerPayload;
         void persistCallTablePatch({
           status: 'accepted',
@@ -2731,6 +2998,9 @@ export const CallOverlayModal: React.FC<CallOverlayModalProps> = ({
           'answer',
           {
             type: 'answer',
+            answerId,
+            forOfferId: incomingOfferId,
+            sentAt,
             senderId: currentUserRef.current.id,
             sdp: answerPayload,
           },
@@ -2756,18 +3026,47 @@ export const CallOverlayModal: React.FC<CallOverlayModalProps> = ({
 
     const handleIncomingOfferSignal = async (
       offerSdp: RTCSessionDescriptionInit,
-      isIceRestart = false
+      isIceRestart = false,
+      offerMeta?: { offerId?: string; sentAt?: number; senderId?: string }
     ) => {
       if (!offerSdp?.sdp || closedRef.current) return;
+      // Caller owns initial & ICE-restart offers; strictly ignore any echoed/duplicate `offer` on outgoing peer
+      if (direction === 'outgoing') return;
+      if (
+        offerMeta?.senderId &&
+        offerMeta.senderId === currentUserRef.current.id
+      ) {
+        return;
+      }
+      if (
+        offerMeta?.offerId &&
+        seenOfferIdsRef.current.has(offerMeta.offerId) &&
+        !lastAnswerSdpRef.current &&
+        phaseRef.current === 'incoming_ringing'
+      ) {
+        return;
+      }
       if (direction === 'incoming' && phaseRef.current === 'incoming_ringing') {
         pendingIncomingOfferRef.current = offerSdp;
+        pendingIncomingOfferMetaRef.current = {
+          offerId: offerMeta?.offerId,
+          sentAt: offerMeta?.sentAt,
+          isIceRestart,
+        };
         return;
       }
       offerReceivedRef.current = true;
       stopReceiverReadyRetry();
       try {
-        await applyIncomingOfferAndSendAnswer(offerSdp, isIceRestart);
+        await applyIncomingOfferAndSendAnswer(offerSdp, isIceRestart, offerMeta);
       } catch (err) {
+        // Ignore benign duplicate/glare/SSL-role races without dropping an active or connecting call at 00:00
+        if (isBenignSdpNegotiationRaceError(err)) {
+          if (lastAnswerSdpRef.current && !closedRef.current) {
+            startReceiverAnswerRetryLoop();
+          }
+          return;
+        }
         finalizeAndClose(
           err instanceof Error
             ? `Call negotiation failed (${err.message}).`
@@ -2777,11 +3076,26 @@ export const CallOverlayModal: React.FC<CallOverlayModalProps> = ({
     };
 
     const handleIncomingAnswerSignal = async (
-      answerSdp: RTCSessionDescriptionInit
+      answerSdp: RTCSessionDescriptionInit,
+      answerMeta?: {
+        answerId?: string;
+        forOfferId?: string;
+        sentAt?: number;
+        senderId?: string;
+      }
     ) => {
       if (!answerSdp?.sdp || closedRef.current || direction !== 'outgoing') {
         return;
       }
+      if (
+        answerMeta?.senderId &&
+        answerMeta.senderId === currentUserRef.current.id
+      ) {
+        return;
+      }
+      const sdpSignature = buildSdpSignature(answerSdp);
+      if (!sdpSignature) return;
+
       // Always stop outgoing ringing immediately on receiving an answer (even if `accept` packet dropped!)
       stopOutgoingRingTimers();
       stopOfferRetry();
@@ -2794,16 +3108,33 @@ export const CallOverlayModal: React.FC<CallOverlayModalProps> = ({
       }
       const pc = pcRef.current;
       if (!pc || closedRef.current) return;
-      if (pc.signalingState !== 'have-local-offer') {
+
+      const decision = decideIncomingAnswerAction({
+        signalingState: pc.signalingState,
+        answerId: answerMeta?.answerId,
+        forOfferId: answerMeta?.forOfferId,
+        activeOfferId: activeOfferIdRef.current || undefined,
+        sdpSignature,
+        seenAnswerIds: seenAnswerIdsRef.current,
+      });
+      if (decision === 'ignore') {
         return;
       }
+
       try {
         answerReceivedRef.current = true;
         pendingLocalIceRef.current = [];
+        seenAnswerIdsRef.current.add(sdpSignature);
+        if (answerMeta?.answerId) {
+          seenAnswerIdsRef.current.add(answerMeta.answerId);
+        }
         await pc.setRemoteDescription(new RTCSessionDescription(answerSdp));
         await flushPendingIceCandidates(pc);
       } catch {
-        // ignore duplicate answer
+        // ignore duplicate or superseded answer
+        if (pc.signalingState === 'have-local-offer') {
+          answerReceivedRef.current = false;
+        }
       }
     };
 
@@ -2869,7 +3200,22 @@ export const CallOverlayModal: React.FC<CallOverlayModalProps> = ({
     // Listen to redundant signals relayed via permanent `call-inbox:${uid}` channel in App.tsx
     const handleInboxRelayEvent = (ev: Event) => {
       const detail = (ev as CustomEvent<Record<string, unknown>>).detail;
-      if (!detail || detail.callId !== callId || closedRef.current) return;
+      if (
+        !detail ||
+        closedRef.current ||
+        shouldIgnoreIncomingCallSignal({
+          payloadCallId:
+            typeof detail.callId === 'string' ? detail.callId : undefined,
+          activeCallId: callId,
+          senderId:
+            typeof detail.senderId === 'string' ? detail.senderId : undefined,
+          currentUserId: currentUserRef.current.id,
+          sentAt: detail.sentAt,
+          sessionStartedAt: callSessionStartedAtRef.current,
+        })
+      ) {
+        return;
+      }
       const signalEvent = String(detail.signalEvent || '');
       if (signalEvent === 'accept') {
         handleCallerReceivedAcceptOrReady(true);
@@ -2878,10 +3224,32 @@ export const CallOverlayModal: React.FC<CallOverlayModalProps> = ({
       } else if (signalEvent === 'offer' && detail.sdp) {
         void handleIncomingOfferSignal(
           detail.sdp as RTCSessionDescriptionInit,
-          Boolean(detail.iceRestart)
+          Boolean(detail.iceRestart),
+          {
+            offerId:
+              typeof detail.offerId === 'string' ? detail.offerId : undefined,
+            sentAt:
+              typeof detail.sentAt === 'number' ? detail.sentAt : undefined,
+            senderId:
+              typeof detail.senderId === 'string' ? detail.senderId : undefined,
+          }
         );
       } else if (signalEvent === 'answer' && detail.sdp) {
-        void handleIncomingAnswerSignal(detail.sdp as RTCSessionDescriptionInit);
+        void handleIncomingAnswerSignal(
+          detail.sdp as RTCSessionDescriptionInit,
+          {
+            answerId:
+              typeof detail.answerId === 'string' ? detail.answerId : undefined,
+            forOfferId:
+              typeof detail.forOfferId === 'string'
+                ? detail.forOfferId
+                : undefined,
+            sentAt:
+              typeof detail.sentAt === 'number' ? detail.sentAt : undefined,
+            senderId:
+              typeof detail.senderId === 'string' ? detail.senderId : undefined,
+          }
+        );
       } else if (signalEvent === 'reject') {
         handleRemoteRejectSignal({
           reason: typeof detail.reason === 'string' ? detail.reason : undefined,
@@ -2919,54 +3287,163 @@ export const CallOverlayModal: React.FC<CallOverlayModalProps> = ({
 
     roomChannel
       .on('broadcast', { event: 'accept' }, ({ payload }) => {
-        const data = payload as { callId?: string; receiverId?: string } | null;
-        if (!data || data.callId !== callId || closedRef.current) return;
+        const data = payload as {
+          callId?: string;
+          receiverId?: string;
+          senderId?: string;
+          sentAt?: number;
+        } | null;
+        if (
+          !data ||
+          closedRef.current ||
+          shouldIgnoreIncomingCallSignal({
+            payloadCallId: data.callId,
+            activeCallId: callId,
+            senderId: data.senderId || data.receiverId,
+            currentUserId: currentUserRef.current.id,
+            sentAt: data.sentAt,
+            sessionStartedAt: callSessionStartedAtRef.current,
+          })
+        ) {
+          return;
+        }
         handleCallerReceivedAcceptOrReady(true);
       })
       .on('broadcast', { event: 'receiver_ready' }, ({ payload }) => {
-        const data = payload as { callId?: string } | null;
-        if (!data || data.callId !== callId || closedRef.current) return;
+        const data = payload as {
+          callId?: string;
+          receiverId?: string;
+          senderId?: string;
+          sentAt?: number;
+        } | null;
+        if (
+          !data ||
+          closedRef.current ||
+          shouldIgnoreIncomingCallSignal({
+            payloadCallId: data.callId,
+            activeCallId: callId,
+            senderId: data.senderId || data.receiverId,
+            currentUserId: currentUserRef.current.id,
+            sentAt: data.sentAt,
+            sessionStartedAt: callSessionStartedAtRef.current,
+          })
+        ) {
+          return;
+        }
         handleCallerReceivedAcceptOrReady(false);
       })
       .on('broadcast', { event: 'offer' }, async ({ payload }) => {
         const data = payload as {
           callId?: string;
+          senderId?: string;
+          offerId?: string;
+          sentAt?: number;
           sdp?: RTCSessionDescriptionInit;
           iceRestart?: boolean;
         } | null;
-        if (!data || data.callId !== callId || !data.sdp || closedRef.current) {
+        if (
+          !data ||
+          !data.sdp ||
+          closedRef.current ||
+          direction === 'outgoing' ||
+          shouldIgnoreIncomingCallSignal({
+            payloadCallId: data.callId,
+            activeCallId: callId,
+            senderId: data.senderId,
+            currentUserId: currentUserRef.current.id,
+            sentAt: data.sentAt,
+            sessionStartedAt: callSessionStartedAtRef.current,
+          })
+        ) {
           return;
         }
-        await handleIncomingOfferSignal(data.sdp, Boolean(data.iceRestart));
+        await handleIncomingOfferSignal(data.sdp, Boolean(data.iceRestart), {
+          offerId: data.offerId,
+          sentAt: data.sentAt,
+          senderId: data.senderId,
+        });
       })
       .on('broadcast', { event: 'answer' }, async ({ payload }) => {
         const data = payload as {
           callId?: string;
+          senderId?: string;
+          answerId?: string;
+          forOfferId?: string;
+          sentAt?: number;
           sdp?: RTCSessionDescriptionInit;
         } | null;
-        if (!data || data.callId !== callId || !data.sdp || closedRef.current) {
+        if (
+          !data ||
+          !data.sdp ||
+          closedRef.current ||
+          direction !== 'outgoing' ||
+          shouldIgnoreIncomingCallSignal({
+            payloadCallId: data.callId,
+            activeCallId: callId,
+            senderId: data.senderId,
+            currentUserId: currentUserRef.current.id,
+            sentAt: data.sentAt,
+            sessionStartedAt: callSessionStartedAtRef.current,
+          })
+        ) {
           return;
         }
-        await handleIncomingAnswerSignal(data.sdp);
+        await handleIncomingAnswerSignal(data.sdp, {
+          answerId: data.answerId,
+          forOfferId: data.forOfferId,
+          sentAt: data.sentAt,
+          senderId: data.senderId,
+        });
       })
       .on('broadcast', { event: 'ice-candidate' }, async ({ payload }) => {
         const data = payload as {
           callId?: string;
+          senderId?: string;
+          sentAt?: number;
           candidate?: RTCIceCandidateInit;
         } | null;
-        if (!data || data.callId !== callId || !data.candidate || closedRef.current) {
-          return;
-        }
-        await addRemoteIceCandidateDeduped(data.candidate);
-      })
-      .on('broadcast', { event: 'ice-restart-request' }, ({ payload }) => {
-        const data = payload as { callId?: string } | null;
         if (
           !data ||
-          data.callId !== callId ||
+          !data.candidate ||
+          closedRef.current ||
+          shouldIgnoreIncomingCallSignal({
+            payloadCallId: data.callId,
+            activeCallId: callId,
+            senderId: data.senderId,
+            currentUserId: currentUserRef.current.id,
+            sentAt: data.sentAt,
+            sessionStartedAt: callSessionStartedAtRef.current,
+          })
+        ) {
+          return;
+        }
+        try {
+          await addRemoteIceCandidateDeduped(data.candidate);
+        } catch {
+          if (!ignoreOfferRef.current) {
+            // Non-fatal candidate race
+          }
+        }
+      })
+      .on('broadcast', { event: 'ice-restart-request' }, ({ payload }) => {
+        const data = payload as {
+          callId?: string;
+          senderId?: string;
+          sentAt?: number;
+        } | null;
+        if (
+          !data ||
           direction !== 'outgoing' ||
           closedRef.current ||
-          !pcRef.current
+          !pcRef.current ||
+          shouldIgnoreIncomingCallSignal({
+            payloadCallId: data.callId,
+            activeCallId: callId,
+            senderId: data.senderId,
+            currentUserId: currentUserRef.current.id,
+            sentAt: data.sentAt,
+            sessionStartedAt: callSessionStartedAtRef.current,
+          })
         ) {
           return;
         }
@@ -3002,64 +3479,127 @@ export const CallOverlayModal: React.FC<CallOverlayModalProps> = ({
         const data = payload as {
           callId?: string;
           senderId?: string;
+          offerId?: string;
+          sentAt?: number;
           sdp?: RTCSessionDescriptionInit;
         } | null;
         if (
           !data ||
-          data.callId !== callId ||
           !data.sdp?.sdp ||
-          data.senderId === currentUserRef.current.id ||
-          closedRef.current
+          closedRef.current ||
+          shouldIgnoreIncomingCallSignal({
+            payloadCallId: data.callId,
+            activeCallId: callId,
+            senderId: data.senderId,
+            currentUserId: currentUserRef.current.id,
+            sentAt: data.sentAt,
+            sessionStartedAt: callSessionStartedAtRef.current,
+          })
         ) {
           return;
         }
         const pc = pcRef.current;
         if (!pc || pc.signalingState === 'closed') return;
+
+        const sdpSignature = buildSdpSignature(data.sdp);
+        const decision = decideRenegotiateOfferAction({
+          direction,
+          signalingState: pc.signalingState,
+          offerId: data.offerId,
+          sdpSignature,
+          seenOfferIds: seenRenegotiateOfferIdsRef.current,
+          lastAppliedOfferSdpStr: lastAppliedRenegotiateOfferSdpRef.current,
+          applyingOffer: applyingOfferRef.current,
+          makingOffer: makingOfferRef.current,
+        });
+        if (decision === 'ignore') {
+          ignoreOfferRef.current = true;
+          return;
+        }
+
+        ignoreOfferRef.current = false;
+        applyingOfferRef.current = true;
         try {
-          if (pc.signalingState !== 'stable') {
-            if (direction === 'incoming') {
-              await pc.setLocalDescription({ type: 'rollback' });
-            } else {
-              return;
-            }
+          if (decision === 'rollback_and_apply') {
+            await pc.setLocalDescription({ type: 'rollback' });
           }
           await pc.setRemoteDescription(new RTCSessionDescription(data.sdp));
+          lastAppliedRenegotiateOfferSdpRef.current = sdpSignature;
+          if (data.offerId) {
+            seenRenegotiateOfferIdsRef.current.add(data.offerId);
+          }
           const answer = await pc.createAnswer();
           await pc.setLocalDescription(answer);
+          const sentAt = Date.now();
+          signalSeqRef.current += 1;
+          const answerId = createCallSignalId(
+            callId,
+            'reneg-answer',
+            signalSeqRef.current,
+            sentAt
+          );
           await sendRoomSignal(
             'renegotiate-answer',
             {
+              answerId,
+              forOfferId: data.offerId,
+              sentAt,
               senderId: currentUserRef.current.id,
-              sdp: answer,
+              sdp: { type: answer.type, sdp: answer.sdp },
             },
             { preferHttpAlso: true }
           );
           await flushPendingIceCandidates(pc);
         } catch {
           // Ignore transient mid-call renegotiation race without disrupting audio
+        } finally {
+          applyingOfferRef.current = false;
         }
       })
       .on('broadcast', { event: 'renegotiate-answer' }, async ({ payload }) => {
         const data = payload as {
           callId?: string;
           senderId?: string;
+          answerId?: string;
+          forOfferId?: string;
+          sentAt?: number;
           sdp?: RTCSessionDescriptionInit;
         } | null;
         if (
           !data ||
-          data.callId !== callId ||
           !data.sdp?.sdp ||
-          data.senderId === currentUserRef.current.id ||
-          closedRef.current
+          closedRef.current ||
+          shouldIgnoreIncomingCallSignal({
+            payloadCallId: data.callId,
+            activeCallId: callId,
+            senderId: data.senderId,
+            currentUserId: currentUserRef.current.id,
+            sentAt: data.sentAt,
+            sessionStartedAt: callSessionStartedAtRef.current,
+          })
         ) {
           return;
         }
         const pc = pcRef.current;
-        if (!pc || pc.signalingState !== 'have-local-offer') return;
+        if (!pc) return;
+        const sdpSignature = buildSdpSignature(data.sdp);
+        const decision = decideIncomingAnswerAction({
+          signalingState: pc.signalingState,
+          answerId: data.answerId,
+          forOfferId: data.forOfferId,
+          activeOfferId: activeRenegotiateOfferIdRef.current || undefined,
+          sdpSignature,
+          seenAnswerIds: seenRenegotiateAnswerIdsRef.current,
+        });
+        if (decision === 'ignore') return;
         try {
           if (renegotiateRetryTimerRef.current !== null) {
             window.clearTimeout(renegotiateRetryTimerRef.current);
             renegotiateRetryTimerRef.current = null;
+          }
+          seenRenegotiateAnswerIdsRef.current.add(sdpSignature);
+          if (data.answerId) {
+            seenRenegotiateAnswerIdsRef.current.add(data.answerId);
           }
           await pc.setRemoteDescription(new RTCSessionDescription(data.sdp));
           await flushPendingIceCandidates(pc);
@@ -3195,10 +3735,23 @@ export const CallOverlayModal: React.FC<CallOverlayModalProps> = ({
               );
             }
             if (lastAnswerSdpRef.current && !hasMediaConnectedRef.current) {
+              const sentAt = Date.now();
+              if (!activeAnswerIdRef.current) {
+                signalSeqRef.current += 1;
+                activeAnswerIdRef.current = createCallSignalId(
+                  callId,
+                  'answer',
+                  signalSeqRef.current,
+                  sentAt
+                );
+              }
               void sendRoomSignal(
                 'answer',
                 {
                   type: 'answer',
+                  answerId: activeAnswerIdRef.current,
+                  forOfferId: activeAnswerForOfferIdRef.current || undefined,
+                  sentAt,
                   senderId: currentUserRef.current.id,
                   sdp: lastAnswerSdpRef.current,
                 },
@@ -3476,67 +4029,141 @@ export const CallOverlayModal: React.FC<CallOverlayModalProps> = ({
       // If caller's offer already arrived while ringing, apply immediately, send answer, AND retry until media connects!
       if (pendingIncomingOfferRef.current) {
         const bufferedOffer = pendingIncomingOfferRef.current;
+        const bufferedMeta = pendingIncomingOfferMetaRef.current;
         pendingIncomingOfferRef.current = null;
+        pendingIncomingOfferMetaRef.current = null;
         offerReceivedRef.current = true;
-        if (!applyingOfferRef.current) {
+
+        const sdpSignature = buildSdpSignature(bufferedOffer);
+        const bufferedOfferId =
+          typeof bufferedMeta?.offerId === 'string' && bufferedMeta.offerId.trim()
+            ? bufferedMeta.offerId.trim()
+            : undefined;
+
+        const decision = decideInitialOfferAction({
+          direction,
+          signalingState: pc.signalingState,
+          isIceRestart: Boolean(bufferedMeta?.isIceRestart),
+          offerId: bufferedOfferId,
+          sdpSignature,
+          seenOfferIds: seenOfferIdsRef.current,
+          lastAppliedOfferSdpStr: lastAppliedOfferSdpStrRef.current,
+          hasCachedAnswer: Boolean(
+            lastAnswerSdpRef.current ||
+              (pc.localDescription?.type === 'answer' && pc.localDescription.sdp)
+          ),
+          hasLocalDescription: Boolean(pc.localDescription),
+          hasRemoteDescription: Boolean(pc.remoteDescription),
+          applyingOffer: applyingOfferRef.current,
+          makingOffer: makingOfferRef.current,
+        });
+
+        if (decision !== 'ignore') {
           applyingOfferRef.current = true;
           try {
-            let finalAnswer: RTCSessionDescriptionInit;
-            if (
-              pc.remoteDescription &&
-              pc.signalingState === 'stable' &&
-              pc.localDescription
-            ) {
-              finalAnswer = {
-                type: pc.localDescription.type,
-                sdp: pc.localDescription.sdp,
-              };
+            let finalAnswer: RTCSessionDescriptionInit | null = null;
+            if (decision === 'resend_cached_answer') {
+              finalAnswer =
+                lastAnswerSdpRef.current ||
+                (pc.localDescription
+                  ? {
+                      type: pc.localDescription.type,
+                      sdp: pc.localDescription.sdp,
+                    }
+                  : null);
             } else {
-              await pc.setRemoteDescription(new RTCSessionDescription(bufferedOffer));
-              lastAppliedOfferSdpStrRef.current = `${bufferedOffer.type || 'offer'}:${bufferedOffer.sdp || ''}`;
-              await flushPendingIceCandidates(pc);
-              const answer = await pc.createAnswer();
-              await pc.setLocalDescription(answer);
-              finalAnswer = {
-                type: answer.type,
-                sdp: answer.sdp,
-              };
-            }
-            lastAnswerSdpRef.current = finalAnswer;
-            void persistCallTablePatch({
-              status: 'accepted',
-              answer_sdp: finalAnswer,
-            });
-            await sendRoomSignal(
-              'answer',
-              {
-                type: 'answer',
-                senderId: currentUserRef.current.id,
-                sdp: finalAnswer,
-              },
-              { preferHttpAlso: true, mirrorToPeerInbox: true }
-            );
-            stopAnswerRetry();
-            answerRetryIntervalRef.current = window.setInterval(() => {
-              if (closedRef.current || hasMediaConnectedRef.current) {
-                stopAnswerRetry();
-                return;
+              if (decision === 'rollback_and_apply') {
+                await pc.setLocalDescription({ type: 'rollback' });
               }
-              void sendRoomSignal(
-                'accept',
-                { receiverId: currentUserRef.current.id },
-                { mirrorToPeerInbox: true }
-              );
-              void sendRoomSignal(
+              if (pc.signalingState === 'stable') {
+                await pc.setRemoteDescription(
+                  new RTCSessionDescription(bufferedOffer)
+                );
+                lastAppliedOfferSdpStrRef.current = sdpSignature;
+                if (bufferedOfferId) {
+                  seenOfferIdsRef.current.add(bufferedOfferId);
+                }
+                await flushPendingIceCandidates(pc);
+                const answer = await pc.createAnswer();
+                await pc.setLocalDescription(answer);
+                finalAnswer = {
+                  type: answer.type,
+                  sdp: answer.sdp,
+                };
+                const createdAt = Date.now();
+                signalSeqRef.current += 1;
+                activeAnswerIdRef.current = createCallSignalId(
+                  callId,
+                  'answer',
+                  signalSeqRef.current,
+                  createdAt
+                );
+                activeAnswerForOfferIdRef.current = bufferedOfferId || '';
+              }
+            }
+
+            if (finalAnswer) {
+              const sentAt = Date.now();
+              if (!activeAnswerIdRef.current) {
+                signalSeqRef.current += 1;
+                activeAnswerIdRef.current = createCallSignalId(
+                  callId,
+                  'answer',
+                  signalSeqRef.current,
+                  sentAt
+                );
+              }
+              const stableAnswerId = activeAnswerIdRef.current;
+              const stableForOfferId =
+                bufferedOfferId || activeAnswerForOfferIdRef.current || undefined;
+              const answerToSend = finalAnswer;
+              lastAnswerSdpRef.current = answerToSend;
+              void persistCallTablePatch({
+                status: 'accepted',
+                answer_sdp: answerToSend,
+              });
+              await sendRoomSignal(
                 'answer',
                 {
                   type: 'answer',
+                  answerId: stableAnswerId,
+                  forOfferId: stableForOfferId,
+                  sentAt,
                   senderId: currentUserRef.current.id,
-                  sdp: finalAnswer,
+                  sdp: answerToSend,
                 },
                 { preferHttpAlso: true, mirrorToPeerInbox: true }
               );
-            }, CALL_ANSWER_RETRY_MS);
+              stopAnswerRetry();
+              answerRetryIntervalRef.current = window.setInterval(() => {
+                if (closedRef.current || hasMediaConnectedRef.current) {
+                  stopAnswerRetry();
+                  return;
+                }
+                const retryAt = Date.now();
+                void sendRoomSignal(
+                  'accept',
+                  { receiverId: currentUserRef.current.id, sentAt: retryAt },
+                  { mirrorToPeerInbox: true }
+                );
+                void sendRoomSignal(
+                  'answer',
+                  {
+                    type: 'answer',
+                    answerId: stableAnswerId,
+                    forOfferId: stableForOfferId,
+                    sentAt: retryAt,
+                    senderId: currentUserRef.current.id,
+                    sdp: answerToSend,
+                  },
+                  { preferHttpAlso: true, mirrorToPeerInbox: true }
+                );
+              }, CALL_ANSWER_RETRY_MS);
+            }
+          } catch (offerErr) {
+            if (!isBenignSdpNegotiationRaceError(offerErr)) {
+              throw offerErr;
+            }
           } finally {
             applyingOfferRef.current = false;
           }
@@ -3613,10 +4240,16 @@ export const CallOverlayModal: React.FC<CallOverlayModalProps> = ({
     }
     didAutoAcceptRef.current = true;
     const timer = window.setTimeout(() => {
+      const currentPc = pcRef.current;
+      const isSignalingStable =
+        !currentPc || currentPc.signalingState === 'stable';
       if (
         !closedRef.current &&
         phaseRef.current === 'incoming_ringing' &&
-        document.visibilityState === 'visible'
+        document.visibilityState === 'visible' &&
+        isSignalingStable &&
+        !makingOfferRef.current &&
+        !applyingOfferRef.current
       ) {
         void handleAcceptIncomingCallRef.current(true);
       } else {
@@ -4029,18 +4662,59 @@ export const CallOverlayModal: React.FC<CallOverlayModalProps> = ({
   const triggerMidCallRenegotiation = useCallback(
     async (pc: RTCPeerConnection) => {
       if (closedRef.current || pc.signalingState === 'closed') return;
-      if (pc.signalingState !== 'stable') {
-        await new Promise<void>((resolve) => window.setTimeout(resolve, 350));
+      for (let waitAttempt = 0; waitAttempt < 3; waitAttempt += 1) {
+        if (
+          pc.signalingState === 'stable' &&
+          !makingOfferRef.current &&
+          !applyingOfferRef.current
+        ) {
+          break;
+        }
+        await new Promise<void>((resolve) => window.setTimeout(resolve, 250));
+        if (closedRef.current || (pc.signalingState as RTCSignalingState) === 'closed') {
+          return;
+        }
       }
-      if (closedRef.current || pc.signalingState !== 'stable') return;
+      if (
+        closedRef.current ||
+        pcRef.current !== pc ||
+        pc.signalingState !== 'stable' ||
+        makingOfferRef.current ||
+        applyingOfferRef.current
+      ) {
+        return;
+      }
+      makingOfferRef.current = true;
       try {
         const offer = await pc.createOffer();
+        if (
+          closedRef.current ||
+          pcRef.current !== pc ||
+          pc.signalingState !== 'stable'
+        ) {
+          return;
+        }
         await pc.setLocalDescription(offer);
+        const sentAt = Date.now();
+        signalSeqRef.current += 1;
+        const renegOfferId = createCallSignalId(
+          callId,
+          'reneg-offer',
+          signalSeqRef.current,
+          sentAt
+        );
+        activeRenegotiateOfferIdRef.current = renegOfferId;
+        const offerPayload: RTCSessionDescriptionInit = {
+          type: offer.type,
+          sdp: offer.sdp,
+        };
         await sendRoomSignal(
           'renegotiate-offer',
           {
+            offerId: renegOfferId,
+            sentAt,
             senderId: currentUserRef.current.id,
-            sdp: offer,
+            sdp: offerPayload,
           },
           { preferHttpAlso: true }
         );
@@ -4054,13 +4728,19 @@ export const CallOverlayModal: React.FC<CallOverlayModalProps> = ({
             !closedRef.current &&
             activePc === pc &&
             activePc.signalingState === 'have-local-offer' &&
-            activePc.localDescription
+            activePc.localDescription &&
+            activeRenegotiateOfferIdRef.current === renegOfferId
           ) {
             void sendRoomSignal(
               'renegotiate-offer',
               {
+                offerId: renegOfferId,
+                sentAt: Date.now(),
                 senderId: currentUserRef.current.id,
-                sdp: activePc.localDescription,
+                sdp: {
+                  type: activePc.localDescription.type,
+                  sdp: activePc.localDescription.sdp,
+                },
               },
               { preferHttpAlso: true }
             );
@@ -4068,9 +4748,11 @@ export const CallOverlayModal: React.FC<CallOverlayModalProps> = ({
         }, 1600);
       } catch {
         // Ignore transient renegotiation failure; audio stays connected
+      } finally {
+        makingOfferRef.current = false;
       }
     },
-    [sendRoomSignal]
+    [callId, sendRoomSignal]
   );
 
   const stopScreenShareAndRestoreCamera = useCallback(async () => {
