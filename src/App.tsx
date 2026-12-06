@@ -133,6 +133,7 @@ import { parseIslamicCardMarker } from './lib/islamicGreetings';
 import {
   checkSuperAdminDeviceStatusFast,
   clearDeviceSessionLoginMs,
+  clearLocalDeviceOwnerLock,
   clearNewDeviceVideoSubmittedLocally,
   evaluateDeviceEnforcement,
   getBatteryManagerIfSupported,
@@ -2349,9 +2350,15 @@ export default function App() {
       lastDeviceSyncAtRef.current = { uid, at: Date.now() };
       const syncedProfileEmail = myProfile.email;
       const syncedProfileName = myProfile.full_name;
+      const isApprovedActiveAccount =
+        myProfile.verification_status === 'verified' &&
+        !myProfile.is_blocked &&
+        !myProfile.is_permanently_blocked;
       void syncCurrentUserDeviceSession({
         userId: uid,
         userEmail: syncedProfileEmail,
+        userPhone: myProfile.phone ?? null,
+        isApprovedAccount: isApprovedActiveAccount,
         isNewSignIn: wasNewSignIn,
         isSuperAdmin: isAdminAuthorized,
         profileDeviceFingerprint: myProfile.device_fingerprint ?? null,
@@ -3784,6 +3791,20 @@ export default function App() {
         } else {
           lastDeviceSyncAtRef.current = null;
           void loadAppData();
+        }
+      })
+      .on('broadcast', { event: 'device_lock_reset' }, ({ payload }) => {
+        const data = payload as {
+          userId?: string | null;
+          deviceId?: string | null;
+        } | null;
+        if (!data?.deviceId) return;
+        const localDevId = getOrCreateBrowserDeviceId();
+        if (
+          data.deviceId.toLowerCase() === localDevId.toLowerCase() ||
+          (data.userId && data.userId === sessionUserId)
+        ) {
+          clearLocalDeviceOwnerLock(localDevId);
         }
       })
       .on('broadcast', { event: 'sos_silenced' }, ({ payload }) => {
@@ -7520,7 +7541,11 @@ export default function App() {
   const handleUpdateDeviceSecurity = useCallback(
     async (
       deviceRecordId: string,
-      action: 'toggle_trust' | 'force_logout' | 'toggle_block'
+      action:
+        | 'toggle_trust'
+        | 'force_logout'
+        | 'toggle_block'
+        | 'reset_device_lock'
     ) => {
       const actor = currentUserRef.current;
       if (!isSuperAdminMenuAuthorized(actor)) {
@@ -7539,6 +7564,104 @@ export default function App() {
       ) {
         showToast(
           'You cannot block the Super Admin device you are currently using.'
+        );
+        return;
+      }
+
+      if (action === 'reset_device_lock') {
+        if (
+          target.user_id === actor?.id &&
+          target.device_id === currentDeviceId
+        ) {
+          showToast(
+            'You cannot clear the active Super Admin device you are currently using.'
+          );
+          return;
+        }
+        const nowIso = new Date().toISOString();
+        // 1. Clear bound fingerprints on the user's profile so signup/device lock is released cleanly
+        await supabase
+          .from('profiles')
+          .update({
+            device_fingerprint: null,
+            hardware_fingerprint: null,
+            updated_at: nowIso,
+          })
+          .eq('id', target.user_id)
+          .then(() => undefined, () => undefined);
+
+        // 2. Delete the device lock record (Super Admin DELETE RLS), falling back to nullifying fingerprints if needed
+        const { error: delErr } = await supabase
+          .from('user_devices')
+          .delete()
+          .eq('id', deviceRecordId);
+
+        if (delErr) {
+          if (
+            isSchemaMissingError(delErr) ||
+            delErr.code === '42P01' ||
+            Boolean(delErr.message?.includes('user_devices'))
+          ) {
+            setDevicesTableMissing(true);
+            showToast(
+              'Run "Device & Security Audit SQL" in the Database & SQL tab first.'
+            );
+            return;
+          }
+          const { error: clearErr } = await supabase
+            .from('user_devices')
+            .update({
+              device_fingerprint: null,
+              hardware_fingerprint: null,
+              is_blocked: false,
+              is_trusted: false,
+              updated_at: nowIso,
+            })
+            .eq('id', deviceRecordId);
+          if (clearErr) {
+            showToast(`Failed to reset device lock: ${clearErr.message}`);
+            return;
+          }
+          setUserDevices((prev) =>
+            prev.map((d) =>
+              d.id === deviceRecordId
+                ? {
+                    ...d,
+                    device_fingerprint: null,
+                    hardware_fingerprint: null,
+                    is_blocked: false,
+                    is_trusted: false,
+                    updated_at: nowIso,
+                  }
+                : d
+            )
+          );
+        } else {
+          setUserDevices((prev) => prev.filter((d) => d.id !== deviceRecordId));
+        }
+
+        setProfiles((prev) =>
+          prev.map((p) =>
+            p.id === target.user_id
+              ? { ...p, device_fingerprint: null, hardware_fingerprint: null }
+              : p
+          )
+        );
+
+        if (appSettingsChannelRef.current) {
+          void appSettingsChannelRef.current
+            .send({
+              type: 'broadcast',
+              event: 'device_lock_reset',
+              payload: {
+                userId: target.user_id,
+                deviceId: target.device_id,
+              },
+            })
+            .catch(() => undefined);
+        }
+        showToast(
+          'Device lock cleared. This phone can register or sign in again cleanly.'
         );
         return;
       }

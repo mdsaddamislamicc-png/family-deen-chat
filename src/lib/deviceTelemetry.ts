@@ -1,3 +1,4 @@
+import { Preferences } from '@capacitor/preferences';
 import {
   getNativeDeviceHardwareInfo,
   isNativeAndroidApk,
@@ -6,6 +7,7 @@ import {
 } from './capacitorBridge';
 import { isSchemaMissingError, supabase, UserDeviceRecord } from './supabase';
 
+const INSTALL_DEVICE_UUID_KEY = 'fdc_install_device_uuid';
 const BROWSER_DEVICE_UUID_KEY = 'fdc_browser_device_uuid';
 const SESSION_LOGIN_MS_PREFIX = 'fdc_device_login_ms_';
 
@@ -58,22 +60,223 @@ export interface IpGeoSnapshot {
   locationSource: string;
 }
 
-export function getOrCreateBrowserDeviceId(): string {
-  if (typeof window === 'undefined') return 'server-device';
-  try {
-    const existing = window.localStorage.getItem(BROWSER_DEVICE_UUID_KEY);
-    if (existing && existing.trim().length >= 8) {
-      return existing.trim();
+const STRICT_UUID_REGEX =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+
+const GENERIC_DEVICE_ID_BLACKLIST = new Set([
+  'unknown',
+  'default',
+  'none',
+  'null',
+  'undefined',
+  'n/a',
+  'na',
+  'android',
+  'ios',
+  'web',
+  'webview',
+  'browser',
+  'mobile',
+  'desktop',
+  'device',
+  'server-device',
+  'ephemeral-device',
+  'anonymous',
+  'guest',
+  'fallback',
+  'temp',
+  'test',
+  'localhost',
+  '00000000-0000-0000-0000-000000000000',
+  'ffffffff-ffff-ffff-ffff-ffffffffffff',
+]);
+
+/**
+ * Returns true ONLY for a genuine non-generic, non-hardware-only installation UUID.
+ * Rejects placeholders ("unknown", "default", "ephemeral-device", nil UUID) as well as
+ * legacy pure hardware SHA-256 / deterministic fallback hashes (`fp_...` or bare hex strings).
+ */
+export function isValidUniqueInstallDeviceId(raw: unknown): raw is string {
+  if (typeof raw !== 'string') return false;
+  const trimmed = raw.trim();
+  if (trimmed.length < 36) return false;
+  const lower = trimmed.toLowerCase();
+  if (GENERIC_DEVICE_ID_BLACKLIST.has(lower)) return false;
+  if (/^fp_[0-9a-f]+_[0-9a-f]+$/i.test(trimmed)) return false;
+  if (/^(.)\1+$/i.test(lower.replace(/-/g, ''))) return false;
+  return STRICT_UUID_REGEX.test(trimmed);
+}
+
+export function generateUniqueInstallUuid(): string {
+  if (typeof crypto !== 'undefined') {
+    if (typeof crypto.randomUUID === 'function') {
+      return crypto.randomUUID().toLowerCase();
     }
-    const created =
-      typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
-        ? crypto.randomUUID()
-        : `dev-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
-    window.localStorage.setItem(BROWSER_DEVICE_UUID_KEY, created);
-    return created;
-  } catch {
-    return 'ephemeral-device';
+    if (typeof crypto.getRandomValues === 'function') {
+      const bytes = new Uint8Array(16);
+      crypto.getRandomValues(bytes);
+      // RFC 4122 version 4 & variant 1 bits
+      bytes[6] = (bytes[6] & 0x0f) | 0x40;
+      bytes[8] = (bytes[8] & 0x3f) | 0x80;
+      const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join(
+        ''
+      );
+      return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+    }
   }
+  // CSPRNG-less last-resort RFC-4122 v4 format (still unique per call, never a static fallback string)
+  const template = 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx';
+  let seed = Date.now() ^ Math.floor(Math.random() * 0x100000000);
+  return template.replace(/[xy]/g, (c) => {
+    seed = (seed + Math.floor(Math.random() * 16)) % 16;
+    const v = c === 'x' ? seed : (seed & 0x3) | 0x8;
+    return v.toString(16);
+  });
+}
+
+let inMemoryInstallDeviceUuid: string | null = null;
+let installUuidHydrationPromise: Promise<string> | null = null;
+
+function readLocalStorageInstallUuid(): string | null {
+  if (typeof window === 'undefined') return null;
+  try {
+    const primary = window.localStorage.getItem(INSTALL_DEVICE_UUID_KEY);
+    if (isValidUniqueInstallDeviceId(primary)) {
+      return primary.trim().toLowerCase();
+    }
+    // Seamlessly migrate valid legacy UUIDs so existing trusted devices stay recognized
+    const legacy = window.localStorage.getItem(BROWSER_DEVICE_UUID_KEY);
+    if (isValidUniqueInstallDeviceId(legacy)) {
+      const normalized = legacy.trim().toLowerCase();
+      try {
+        window.localStorage.setItem(INSTALL_DEVICE_UUID_KEY, normalized);
+      } catch {
+        // ignore storage quota errors
+      }
+      return normalized;
+    }
+  } catch {
+    // ignore storage access errors (private browsing, etc.)
+  }
+  return null;
+}
+
+function writeLocalStorageInstallUuid(uuid: string): void {
+  if (typeof window === 'undefined' || !isValidUniqueInstallDeviceId(uuid)) {
+    return;
+  }
+  try {
+    window.localStorage.setItem(INSTALL_DEVICE_UUID_KEY, uuid);
+    window.localStorage.setItem(BROWSER_DEVICE_UUID_KEY, uuid);
+  } catch {
+    // ignore storage access errors
+  }
+}
+
+async function readCapacitorPreferencesInstallUuid(): Promise<string | null> {
+  try {
+    const res = await Preferences.get({ key: INSTALL_DEVICE_UUID_KEY });
+    if (isValidUniqueInstallDeviceId(res?.value)) {
+      return res.value.trim().toLowerCase();
+    }
+    const legacyRes = await Preferences.get({ key: BROWSER_DEVICE_UUID_KEY });
+    if (isValidUniqueInstallDeviceId(legacyRes?.value)) {
+      return legacyRes.value.trim().toLowerCase();
+    }
+  } catch {
+    // Non-fatal: Preferences may be unavailable in restricted SSR/test runtimes
+  }
+  return null;
+}
+
+async function writeCapacitorPreferencesInstallUuid(uuid: string): Promise<void> {
+  if (!isValidUniqueInstallDeviceId(uuid)) return;
+  try {
+    await Preferences.set({ key: INSTALL_DEVICE_UUID_KEY, value: uuid });
+  } catch {
+    // Non-fatal
+  }
+}
+
+/**
+ * Resolves the truly unique per-installation persistent UUID from Capacitor `Preferences`
+ * and `localStorage`, generating a fresh `crypto.randomUUID()` on first launch and mirroring
+ * it to both stores so it survives WebView cache clears on Android APK.
+ */
+export async function getOrCreatePersistentInstallDeviceId(): Promise<string> {
+  if (installUuidHydrationPromise) {
+    return installUuidHydrationPromise;
+  }
+
+  const run = (async (): Promise<string> => {
+    // 1. Native-durable Capacitor Preferences first (survives Android WebView cache clears)
+    const fromPrefs = await readCapacitorPreferencesInstallUuid();
+    if (fromPrefs) {
+      inMemoryInstallDeviceUuid = fromPrefs;
+      writeLocalStorageInstallUuid(fromPrefs);
+      return fromPrefs;
+    }
+
+    // 2. Existing valid UUID in localStorage (preserves already-trusted devices on upgrade)
+    const fromLocal = readLocalStorageInstallUuid();
+    if (fromLocal) {
+      inMemoryInstallDeviceUuid = fromLocal;
+      writeLocalStorageInstallUuid(fromLocal);
+      await writeCapacitorPreferencesInstallUuid(fromLocal);
+      return fromLocal;
+    }
+
+    // 3. Reuse in-memory UUID if generated earlier in this same session before hydration finished
+    if (isValidUniqueInstallDeviceId(inMemoryInstallDeviceUuid)) {
+      const existingMem = inMemoryInstallDeviceUuid.toLowerCase();
+      writeLocalStorageInstallUuid(existingMem);
+      await writeCapacitorPreferencesInstallUuid(existingMem);
+      return existingMem;
+    }
+
+    // 4. First launch on this installation: generate a brand-new RFC-4122 UUID
+    const created = generateUniqueInstallUuid();
+    inMemoryInstallDeviceUuid = created;
+    writeLocalStorageInstallUuid(created);
+    await writeCapacitorPreferencesInstallUuid(created);
+    return created;
+  })();
+
+  installUuidHydrationPromise = run;
+  try {
+    return await run;
+  } finally {
+    installUuidHydrationPromise = null;
+  }
+}
+
+export function getOrCreateBrowserDeviceId(): string {
+  if (isValidUniqueInstallDeviceId(inMemoryInstallDeviceUuid)) {
+    return inMemoryInstallDeviceUuid;
+  }
+  const fromLocal = readLocalStorageInstallUuid();
+  if (fromLocal) {
+    inMemoryInstallDeviceUuid = fromLocal;
+    void writeCapacitorPreferencesInstallUuid(fromLocal);
+    return fromLocal;
+  }
+  const created = generateUniqueInstallUuid();
+  inMemoryInstallDeviceUuid = created;
+  writeLocalStorageInstallUuid(created);
+  void writeCapacitorPreferencesInstallUuid(created);
+  return created;
+}
+
+// Early background hydration on app boot so native Capacitor Preferences UUID takes precedence
+if (typeof window !== 'undefined') {
+  void readCapacitorPreferencesInstallUuid()
+    .then((prefUuid) => {
+      if (prefUuid) {
+        inMemoryInstallDeviceUuid = prefUuid;
+        writeLocalStorageInstallUuid(prefUuid);
+      }
+    })
+    .catch(() => undefined);
 }
 
 export function recordDeviceSessionLoginMs(
@@ -123,142 +326,46 @@ const NEW_DEVICE_VIDEO_SUBMITTED_PREFIX = 'fdc_new_device_video_submitted_v1_';
 
 export interface DeviceFingerprintBundle {
   deviceId: string;
+  /** Deprecated: always empty so shared canvas/screen/WebGL hardware hashes never collide across distinct phones. */
   hardwareFingerprint: string;
+  /** Unique persistent per-installation UUID (stored in Capacitor Preferences + localStorage). */
   deviceFingerprint: string;
 }
 
 let cachedFingerprintBundle: DeviceFingerprintBundle | null = null;
 
-function fallbackDeterministicHash(input: string): string {
-  let h1 = 0x811c9dc5;
-  let h2 = 0x9e3779b9;
-  for (let i = 0; i < input.length; i += 1) {
-    const ch = input.charCodeAt(i);
-    h1 ^= ch;
-    h1 = Math.imul(h1, 0x01000193);
-    h2 ^= ch + ((i * 31) & 0xff);
-    h2 = Math.imul(h2, 0x85ebca6b);
-  }
-  const part1 = (h1 >>> 0).toString(16).padStart(8, '0');
-  const part2 = (h2 >>> 0).toString(16).padStart(8, '0');
-  return `${part1}${part2}`;
-}
-
-async function sha256Hex(input: string): Promise<string> {
-  try {
-    if (
-      typeof window !== 'undefined' &&
-      window.crypto &&
-      window.crypto.subtle &&
-      typeof TextEncoder !== 'undefined'
-    ) {
-      const encoded = new TextEncoder().encode(input);
-      const digest = await window.crypto.subtle.digest('SHA-256', encoded);
-      return Array.from(new Uint8Array(digest))
-        .map((b) => b.toString(16).padStart(2, '0'))
-        .join('')
-        .slice(0, 40);
-    }
-  } catch {
-    // Fallback below when subtle crypto is unavailable
-  }
-  return `fp_${fallbackDeterministicHash(input)}_${fallbackDeterministicHash(`${input}#v2`)}`;
-}
-
-function getCanvasAndGpuSignature(): string {
-  if (typeof document === 'undefined') return 'no-dom';
-  let canvasSig = 'no-canvas';
-  let gpuSig = 'no-gpu';
-
-  try {
-    const canvas = document.createElement('canvas');
-    canvas.width = 220;
-    canvas.height = 48;
-    const ctx = canvas.getContext('2d');
-    if (ctx) {
-      ctx.fillStyle = '#0F2419';
-      ctx.fillRect(0, 0, 220, 48);
-      ctx.fillStyle = '#15803D';
-      ctx.font = '14px sans-serif';
-      ctx.fillText('FDC-AntiClone-Check-786', 8, 22);
-      ctx.strokeStyle = '#86EFAC';
-      ctx.beginPath();
-      ctx.arc(170, 24, 14, 0, Math.PI * 2);
-      ctx.stroke();
-      canvasSig = fallbackDeterministicHash(canvas.toDataURL());
-    }
-  } catch {
-    canvasSig = 'canvas-blocked';
-  }
-
-  try {
-    const glCanvas = document.createElement('canvas');
-    const gl =
-      (glCanvas.getContext('webgl') as WebGLRenderingContext | null) ||
-      (glCanvas.getContext('experimental-webgl') as WebGLRenderingContext | null);
-    if (gl) {
-      const dbg = gl.getExtension('WEBGL_debug_renderer_info');
-      const vendor = dbg
-        ? String(gl.getParameter(dbg.UNMASKED_VENDOR_WEBGL) || '')
-        : String(gl.getParameter(gl.VENDOR) || '');
-      const renderer = dbg
-        ? String(gl.getParameter(dbg.UNMASKED_RENDERER_WEBGL) || '')
-        : String(gl.getParameter(gl.RENDERER) || '');
-      const maxTex = String(gl.getParameter(gl.MAX_TEXTURE_SIZE) || '');
-      gpuSig = `${vendor}|${renderer}|${maxTex}`;
-    }
-  } catch {
-    gpuSig = 'gpu-blocked';
-  }
-
-  return `${canvasSig}::${gpuSig}`;
-}
-
 export async function getPersistentDeviceFingerprints(): Promise<DeviceFingerprintBundle> {
-  const deviceId = getOrCreateBrowserDeviceId();
+  const deviceId = await getOrCreatePersistentInstallDeviceId();
   if (
     cachedFingerprintBundle &&
-    cachedFingerprintBundle.deviceId === deviceId
+    cachedFingerprintBundle.deviceId === deviceId &&
+    cachedFingerprintBundle.deviceFingerprint === deviceId
   ) {
     return cachedFingerprintBundle;
   }
 
-  const screenMetrics =
-    typeof window !== 'undefined' && typeof window.screen !== 'undefined'
-      ? `${window.screen.width}x${window.screen.height}x${window.screen.availWidth}x${window.screen.availHeight}x${window.screen.colorDepth}@${window.devicePixelRatio || 1}`
-      : '0x0';
-
-  const concurrency =
-    typeof navigator !== 'undefined'
-      ? `${navigator.hardwareConcurrency || 0}|${(navigator as { deviceMemory?: number }).deviceMemory || 0}|${navigator.platform || ''}|${navigator.maxTouchPoints || 0}`
-      : '0|0||0';
-
-  let tz = 'UTC';
-  try {
-    tz = Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
-  } catch {
-    tz = 'UTC';
-  }
-
-  const gpuCanvasSig = getCanvasAndGpuSignature();
-  const hardwareRaw = `${screenMetrics}||${concurrency}||${tz}||${gpuCanvasSig}`;
-  const hardwareFingerprint = await sha256Hex(hardwareRaw);
-  const deviceFingerprint = await sha256Hex(`${hardwareFingerprint}||${deviceId}`);
-
   cachedFingerprintBundle = {
     deviceId,
-    hardwareFingerprint,
-    deviceFingerprint,
+    hardwareFingerprint: '',
+    deviceFingerprint: deviceId,
   };
   return cachedFingerprintBundle;
 }
 
 interface LocalRegisteredDeviceEntry {
+  deviceId?: string;
   deviceFingerprint: string;
-  hardwareFingerprint: string;
+  hardwareFingerprint?: string;
   email: string;
+  phone?: string;
   userId?: string | null;
+  isApproved?: boolean;
   recordedAt: string;
+}
+
+function normalizePhoneDigits(raw?: string | null): string {
+  if (!raw) return '';
+  return raw.replace(/\D+/g, '');
 }
 
 function readLocalRegisteredDeviceOwners(): LocalRegisteredDeviceEntry[] {
@@ -267,36 +374,93 @@ function readLocalRegisteredDeviceOwners(): LocalRegisteredDeviceEntry[] {
     const raw = window.localStorage.getItem(REGISTERED_DEVICE_OWNERS_KEY);
     if (!raw) return [];
     const parsed = JSON.parse(raw) as unknown;
-    return Array.isArray(parsed)
-      ? (parsed as LocalRegisteredDeviceEntry[])
-      : [];
+    if (!Array.isArray(parsed)) return [];
+    // Filter out legacy shared hardware-only entries so they can never cause false blocks
+    return (parsed as LocalRegisteredDeviceEntry[]).filter((entry) => {
+      if (!entry || typeof entry !== 'object') return false;
+      const candidateId = entry.deviceId || entry.deviceFingerprint;
+      return isValidUniqueInstallDeviceId(candidateId);
+    });
   } catch {
     return [];
   }
 }
 
+export function clearLocalDeviceOwnerLock(targetDeviceId?: string | null): void {
+  if (typeof window === 'undefined') return;
+  try {
+    if (!targetDeviceId) {
+      window.localStorage.removeItem(REGISTERED_DEVICE_OWNERS_KEY);
+      return;
+    }
+    const cleanTarget = targetDeviceId.trim().toLowerCase();
+    const existing = readLocalRegisteredDeviceOwners();
+    const next = existing.filter((entry) => {
+      const entryId = (entry.deviceId || entry.deviceFingerprint || '')
+        .trim()
+        .toLowerCase();
+      return entryId !== cleanTarget;
+    });
+    if (next.length === 0) {
+      window.localStorage.removeItem(REGISTERED_DEVICE_OWNERS_KEY);
+    } else {
+      window.localStorage.setItem(
+        REGISTERED_DEVICE_OWNERS_KEY,
+        JSON.stringify(next)
+      );
+    }
+  } catch {
+    // ignore storage errors
+  }
+}
+
 export function recordDeviceOwnerLocally(params: {
+  deviceId?: string;
   deviceFingerprint: string;
-  hardwareFingerprint: string;
+  hardwareFingerprint?: string;
   email?: string | null;
+  phone?: string | null;
   userId?: string | null;
+  isApproved?: boolean;
 }): void {
   if (typeof window === 'undefined') return;
+  const installId = (params.deviceId || params.deviceFingerprint || '')
+    .trim()
+    .toLowerCase();
+  if (!isValidUniqueInstallDeviceId(installId)) return;
   const cleanEmail = (params.email || '').trim().toLowerCase();
+  const cleanPhone = normalizePhoneDigits(params.phone);
   if (!cleanEmail && !params.userId) return;
   try {
     const existing = readLocalRegisteredDeviceOwners();
+    const prevSame = existing.find(
+      (entry) =>
+        (entry.deviceId || entry.deviceFingerprint).toLowerCase() ===
+          installId &&
+        ((cleanEmail && entry.email === cleanEmail) ||
+          (params.userId && entry.userId === params.userId))
+    );
     const filtered = existing.filter(
       (entry) =>
-        entry.deviceFingerprint !== params.deviceFingerprint &&
-        entry.hardwareFingerprint !== params.hardwareFingerprint
+        !(
+          (entry.deviceId || entry.deviceFingerprint).toLowerCase() ===
+            installId &&
+          ((cleanEmail && entry.email === cleanEmail) ||
+            (params.userId && entry.userId === params.userId))
+        )
     );
+    const resolvedApproved =
+      typeof params.isApproved === 'boolean'
+        ? params.isApproved
+        : Boolean(prevSame?.isApproved);
     const next: LocalRegisteredDeviceEntry[] = [
       {
-        deviceFingerprint: params.deviceFingerprint,
-        hardwareFingerprint: params.hardwareFingerprint,
+        deviceId: installId,
+        deviceFingerprint: installId,
         email: cleanEmail,
+        phone: cleanPhone || undefined,
         userId: params.userId ?? null,
+        isApproved: resolvedApproved,
         recordedAt: new Date().toISOString(),
       },
       ...filtered,
@@ -310,58 +474,154 @@ export function recordDeviceOwnerLocally(params: {
   }
 }
 
+export interface EvaluateSignupDeviceLockParams {
+  deviceId: string;
+  dbMatched: boolean | null;
+  attemptedEmail?: string | null;
+  attemptedPhone?: string | null;
+  localOwners: ReadonlyArray<{
+    deviceId?: string;
+    deviceFingerprint: string;
+    email?: string;
+    phone?: string;
+    isApproved?: boolean;
+  }>;
+}
+
+/**
+ * Pure decision function for signup device lock enforcement:
+ * - Never matches generic/fallback strings or pure hardware hashes.
+ * - Never blocks when DB confirms this exact unique installation UUID has no active approved owner.
+ * - Only blocks when this exact installation UUID is linked to an active approved account.
+ * - Avoids false blocks on unapproved/pending local attempts or when entering a brand-new email/phone
+ *   without an active approved owner bound to this unique installation UUID.
+ */
+export function evaluateSignupDeviceLockDecision(
+  params: EvaluateSignupDeviceLockParams
+): { isRegistered: boolean; source: 'database' | 'local' | 'none' } {
+  if (!isValidUniqueInstallDeviceId(params.deviceId)) {
+    return { isRegistered: false, source: 'none' };
+  }
+  const cleanId = params.deviceId.trim().toLowerCase();
+  const cleanEmail = (params.attemptedEmail || '').trim().toLowerCase();
+  const cleanPhone = normalizePhoneDigits(params.attemptedPhone);
+
+  const matchingInstallEntries = params.localOwners.filter((entry) => {
+    const entryId = (entry.deviceId || entry.deviceFingerprint || '')
+      .trim()
+      .toLowerCase();
+    return isValidUniqueInstallDeviceId(entryId) && entryId === cleanId;
+  });
+  const approvedLocalOwner = matchingInstallEntries.find(
+    (entry) => entry.isApproved === true
+  );
+  const onlyUnapprovedLocalAttempts =
+    matchingInstallEntries.length > 0 && !approvedLocalOwner;
+
+  const isSameAccountIdentity = (entry: {
+    email?: string;
+    phone?: string;
+  }): boolean => {
+    const entryEmail = (entry.email || '').trim().toLowerCase();
+    const entryPhone = normalizePhoneDigits(entry.phone);
+    if (cleanEmail && entryEmail && entryEmail === cleanEmail) return true;
+    if (
+      cleanPhone.length >= 7 &&
+      entryPhone.length >= 7 &&
+      entryPhone === cleanPhone
+    ) {
+      return true;
+    }
+    return false;
+  };
+
+  if (params.dbMatched === false) {
+    // Database explicitly confirmed this exact unique installation UUID is free (e.g. new phone or admin reset lock)
+    return { isRegistered: false, source: 'none' };
+  }
+
+  if (params.dbMatched === true) {
+    // If local state proves only an unapproved/pending signup attempt occurred on this exact install
+    // (before DB RPC migration filters verification_status = 'verified'), don't falsely block a new email/phone
+    if (onlyUnapprovedLocalAttempts) {
+      const retriesNewIdentity = matchingInstallEntries.every(
+        (entry) => !isSameAccountIdentity(entry)
+      );
+      if (retriesNewIdentity && (cleanEmail || cleanPhone.length >= 7)) {
+        return { isRegistered: false, source: 'none' };
+      }
+    }
+    if (approvedLocalOwner && isSameAccountIdentity(approvedLocalOwner)) {
+      return { isRegistered: false, source: 'none' };
+    }
+    return { isRegistered: true, source: 'database' };
+  }
+
+  // DB check unavailable/errored: only block if this exact installation UUID has a confirmed approved owner locally
+  if (approvedLocalOwner && !isSameAccountIdentity(approvedLocalOwner)) {
+    return { isRegistered: true, source: 'local' };
+  }
+
+  return { isRegistered: false, source: 'none' };
+}
+
 export async function checkDeviceAlreadyRegisteredForAnotherAccount(params?: {
   email?: string | null;
+  phone?: string | null;
 }): Promise<{
   isRegistered: boolean;
+  deviceId: string;
   deviceFingerprint: string;
   hardwareFingerprint: string;
   source: 'database' | 'local' | 'none';
 }> {
-  const { deviceFingerprint, hardwareFingerprint } =
+  const { deviceId, deviceFingerprint } =
     await getPersistentDeviceFingerprints();
-  const cleanEmail = (params?.email || '').trim().toLowerCase();
 
+  if (!isValidUniqueInstallDeviceId(deviceId)) {
+    return {
+      isRegistered: false,
+      deviceId,
+      deviceFingerprint,
+      hardwareFingerprint: '',
+      source: 'none',
+    };
+  }
+
+  let dbMatched: boolean | null = null;
   try {
+    // IMPORTANT: Pass p_hardware_fingerprint: null so even unmigrated live RPCs NEVER
+    // collide on shared Android WebView canvas/screen/hardware hashes across distinct phones.
     const { data, error } = await supabase.rpc('check_device_clone_registration', {
-      p_device_fingerprint: deviceFingerprint,
-      p_hardware_fingerprint: hardwareFingerprint,
+      p_device_fingerprint: deviceId,
+      p_hardware_fingerprint: null,
     });
-    if (!error && data === true) {
-      return {
-        isRegistered: true,
-        deviceFingerprint,
-        hardwareFingerprint,
-        source: 'database',
-      };
+    if (!error && typeof data === 'boolean') {
+      dbMatched = data;
+      if (data === false) {
+        // Super Admin may have cleared/reset this device lock in DB — clear any stale local cache
+        clearLocalDeviceOwnerLock(deviceId);
+      }
     }
   } catch {
-    // Fallback to local registry check below
+    dbMatched = null;
   }
 
   const localOwners = readLocalRegisteredDeviceOwners();
-  const matched = localOwners.find(
-    (entry) =>
-      entry.deviceFingerprint === deviceFingerprint ||
-      entry.hardwareFingerprint === hardwareFingerprint
-  );
-  if (matched) {
-    // If same browser already registered an account under another email (or any account when creating a new signup)
-    if (!cleanEmail || !matched.email || matched.email !== cleanEmail) {
-      return {
-        isRegistered: true,
-        deviceFingerprint,
-        hardwareFingerprint,
-        source: 'local',
-      };
-    }
-  }
+  const decision = evaluateSignupDeviceLockDecision({
+    deviceId,
+    dbMatched,
+    attemptedEmail: params?.email,
+    attemptedPhone: params?.phone,
+    localOwners,
+  });
 
   return {
-    isRegistered: false,
-    deviceFingerprint,
-    hardwareFingerprint,
-    source: 'none',
+    isRegistered: decision.isRegistered,
+    deviceId,
+    deviceFingerprint: deviceId,
+    hardwareFingerprint: '',
+    source: decision.source,
   };
 }
 
@@ -1559,19 +1819,16 @@ export async function checkSuperAdminDeviceStatusFast(params: {
         isSchemaMissingError(error) ||
         error.code === '42P01' ||
         Boolean(error.message?.includes('user_devices'));
-      const hardwareMismatch = Boolean(
-        profileHardwareFingerprint &&
-          profileHardwareFingerprint !== hardwareFingerprint
-      );
+      // Only treat mismatch against another valid unique installation UUID (never legacy canvas/hardware hashes)
       const deviceFpMismatch = Boolean(
-        profileDeviceFingerprint &&
-          profileDeviceFingerprint !== deviceFingerprint
+        isValidUniqueInstallDeviceId(profileDeviceFingerprint) &&
+          profileDeviceFingerprint.toLowerCase() !== deviceId.toLowerCase()
       );
       return {
         tableMissing,
         currentDeviceRecord: null,
         previousDeviceRecord: null,
-        isNewUntrustedSuperAdminDevice: hardwareMismatch || deviceFpMismatch,
+        isNewUntrustedSuperAdminDevice: deviceFpMismatch,
         deviceId,
         deviceFingerprint,
         hardwareFingerprint,
@@ -1584,24 +1841,19 @@ export async function checkSuperAdminDeviceStatusFast(params: {
     const otherDevices = allUserDevices.filter((d) => d.device_id !== deviceId);
     const previousDeviceRecord = otherDevices[0] || null;
 
-    const hardwareMismatch = Boolean(
-      profileHardwareFingerprint &&
-        profileHardwareFingerprint !== hardwareFingerprint
-    );
     const deviceFpMismatch = Boolean(
-      profileDeviceFingerprint &&
-        profileDeviceFingerprint !== deviceFingerprint
+      isValidUniqueInstallDeviceId(profileDeviceFingerprint) &&
+        profileDeviceFingerprint.toLowerCase() !== deviceId.toLowerCase()
     );
 
     const isVeryFirstDevice =
       allUserDevices.length === 0 &&
-      !profileDeviceFingerprint &&
-      !profileHardwareFingerprint;
+      !isValidUniqueInstallDeviceId(profileDeviceFingerprint);
 
     const isNewUntrustedSuperAdminDevice = isVeryFirstDevice
       ? false
       : !currentDeviceRecord?.is_trusted &&
-        (otherDevices.length > 0 || hardwareMismatch || deviceFpMismatch);
+        (otherDevices.length > 0 || deviceFpMismatch);
 
     return {
       tableMissing: false,
@@ -1660,6 +1912,8 @@ export async function trustInitialUserDevice(userId: string): Promise<void> {
 export async function syncCurrentUserDeviceSession(params: {
   userId: string;
   userEmail?: string | null;
+  userPhone?: string | null;
+  isApprovedAccount?: boolean;
   isNewSignIn?: boolean;
   isSuperAdmin?: boolean;
   profileDeviceFingerprint?: string | null;
@@ -1668,6 +1922,8 @@ export async function syncCurrentUserDeviceSession(params: {
   const {
     userId,
     userEmail = null,
+    userPhone = null,
+    isApprovedAccount = false,
     isNewSignIn = false,
     isSuperAdmin = false,
     profileDeviceFingerprint = null,
@@ -1697,10 +1953,12 @@ export async function syncCurrentUserDeviceSession(params: {
     emptyResult.hardwareFingerprint = hardwareFingerprint;
 
     recordDeviceOwnerLocally({
-      deviceFingerprint,
-      hardwareFingerprint,
+      deviceId,
+      deviceFingerprint: deviceId,
       email: userEmail,
+      phone: userPhone,
       userId,
+      isApproved: isApprovedAccount || isSuperAdmin,
     });
 
     const localLoginMs = isNewSignIn
@@ -1756,13 +2014,6 @@ export async function syncCurrentUserDeviceSession(params: {
         env.androidId &&
         candidate.android_id &&
         candidate.android_id.toLowerCase() === env.androidId.toLowerCase()
-      ) {
-        return true;
-      }
-      if (
-        hardwareFingerprint &&
-        candidate.hardware_fingerprint &&
-        candidate.hardware_fingerprint === hardwareFingerprint
       ) {
         return true;
       }
@@ -1842,8 +2093,8 @@ export async function syncCurrentUserDeviceSession(params: {
       };
       const extendedInsertPayload = {
         ...baseInsertPayload,
-        device_fingerprint: deviceFingerprint,
-        hardware_fingerprint: hardwareFingerprint,
+        device_fingerprint: deviceId,
+        hardware_fingerprint: null,
         battery_level: battery.batteryLevel,
         is_charging: battery.isCharging,
       };
@@ -1936,8 +2187,8 @@ export async function syncCurrentUserDeviceSession(params: {
       };
       const extendedUpdatePayload = {
         ...baseUpdatePayload,
-        device_fingerprint: deviceFingerprint,
-        hardware_fingerprint: hardwareFingerprint,
+        device_fingerprint: deviceId,
+        hardware_fingerprint: null,
         battery_level: battery.batteryLevel,
         is_charging: battery.isCharging,
       };
@@ -1998,35 +2249,41 @@ export async function syncCurrentUserDeviceSession(params: {
       };
     }
 
-    // Bind initial device_fingerprint / hardware_fingerprint to profiles, or refresh when user has a single primary device
+    const isTrustedOnCurrent = Boolean(syncedCurrentRecord?.is_trusted);
+    const hasLegacyProfileHardwareHash = Boolean(profileHardwareFingerprint);
+    const hasLegacyProfileDeviceHash = Boolean(
+      profileDeviceFingerprint &&
+        !isValidUniqueInstallDeviceId(profileDeviceFingerprint)
+    );
+
+    // Bind unique installation UUID to profiles & clear any legacy shared hardware_fingerprint
     if (
       (!profileDeviceFingerprint && !profileHardwareFingerprint) ||
+      (isTrustedOnCurrent &&
+        previousDevices.length === 0 &&
+        (hasLegacyProfileHardwareHash ||
+          hasLegacyProfileDeviceHash ||
+          profileDeviceFingerprint !== deviceId)) ||
       (!isSuperAdmin &&
         previousDevices.length === 0 &&
-        (profileDeviceFingerprint !== deviceFingerprint ||
-          profileHardwareFingerprint !== hardwareFingerprint))
+        (profileDeviceFingerprint !== deviceId || hasLegacyProfileHardwareHash))
     ) {
       await supabase
         .from('profiles')
         .update({
-          device_fingerprint: deviceFingerprint,
-          hardware_fingerprint: hardwareFingerprint,
+          device_fingerprint: deviceId,
+          hardware_fingerprint: null,
         })
         .eq('id', userId)
         .then(() => undefined, () => undefined);
     }
 
-    // Check if this is a NEW / untrusted additional device for this user
-    const hasDifferentProfileHardware = Boolean(
-      profileHardwareFingerprint &&
-        profileHardwareFingerprint !== hardwareFingerprint
-    );
+    // Check if this is a NEW / untrusted additional device for this user (compare unique install UUIDs only)
+    const hasDifferentProfileHardware = false;
     const hasDifferentProfileDevice = Boolean(
-      profileDeviceFingerprint &&
-        profileDeviceFingerprint !== deviceFingerprint
+      isValidUniqueInstallDeviceId(profileDeviceFingerprint) &&
+        profileDeviceFingerprint.toLowerCase() !== deviceId.toLowerCase()
     );
-    const hasOtherRegisteredDevices = previousDevices.length > 0;
-    const isTrustedOnCurrent = Boolean(syncedCurrentRecord?.is_trusted);
 
     if (isTrustedOnCurrent) {
       clearNewDeviceVideoSubmittedLocally(userId, deviceId);

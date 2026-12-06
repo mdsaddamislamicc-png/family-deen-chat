@@ -463,8 +463,8 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
         const loginFp = await getPersistentDeviceFingerprints().catch(() => null);
         if (loginFp) {
           recordDeviceOwnerLocally({
-            deviceFingerprint: loginFp.deviceFingerprint,
-            hardwareFingerprint: loginFp.hardwareFingerprint,
+            deviceId: loginFp.deviceId,
+            deviceFingerprint: loginFp.deviceId,
             email: trimmedEmail,
             userId: data.user?.id ?? null,
           });
@@ -484,16 +484,17 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
         setShowPassword(false);
         await onAuthSuccess();
       } else {
-        // Strict 1-Device = 1-Account Anti-Clone Lock check BEFORE allowing signup
+        // Strict 1-Device = 1-Account Anti-Clone Lock check using unique per-install UUID only
         const cloneCheck = await checkDeviceAlreadyRegisteredForAnotherAccount({
           email: trimmedEmail,
+          phone: cleanPhone || null,
         });
         if (cloneCheck.isRegistered) {
           void logSecurityIntrusionEvent({
             eventType: 'device_clone_blocked',
             severity: 'high',
             attemptedEmail: trimmedEmail,
-            details: `Anti-clone lock blocked duplicate account registration on already-registered device (FP: ${cloneCheck.deviceFingerprint.slice(0, 10)}…, HW: ${cloneCheck.hardwareFingerprint.slice(0, 10)}…, source: ${cloneCheck.source}).`,
+            details: `Anti-clone lock blocked duplicate account registration on already-registered installation UUID (${cloneCheck.deviceId.slice(0, 10)}…, source: ${cloneCheck.source}).`,
           });
           setErrorMsg(
             'This device is already registered with another family account. App cloning or multiple accounts per device are not allowed.'
@@ -516,11 +517,14 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
         });
         if (error) throw error;
 
+        // Track as unapproved until Super Admin approves / profile is verified so abandoned signups don't lock the phone
         recordDeviceOwnerLocally({
-          deviceFingerprint: cloneCheck.deviceFingerprint,
-          hardwareFingerprint: cloneCheck.hardwareFingerprint,
+          deviceId: cloneCheck.deviceId,
+          deviceFingerprint: cloneCheck.deviceId,
           email: trimmedEmail,
+          phone: cleanPhone || null,
           userId: data.user?.id ?? null,
+          isApproved: false,
         });
 
         const isOwner =
@@ -563,8 +567,8 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
           await supabase
             .from('profiles')
             .update({
-              device_fingerprint: cloneCheck.deviceFingerprint,
-              hardware_fingerprint: cloneCheck.hardwareFingerprint,
+              device_fingerprint: cloneCheck.deviceId,
+              hardware_fingerprint: null,
             })
             .eq('id', data.user.id)
             .then(() => undefined, () => undefined);
@@ -590,8 +594,8 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
             await supabase
               .from('profiles')
               .update({
-                device_fingerprint: cloneCheck.deviceFingerprint,
-                hardware_fingerprint: cloneCheck.hardwareFingerprint,
+                device_fingerprint: cloneCheck.deviceId,
+                hardware_fingerprint: null,
               })
               .eq('id', data.user.id)
               .then(() => undefined, () => undefined);

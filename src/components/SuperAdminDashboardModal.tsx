@@ -263,7 +263,11 @@ interface SuperAdminDashboardModalProps {
   onRefreshDevices?: () => Promise<void>;
   onUpdateDeviceSecurity?: (
     deviceRecordId: string,
-    action: 'toggle_trust' | 'force_logout' | 'toggle_block'
+    action:
+      | 'toggle_trust'
+      | 'force_logout'
+      | 'toggle_block'
+      | 'reset_device_lock'
   ) => Promise<void>;
   onSendBroadcast?: (
     recipientIds: string[],
@@ -8397,6 +8401,32 @@ export const SuperAdminDashboardModal: React.FC<
                       <span>{selectedDevice.is_blocked ? 'Unblock' : 'Block'}</span>
                     </button>
                   </div>
+
+                  <button
+                    type="button"
+                    disabled={busyDeviceAction !== null || !onUpdateDeviceSecurity}
+                    onClick={async () => {
+                      if (!onUpdateDeviceSecurity) return;
+                      setBusyDeviceAction('reset_device_lock');
+                      try {
+                        await onUpdateDeviceSecurity(
+                          selectedDevice.id,
+                          'reset_device_lock'
+                        );
+                        setSelectedDeviceId(null);
+                      } finally {
+                        setBusyDeviceAction(null);
+                      }
+                    }}
+                    className="w-full min-h-[40px] px-3 py-2 rounded-xl border border-amber-200 bg-amber-50 hover:bg-amber-100 text-amber-900 text-xs font-semibold flex items-center justify-center gap-1.5 transition-colors disabled:opacity-50"
+                  >
+                    {busyDeviceAction === 'reset_device_lock' ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <RotateCcw className="w-3.5 h-3.5" />
+                    )}
+                    <span>Reset / Clear Device Lock</span>
+                  </button>
                 </div>
               </div>
             );

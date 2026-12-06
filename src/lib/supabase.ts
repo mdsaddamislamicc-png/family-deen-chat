@@ -5080,25 +5080,44 @@ CREATE TRIGGER trg_protect_user_device_security_columns
   FOR EACH ROW
   EXECUTE FUNCTION public.protect_user_device_security_columns();
 
--- Anti-Clone RPC: checks during signup if device/hardware fingerprint already belongs to an existing account without leaking PII
+-- Anti-Clone RPC: checks during signup ONLY if this exact unique installation UUID belongs to an active approved account without leaking PII.
+-- Generic placeholders and shared canvas/screen/hardware fingerprints are strictly ignored to prevent false blocks on new phones.
 CREATE OR REPLACE FUNCTION public.check_device_clone_registration(
   p_device_fingerprint TEXT DEFAULT NULL,
   p_hardware_fingerprint TEXT DEFAULT NULL
 )
 RETURNS BOOLEAN AS $$
 DECLARE
+  v_clean_uuid TEXT := lower(btrim(COALESCE(p_device_fingerprint, '')));
   v_found BOOLEAN := FALSE;
 BEGIN
+  -- Require a strict RFC-4122 UUID (rejects empty strings, "unknown", "default", nil UUID, and pure hardware hashes)
+  IF v_clean_uuid = ''
+     OR v_clean_uuid = '00000000-0000-0000-0000-000000000000'
+     OR v_clean_uuid = 'ffffffff-ffff-ffff-ffff-ffffffffffff'
+     OR v_clean_uuid !~ '^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$'
+  THEN
+    RETURN FALSE;
+  END IF;
+
   SELECT EXISTS (
     SELECT 1
     FROM public.user_devices ud
-    WHERE (p_device_fingerprint IS NOT NULL AND p_device_fingerprint <> '' AND ud.device_fingerprint = p_device_fingerprint)
-       OR (p_hardware_fingerprint IS NOT NULL AND p_hardware_fingerprint <> '' AND ud.hardware_fingerprint = p_hardware_fingerprint)
+    INNER JOIN public.profiles p ON p.id = ud.user_id
+    WHERE p.verification_status = 'verified'
+      AND COALESCE(p.is_blocked, FALSE) = FALSE
+      AND COALESCE(p.is_permanently_blocked, FALSE) = FALSE
+      AND (
+        lower(COALESCE(ud.device_id, '')) = v_clean_uuid
+        OR lower(COALESCE(ud.device_fingerprint, '')) = v_clean_uuid
+      )
   ) OR EXISTS (
     SELECT 1
     FROM public.profiles p
-    WHERE (p_device_fingerprint IS NOT NULL AND p_device_fingerprint <> '' AND p.device_fingerprint = p_device_fingerprint)
-       OR (p_hardware_fingerprint IS NOT NULL AND p_hardware_fingerprint <> '' AND p.hardware_fingerprint = p_hardware_fingerprint)
+    WHERE p.verification_status = 'verified'
+      AND COALESCE(p.is_blocked, FALSE) = FALSE
+      AND COALESCE(p.is_permanently_blocked, FALSE) = FALSE
+      AND lower(COALESCE(p.device_fingerprint, '')) = v_clean_uuid
   )
   INTO v_found;
 
