@@ -37,6 +37,7 @@ import {
   Users,
   Video,
   Volume2,
+  Wifi,
   Wrench,
   X,
 } from 'lucide-react';
@@ -66,6 +67,7 @@ import {
 } from '../lib/profileUtils';
 import { formatBytesCompact } from '../lib/mediaOptimization';
 import {
+  AutoDownloadNetworkMode,
   clearMediaCacheOnly,
   getMediaCacheStats,
   MAX_MEDIA_CACHE_BYTES,
@@ -158,6 +160,8 @@ interface SafetyShieldModalProps {
   onNotifyToast?: (message: string) => void;
   autoCacheMediaEnabled?: boolean;
   onToggleAutoCacheMedia?: (enabled: boolean) => void;
+  autoDownloadNetworkMode?: AutoDownloadNetworkMode;
+  onChangeAutoDownloadNetworkMode?: (mode: AutoDownloadNetworkMode) => void;
   onExportEncryptedBackup?: (options: {
     passphrase: string;
     includeMedia: boolean;
@@ -213,6 +217,8 @@ export const SafetyShieldModal: React.FC<SafetyShieldModalProps> = ({
   onNotifyToast,
   autoCacheMediaEnabled = false,
   onToggleAutoCacheMedia,
+  autoDownloadNetworkMode = 'wifi_and_mobile',
+  onChangeAutoDownloadNetworkMode,
   onExportEncryptedBackup,
   onRestoreEncryptedBackup,
   declinedOrBlockedRequests = [],
@@ -307,6 +313,8 @@ export const SafetyShieldModal: React.FC<SafetyShieldModalProps> = ({
     count: 0,
     totalBytes: 0,
     restoredMessageCount: 0,
+    videoCount: 0,
+    photoCount: 0,
   });
   const [clearingMediaCache, setClearingMediaCache] = useState(false);
   const [backupTab, setBackupTab] = useState<'export' | 'restore'>('export');
@@ -1283,6 +1291,111 @@ export const SafetyShieldModal: React.FC<SafetyShieldModalProps> = ({
                 >
                   <Check className="w-4 h-4 shrink-0" />
                   <span>{profileSuccess}</span>
+                </div>
+              )}
+
+              {/* Profile Media Preference: Auto-Download Media (Wi-Fi / Mobile Data) */}
+              {onToggleAutoCacheMedia && (
+                <div
+                  className={`rounded-xl border p-3 space-y-2.5 ${activeTheme.floatingBorderClass} ${
+                    autoCacheMediaEnabled ? 'bg-[#15803D]/[0.06]' : activeTheme.floatingSurfaceClass
+                  }`}
+                >
+                  <div className="flex items-start justify-between gap-3">
+                    <div className="flex items-start gap-2.5 min-w-0">
+                      <Wifi
+                        className={`w-4 h-4 shrink-0 mt-0.5 ${activeTheme.headerAccentTextClass}`}
+                      />
+                      <div className="min-w-0">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <p
+                            className={`text-xs font-semibold ${activeTheme.sidebarPrimaryTextClass}`}
+                          >
+                            Auto-Download Media (Wi-Fi / Mobile Data)
+                          </p>
+                          <span
+                            className={`px-1.5 py-0.5 rounded text-[10px] font-bold uppercase tracking-wide ${
+                              autoCacheMediaEnabled
+                                ? 'bg-[#15803D] text-white'
+                                : 'bg-[#E2EBE4] text-[#4A6355]'
+                            }`}
+                          >
+                            {autoCacheMediaEnabled ? 'ON' : 'OFF'}
+                          </span>
+                        </div>
+                        <p
+                          className={`text-[11px] leading-snug mt-0.5 ${activeTheme.sidebarMutedTextClass}`}
+                        >
+                          Saves incoming photos &amp; videos to phone storage via resumable download so videos remain playable even after 24h cloud auto-delete.
+                        </p>
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      role="switch"
+                      aria-checked={autoCacheMediaEnabled}
+                      aria-label="Toggle Auto-Download Media (Wi-Fi / Mobile Data)"
+                      onClick={() =>
+                        onToggleAutoCacheMedia(!autoCacheMediaEnabled)
+                      }
+                      className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full transition-colors ${
+                        autoCacheMediaEnabled ? 'bg-[#15803D]' : 'bg-[#C8D8CC]'
+                      }`}
+                    >
+                      <span
+                        className={`inline-block h-4 w-4 transform rounded-full bg-white shadow-xs transition-transform ${
+                          autoCacheMediaEnabled
+                            ? 'translate-x-6'
+                            : 'translate-x-1'
+                        }`}
+                      />
+                    </button>
+                  </div>
+
+                  {autoCacheMediaEnabled && onChangeAutoDownloadNetworkMode && (
+                    <div className="grid grid-cols-2 gap-1.5 pt-1">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          onChangeAutoDownloadNetworkMode('wifi_and_mobile')
+                        }
+                        className={`min-h-[34px] px-2.5 py-1.5 rounded-lg text-[11px] font-semibold border transition-colors ${
+                          autoDownloadNetworkMode === 'wifi_and_mobile'
+                            ? 'bg-[#15803D] text-white border-[#15803D]'
+                            : `${activeTheme.floatingSurfaceClass} ${activeTheme.sidebarPrimaryTextClass} ${activeTheme.floatingBorderClass}`
+                        }`}
+                      >
+                        Wi-Fi + Mobile Data
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          onChangeAutoDownloadNetworkMode('wifi_only')
+                        }
+                        className={`min-h-[34px] px-2.5 py-1.5 rounded-lg text-[11px] font-semibold border transition-colors ${
+                          autoDownloadNetworkMode === 'wifi_only'
+                            ? 'bg-[#15803D] text-white border-[#15803D]'
+                            : `${activeTheme.floatingSurfaceClass} ${activeTheme.sidebarPrimaryTextClass} ${activeTheme.floatingBorderClass}`
+                        }`}
+                      >
+                        Wi-Fi Only
+                      </button>
+                    </div>
+                  )}
+
+                  {cacheStats.count > 0 && (
+                    <p
+                      className={`text-[10px] font-mono tabular-nums ${activeTheme.sidebarMutedTextClass}`}
+                    >
+                      Saved offline: {cacheStats.count} item
+                      {cacheStats.count === 1 ? '' : 's'}
+                      {cacheStats.videoCount > 0
+                        ? ` (${cacheStats.videoCount} video${cacheStats.videoCount === 1 ? '' : 's'})`
+                        : ''}{' '}
+                      · {formatBytesCompact(cacheStats.totalBytes)} /{' '}
+                      {formatBytesCompact(MAX_MEDIA_CACHE_BYTES)}
+                    </p>
+                  )}
                 </div>
               )}
 
@@ -2909,9 +3022,9 @@ export const SafetyShieldModal: React.FC<SafetyShieldModalProps> = ({
                       Offline Media &amp; Encrypted Backup
                     </h3>
                     <p className="text-[11px] text-[#4A6355] leading-snug mt-0.5">
-                      Save watermarked photos, voice notes &amp; PDFs (≤ 5 MB)
-                      locally or export an encrypted backup directly to your
-                      device with zero Supabase storage.
+                      Save watermarked photos, chat videos (≤ 25 MB, kept offline
+                      after 24h cloud auto-delete), voice notes &amp; PDFs (≤ 5 MB)
+                      locally or export an encrypted backup directly to your device.
                     </p>
                   </div>
                 </div>
@@ -2935,18 +3048,18 @@ export const SafetyShieldModal: React.FC<SafetyShieldModalProps> = ({
                 </p>
               </div>
 
-              {/* Auto-Cache Toggle & Local Cache Size */}
+              {/* Auto-Download Media Toggle & Local Cache Size */}
               {onToggleAutoCacheMedia && (
                 <div className="rounded-xl border border-[#E2EBE4] bg-white p-3 space-y-2.5">
                   <div className="flex items-center justify-between gap-3">
                     <div className="min-w-0">
                       <p className="text-xs font-semibold text-[#0F2419]">
-                        Auto-Cache Chat Media Offline
+                        Auto-Download Media (Wi-Fi / Mobile Data)
                       </p>
                       <p className="text-[11px] text-[#4A6355] leading-snug">
-                        Caches watermarked photos, voice notes &amp; PDFs (≤ 5
-                        MB) on this device so they remain viewable after 30-day
-                        cleanup.
+                        Resumable local caching for incoming photos, videos (≤ 25 MB),
+                        voice notes &amp; PDFs so videos stay watchable even after 24h
+                        cloud auto-delete.
                       </p>
                     </div>
                     <button
@@ -2971,14 +3084,48 @@ export const SafetyShieldModal: React.FC<SafetyShieldModalProps> = ({
                     </button>
                   </div>
 
+                  {autoCacheMediaEnabled && onChangeAutoDownloadNetworkMode && (
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          onChangeAutoDownloadNetworkMode('wifi_and_mobile')
+                        }
+                        className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold border transition-colors ${
+                          autoDownloadNetworkMode === 'wifi_and_mobile'
+                            ? 'bg-[#15803D] text-white border-[#15803D]'
+                            : 'bg-[#F2F6F3] text-[#4A6355] border-[#E2EBE4]'
+                        }`}
+                      >
+                        Wi-Fi + Mobile Data
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          onChangeAutoDownloadNetworkMode('wifi_only')
+                        }
+                        className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold border transition-colors ${
+                          autoDownloadNetworkMode === 'wifi_only'
+                            ? 'bg-[#15803D] text-white border-[#15803D]'
+                            : 'bg-[#F2F6F3] text-[#4A6355] border-[#E2EBE4]'
+                        }`}
+                      >
+                        Wi-Fi Only
+                      </button>
+                    </div>
+                  )}
+
                   <div className="pt-2 border-t border-[#E2EBE4]/80 flex items-center justify-between gap-2 text-[11px]">
                     <span className="font-mono tabular-nums text-[#4A6355]">
                       Cache: {cacheStats.count} item
-                      {cacheStats.count === 1 ? '' : 's'} ·{' '}
-                      {formatBytesCompact(cacheStats.totalBytes)} /{' '}
+                      {cacheStats.count === 1 ? '' : 's'}
+                      {cacheStats.videoCount > 0
+                        ? ` (${cacheStats.videoCount} vid)`
+                        : ''}{' '}
+                      · {formatBytesCompact(cacheStats.totalBytes)} /{' '}
                       {formatBytesCompact(MAX_MEDIA_CACHE_BYTES)}
                       {cacheStats.restoredMessageCount > 0
-                        ? ` · ${cacheStats.restoredMessageCount} restored msg`
+                        ? ` · ${cacheStats.restoredMessageCount} local msg`
                         : ''}
                     </span>
                     <button

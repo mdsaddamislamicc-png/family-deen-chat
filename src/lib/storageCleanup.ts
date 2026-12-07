@@ -423,6 +423,147 @@ export async function cleanupExpiredVerificationVideos(): Promise<VerificationCl
   }
 }
 
+export interface OldChatMediaPreview {
+  retentionDays: number;
+  cutoffIso: string;
+  fileCount: number;
+  messageCount: number;
+  totalBytes: number;
+  oldestCreatedAt: string | null;
+  error: string | null;
+}
+
+/**
+ * Dry-run scan of chat media older than `retentionDays` in `chat-media` storage
+ * and `messages` (strictly excluding protected SOS evidence paths).
+ * Does NOT delete any files or modify any database rows.
+ */
+export async function previewOldChatMedia(
+  retentionDays: number
+): Promise<OldChatMediaPreview> {
+  const safeDays = Math.max(1, Math.floor(retentionDays));
+  const cutoffDate = new Date(Date.now() - safeDays * ONE_DAY_MS);
+  const cutoffIso = cutoffDate.toISOString();
+
+  try {
+    const protectedSosPaths = new Set<string>();
+    try {
+      const { data: sosRows } = await supabase
+        .from('sos_alerts')
+        .select('photo_path, photo_url, voice_note_path, voice_note_url');
+      if (sosRows) {
+        for (const row of sosRows as Array<{
+          photo_path?: string | null;
+          photo_url?: string | null;
+          voice_note_path?: string | null;
+          voice_note_url?: string | null;
+        }>) {
+          if (row.photo_path) protectedSosPaths.add(row.photo_path);
+          if (row.voice_note_path) protectedSosPaths.add(row.voice_note_path);
+          const photoUrlPath = extractStoragePathFromUrl(
+            row.photo_url,
+            'chat-media'
+          );
+          if (photoUrlPath) protectedSosPaths.add(photoUrlPath);
+          const voiceUrlPath = extractStoragePathFromUrl(
+            row.voice_note_url,
+            'chat-media'
+          );
+          if (voiceUrlPath) protectedSosPaths.add(voiceUrlPath);
+        }
+      }
+    } catch {
+      // Non-fatal if sos_alerts table is not created yet
+    }
+
+    const [msgQueryRes, bucketOldEntries] = await Promise.all([
+      supabase
+        .from('messages')
+        .select('id, media_url, media_path, created_at')
+        .not('media_url', 'is', null)
+        .lt('created_at', cutoffIso)
+        .order('created_at', { ascending: true }),
+      listExpiredBucketFiles('chat-media', cutoffDate.getTime(), {
+        protectSosSubfolders: true,
+      }),
+    ]);
+
+    const uniquePaths = new Set<string>();
+    const sizeByPath = new Map<string, number>();
+
+    for (const item of bucketOldEntries) {
+      if (
+        !item.path ||
+        isProtectedSosStoragePath(item.path) ||
+        protectedSosPaths.has(item.path)
+      ) {
+        continue;
+      }
+      uniquePaths.add(item.path);
+      sizeByPath.set(
+        item.path,
+        Math.max(sizeByPath.get(item.path) || 0, item.sizeBytes || 0)
+      );
+    }
+
+    let messageCount = 0;
+    let oldestCreatedAt: string | null = null;
+    if (!msgQueryRes.error && msgQueryRes.data) {
+      for (const msg of msgQueryRes.data as Array<{
+        id: string;
+        media_url: string | null;
+        media_path?: string | null;
+        created_at?: string | null;
+      }>) {
+        const path =
+          msg.media_path ||
+          extractStoragePathFromUrl(msg.media_url, 'chat-media');
+        if (
+          path &&
+          (isProtectedSosStoragePath(path) || protectedSosPaths.has(path))
+        ) {
+          continue;
+        }
+        messageCount += 1;
+        if (!oldestCreatedAt && msg.created_at) {
+          oldestCreatedAt = msg.created_at;
+        }
+        if (path) {
+          uniquePaths.add(path);
+        }
+      }
+    }
+
+    let totalBytes = 0;
+    for (const bytes of sizeByPath.values()) {
+      totalBytes += bytes;
+    }
+
+    return {
+      retentionDays: safeDays,
+      cutoffIso,
+      fileCount: uniquePaths.size,
+      messageCount,
+      totalBytes,
+      oldestCreatedAt,
+      error: msgQueryRes.error ? msgQueryRes.error.message : null,
+    };
+  } catch (err) {
+    return {
+      retentionDays: safeDays,
+      cutoffIso,
+      fileCount: 0,
+      messageCount: 0,
+      totalBytes: 0,
+      oldestCreatedAt: null,
+      error:
+        err instanceof Error
+          ? err.message
+          : 'Unable to scan old chat media.',
+    };
+  }
+}
+
 export interface ChatMediaCleanupResult {
   deletedStorageFiles: number;
   clearedMessageRecords: number;
@@ -431,7 +572,7 @@ export interface ChatMediaCleanupResult {
 }
 
 /**
- * Purges chat images/media older than 30 days from `chat-media` storage and
+ * Purges chat images/media older than `retentionDays` from `chat-media` storage and
  * clears `media_url` on `messages` while keeping every text message intact.
  */
 export async function cleanupOldChatMedia(
@@ -864,6 +1005,7 @@ export interface FullMediaCleanupSummary {
   chatMediaFilesRemoved: number;
   chatMediaDbCleared: number;
   chatMediaBytesFreed: number;
+  chatMediaRetentionDays?: number;
   safeCheckInSelfiesRemoved?: number;
   safeCheckInBytesFreed?: number;
   estimatedBytesFreed: number;
@@ -873,8 +1015,10 @@ export interface FullMediaCleanupSummary {
 
 export async function runFullMediaStorageCleanup(options?: {
   includeChatMedia?: boolean;
+  chatMediaDays?: number;
 }): Promise<FullMediaCleanupSummary> {
   const includeChatMedia = options?.includeChatMedia ?? true;
+  const chatMediaDays = Math.max(1, Math.floor(options?.chatMediaDays ?? 30));
   const errors: string[] = [];
 
   const verRes = await cleanupExpiredVerificationVideos();
@@ -894,7 +1038,7 @@ export async function runFullMediaStorageCleanup(options?: {
   };
 
   if (includeChatMedia) {
-    chatRes = await cleanupOldChatMedia(30);
+    chatRes = await cleanupOldChatMedia(chatMediaDays);
     if (chatRes.error) errors.push(chatRes.error);
   }
 
@@ -915,6 +1059,7 @@ export async function runFullMediaStorageCleanup(options?: {
     chatMediaFilesRemoved: chatRes.deletedStorageFiles,
     chatMediaDbCleared: chatRes.clearedMessageRecords,
     chatMediaBytesFreed: chatRes.freedBytes,
+    chatMediaRetentionDays: chatMediaDays,
     safeCheckInSelfiesRemoved: safeRes.deletedStorageFiles,
     safeCheckInBytesFreed: safeRes.freedBytes,
     estimatedBytesFreed:

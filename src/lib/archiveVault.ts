@@ -25,6 +25,12 @@ import {
   savePdfToDownloads,
 } from './capacitorBridge';
 import { publishSavedDownloadBanner } from './unifiedDownload';
+import {
+  ChatMediaCleanupResult,
+  cleanupOldChatMedia,
+  OldChatMediaPreview,
+  previewOldChatMedia,
+} from './storageCleanup';
 
 const A4_PX_WIDTH = 1654; // 200 DPI A4 width
 const A4_PX_HEIGHT = 2339; // 200 DPI A4 height
@@ -133,6 +139,51 @@ export function formatArchiveBytes(bytes: number): string {
   return `${mb.toFixed(2)} MB`;
 }
 
+export function formatArchiveMb(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '0.00 MB';
+  const mb = bytes / (1024 * 1024);
+  if (mb < 0.01) {
+    const kb = Math.max(0.1, bytes / 1024);
+    return `${kb.toFixed(1)} KB (<0.01 MB)`;
+  }
+  return `${mb.toFixed(2)} MB`;
+}
+
+export interface CustomArchiveWindow {
+  sinceIso: string;
+  untilIso: string;
+  fileName: string;
+  monthKey: string;
+  periodLabel: string;
+}
+
+export function buildPreCleanupArchiveWindow(
+  retentionDays: number,
+  kind: 'manual' | 'auto' = 'manual'
+): CustomArchiveWindow {
+  const safeDays = Math.max(1, Math.floor(retentionDays));
+  const now = new Date();
+  const cutoff = new Date(now.getTime() - safeDays * 24 * 60 * 60 * 1000);
+  const todayStamp = now.toISOString().slice(0, 10);
+  const cutoffStamp = cutoff.toISOString().slice(0, 10);
+  const hh = String(now.getHours()).padStart(2, '0');
+  const mm = String(now.getMinutes()).padStart(2, '0');
+  const fileName =
+    kind === 'auto'
+      ? `AutoBackup_Over${safeDays}d_${todayStamp}.pdf`
+      : `PreCleanup_Over${safeDays}d_${todayStamp}_${hh}${mm}.pdf`;
+  return {
+    sinceIso: '2020-01-01T00:00:00.000Z',
+    untilIso: cutoff.toISOString(),
+    fileName,
+    monthKey: cutoffStamp.slice(0, 7),
+    periodLabel:
+      kind === 'auto'
+        ? `Auto Pre-Deletion Backup (Older than ${safeDays} Days · up to ${cutoffStamp})`
+        : `Pre-Deletion Cleanup Backup (Older than ${safeDays} Days · up to ${cutoffStamp})`,
+  };
+}
+
 export function getDefaultArchiveMonthKey(): string {
   const now = new Date();
   const y = now.getFullYear();
@@ -231,6 +282,166 @@ export async function verifyArchiveMasterPassword(
 ): Promise<boolean> {
   if (!candidate || !storedHash) return false;
   return verifyVaultSecretHash(candidate, storedHash);
+}
+
+const AUTO_ARCHIVE_PWD_KEY_PREFIX = 'fdc_archive_auto_pwd_v1_';
+const AUTO_ARCHIVE_30D_DATE_KEY_PREFIX = 'fdc_last_auto30d_pdf_date_v1_';
+
+function bytesToBase64(bytes: Uint8Array): string {
+  let binary = '';
+  for (let i = 0; i < bytes.length; i += 1) {
+    binary += String.fromCharCode(bytes[i]);
+  }
+  return btoa(binary);
+}
+
+function base64ToBytes(b64: string): Uint8Array {
+  const binary = atob(b64);
+  const out = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i += 1) {
+    out[i] = binary.charCodeAt(i);
+  }
+  return out;
+}
+
+async function deriveLocalArchiveAesKey(
+  adminId: string,
+  salt: Uint8Array
+): Promise<CryptoKey> {
+  const origin =
+    typeof window !== 'undefined' && window.location?.origin
+      ? window.location.origin
+      : 'capacitor://localhost';
+  const seed = new TextEncoder().encode(
+    `${adminId}::${origin}::fdc-archive-master-v1`
+  );
+  const baseKey = await crypto.subtle.importKey(
+    'raw',
+    seed,
+    'PBKDF2',
+    false,
+    ['deriveKey']
+  );
+  const saltCopy = new Uint8Array(salt.length);
+  saltCopy.set(salt);
+  return crypto.subtle.deriveKey(
+    {
+      name: 'PBKDF2',
+      salt: saltCopy,
+      iterations: 100000,
+      hash: 'SHA-256',
+    },
+    baseKey,
+    { name: 'AES-GCM', length: 256 },
+    false,
+    ['encrypt', 'decrypt']
+  );
+}
+
+export function hasSavedArchiveMasterPassword(adminId?: string | null): boolean {
+  if (!adminId || typeof window === 'undefined') return false;
+  try {
+    return Boolean(
+      window.localStorage.getItem(`${AUTO_ARCHIVE_PWD_KEY_PREFIX}${adminId}`)
+    );
+  } catch {
+    return false;
+  }
+}
+
+export function clearSavedArchiveMasterPassword(adminId?: string | null): void {
+  if (!adminId || typeof window === 'undefined') return;
+  try {
+    window.localStorage.removeItem(`${AUTO_ARCHIVE_PWD_KEY_PREFIX}${adminId}`);
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+/**
+ * Encrypts and stores the verified Super Admin Archive Master Password locally
+ * on this device (AES-256-GCM + PBKDF2) so 1-tap cleanup backup and automatic
+ * 30-day pre-deletion PDF backups can run seamlessly without plaintext storage.
+ */
+export async function saveAutoArchivePasswordLocally(
+  adminId: string,
+  password: string
+): Promise<boolean> {
+  if (
+    !adminId ||
+    !isValidVaultSecret(password) ||
+    typeof window === 'undefined' ||
+    !globalThis.crypto?.subtle
+  ) {
+    return false;
+  }
+  try {
+    const salt = new Uint8Array(16);
+    const iv = new Uint8Array(12);
+    crypto.getRandomValues(salt);
+    crypto.getRandomValues(iv);
+    const key = await deriveLocalArchiveAesKey(adminId, salt);
+    const plaintext = new TextEncoder().encode(password);
+    const ciphertext = await crypto.subtle.encrypt(
+      { name: 'AES-GCM', iv },
+      key,
+      plaintext
+    );
+    window.localStorage.setItem(
+      `${AUTO_ARCHIVE_PWD_KEY_PREFIX}${adminId}`,
+      JSON.stringify({
+        v: 1,
+        s: bytesToBase64(salt),
+        iv: bytesToBase64(iv),
+        ct: bytesToBase64(new Uint8Array(ciphertext)),
+      })
+    );
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export async function loadSavedArchiveMasterPassword(
+  adminId?: string | null
+): Promise<string | null> {
+  if (
+    !adminId ||
+    typeof window === 'undefined' ||
+    !globalThis.crypto?.subtle
+  ) {
+    return null;
+  }
+  try {
+    const raw = window.localStorage.getItem(
+      `${AUTO_ARCHIVE_PWD_KEY_PREFIX}${adminId}`
+    );
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as {
+      v?: number;
+      s?: string;
+      iv?: string;
+      ct?: string;
+    };
+    if (parsed?.v !== 1 || !parsed.s || !parsed.iv || !parsed.ct) return null;
+    const salt = base64ToBytes(parsed.s);
+    const ivBytes = base64ToBytes(parsed.iv);
+    const iv = new Uint8Array(ivBytes.length);
+    iv.set(ivBytes);
+    const ctBytes = base64ToBytes(parsed.ct);
+    const ct = new Uint8Array(ctBytes.length);
+    ct.set(ctBytes);
+    const key = await deriveLocalArchiveAesKey(adminId, salt);
+    const decrypted = await crypto.subtle.decrypt(
+      { name: 'AES-GCM', iv },
+      key,
+      ct
+    );
+    const password = new TextDecoder().decode(decrypted);
+    return isValidVaultSecret(password) ? password : null;
+  } catch {
+    return null;
+  }
 }
 
 function generateRandomOwnerPassword(): string {
@@ -648,6 +859,7 @@ export async function generateEncryptedMonthlyArchivePdf(options: {
   fallbackMessages?: ChatMessage[];
   periodMode: 'rolling_30d' | 'month';
   monthKey?: string;
+  customWindow?: CustomArchiveWindow;
   stageInBucket?: boolean;
   onProgress?: (progress: ArchiveGenerationProgress) => void;
 }): Promise<GeneratedMonthlyArchiveResult> {
@@ -658,6 +870,7 @@ export async function generateEncryptedMonthlyArchivePdf(options: {
     fallbackMessages = [],
     periodMode,
     monthKey: requestedMonthKey,
+    customWindow,
     stageInBucket = true,
     onProgress,
   } = options;
@@ -666,10 +879,12 @@ export async function generateEncryptedMonthlyArchivePdf(options: {
     throw new Error('Archive Master Password is invalid or not unlocked.');
   }
 
-  const windowInfo = buildArchiveWindowFromSelection({
-    mode: periodMode,
-    monthKey: requestedMonthKey,
-  });
+  const windowInfo =
+    customWindow ||
+    buildArchiveWindowFromSelection({
+      mode: periodMode,
+      monthKey: requestedMonthKey,
+    });
 
   const profileNameMap = new Map<string, string>();
   for (const p of profiles) {
@@ -1860,3 +2075,237 @@ export async function openNativeArchivePdf(
   return openSavedNativePdf(cacheFileName, mode, displayName);
 }
 
+export interface BackupAndCleanProgress {
+  phase: ArchiveGenerationProgress['phase'] | 'deleting';
+  label: string;
+  percent: number;
+}
+
+export interface BackupAndCleanResult {
+  ok: boolean;
+  archiveResult: GeneratedMonthlyArchiveResult | null;
+  cleanupResult: ChatMediaCleanupResult | null;
+  error: string | null;
+}
+
+/**
+ * Generates a password-encrypted PDF archive of all threads & compressed photo
+ * thumbnails older than `retentionDays`, uploads it to the private `admin-archives`
+ * bucket (PDF Archives Vault), and ONLY AFTER the PDF is safely stored does it
+ * permanently purge those media files from `chat-media` storage and DB links.
+ */
+export async function backupAndCleanOldChatMedia(options: {
+  retentionDays: number;
+  archiveMasterPassword: string;
+  currentUser: FamilyProfile;
+  profiles: FamilyProfile[];
+  fallbackMessages?: ChatMessage[];
+  kind?: 'manual' | 'auto';
+  onProgress?: (progress: BackupAndCleanProgress) => void;
+}): Promise<BackupAndCleanResult> {
+  const {
+    retentionDays,
+    archiveMasterPassword,
+    currentUser,
+    profiles,
+    fallbackMessages = [],
+    kind = 'manual',
+    onProgress,
+  } = options;
+
+  const safeDays = Math.max(1, Math.floor(retentionDays));
+  const customWindow = buildPreCleanupArchiveWindow(safeDays, kind);
+
+  try {
+    const archiveResult = await generateEncryptedMonthlyArchivePdf({
+      archiveMasterPassword,
+      currentUser,
+      profiles,
+      fallbackMessages,
+      periodMode: 'rolling_30d',
+      customWindow,
+      stageInBucket: true,
+      onProgress: (p) =>
+        onProgress?.({
+          phase: p.phase,
+          label: p.label,
+          percent: Math.min(88, Math.round(p.percent * 0.88)),
+        }),
+    });
+
+    if (!archiveResult.stagedPath) {
+      return {
+        ok: false,
+        archiveResult,
+        cleanupResult: null,
+        error:
+          archiveResult.stagedError ||
+          'Encrypted PDF could not be saved to PDF Archives bucket. Original media was NOT deleted.',
+      };
+    }
+
+    onProgress?.({
+      phase: 'deleting',
+      label: `Encrypted PDF saved (${archiveResult.fileName}). Deleting media older than ${safeDays} days...`,
+      percent: 94,
+    });
+
+    const cleanupResult = await cleanupOldChatMedia(safeDays);
+    onProgress?.({
+      phase: 'deleting',
+      label: 'Backup & media cleanup complete.',
+      percent: 100,
+    });
+
+    return {
+      ok: !cleanupResult.error,
+      archiveResult,
+      cleanupResult,
+      error: cleanupResult.error,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      archiveResult: null,
+      cleanupResult: null,
+      error:
+        err instanceof Error
+          ? err.message
+          : 'Backup failed. Original media was NOT deleted.',
+    };
+  }
+}
+
+export interface AutoClean30dWithPdfResult {
+  status:
+    | 'cleaned'
+    | 'nothing_to_clean'
+    | 'skipped_no_password'
+    | 'skipped_busy'
+    | 'error';
+  preview?: OldChatMediaPreview;
+  archiveFileName?: string | null;
+  archiveStagedPath?: string | null;
+  cleanupResult?: ChatMediaCleanupResult | null;
+  message?: string;
+}
+
+let autoClean30dInFlight = false;
+
+/**
+ * Safe automatic 30-day chat media cleanup for Super Admin:
+ * Checks if any media >30d exists; if so, ALWAYS ensures a password-encrypted
+ * PDF backup exists in `admin-archives` before permanently deleting old media.
+ * If no verified saved Master Password is available on this device, it skips
+ * deleting >30d chat media so nothing is ever lost without a PDF backup.
+ */
+export async function runAutoClean30dWithPdfBackup(options: {
+  currentUser: FamilyProfile;
+  profiles: FamilyProfile[];
+  fallbackMessages?: ChatMessage[];
+}): Promise<AutoClean30dWithPdfResult> {
+  if (autoClean30dInFlight) {
+    return { status: 'skipped_busy' };
+  }
+  autoClean30dInFlight = true;
+  try {
+    const { currentUser, profiles, fallbackMessages = [] } = options;
+    const preview = await previewOldChatMedia(30);
+    if (preview.error) {
+      return { status: 'error', preview, message: preview.error };
+    }
+    if (preview.fileCount === 0 && preview.messageCount === 0) {
+      return { status: 'nothing_to_clean', preview };
+    }
+
+    const [pwdStatus, savedPwd] = await Promise.all([
+      getArchiveMasterPasswordStatus(currentUser.id),
+      loadSavedArchiveMasterPassword(currentUser.id),
+    ]);
+
+    if (!pwdStatus.configured || !pwdStatus.hash || !savedPwd) {
+      return {
+        status: 'skipped_no_password',
+        preview,
+        message:
+          'Unlock or set your Archive Master Password once so automatic 30-day cleanup can save an encrypted PDF backup first.',
+      };
+    }
+
+    const valid = await verifyArchiveMasterPassword(savedPwd, pwdStatus.hash);
+    if (!valid) {
+      clearSavedArchiveMasterPassword(currentUser.id);
+      return {
+        status: 'skipped_no_password',
+        preview,
+        message:
+          'Archive Master Password changed. Unlock it once to resume automatic 30-day encrypted PDF backup.',
+      };
+    }
+
+    const todayStamp = new Date().toISOString().slice(0, 10);
+    const expectedAutoName = `AutoBackup_Over30d_${todayStamp}.pdf`;
+    const dateKey = `${AUTO_ARCHIVE_30D_DATE_KEY_PREFIX}${currentUser.id}`;
+
+    let alreadyBackedUpToday = false;
+    try {
+      if (window.localStorage.getItem(dateKey) === todayStamp) {
+        const staged = await listStagedMonthlyArchives(currentUser.id);
+        alreadyBackedUpToday = staged.items.some(
+          (item) => item.name === expectedAutoName
+        );
+      }
+    } catch {
+      alreadyBackedUpToday = false;
+    }
+
+    if (alreadyBackedUpToday) {
+      const cleanupResult = await cleanupOldChatMedia(30);
+      return {
+        status: cleanupResult.error ? 'error' : 'cleaned',
+        preview,
+        archiveFileName: expectedAutoName,
+        cleanupResult,
+        message: cleanupResult.error || undefined,
+      };
+    }
+
+    const backupRes = await backupAndCleanOldChatMedia({
+      retentionDays: 30,
+      archiveMasterPassword: savedPwd,
+      currentUser,
+      profiles,
+      fallbackMessages,
+      kind: 'auto',
+    });
+
+    if (backupRes.archiveResult?.stagedPath) {
+      try {
+        window.localStorage.setItem(dateKey, todayStamp);
+      } catch {
+        // Ignore storage quota errors
+      }
+    }
+
+    if (!backupRes.ok) {
+      return {
+        status: 'error',
+        preview,
+        archiveFileName: backupRes.archiveResult?.fileName ?? null,
+        archiveStagedPath: backupRes.archiveResult?.stagedPath ?? null,
+        cleanupResult: backupRes.cleanupResult,
+        message: backupRes.error || 'Auto-backup failed; >30d media preserved.',
+      };
+    }
+
+    return {
+      status: 'cleaned',
+      preview,
+      archiveFileName: backupRes.archiveResult?.fileName ?? null,
+      archiveStagedPath: backupRes.archiveResult?.stagedPath ?? null,
+      cleanupResult: backupRes.cleanupResult,
+    };
+  } finally {
+    autoClean30dInFlight = false;
+  }
+}

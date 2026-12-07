@@ -60,9 +60,11 @@ import {
   ActivityAuditLog,
   ChatMessage,
   ChatRequest,
+  DELETED_FOR_EVERYONE_SENTINEL,
   fetchSuperAdminDualSecretHashes,
   fetchSuperAdminMasterPinHash,
   FamilyProfile,
+  isDeletedMessage,
   isHelperAdminMenuAuthorized,
   isHelperAdminProfile,
   isProtectedSuperAdmin,
@@ -73,6 +75,7 @@ import {
   ModerationLog,
   saveSuperAdminMasterPinHash,
   SosAlertRecord,
+  supabase,
   SuperAdminDualSecretHashes,
   SUPABASE_ACTIVITY_AUDIT_SQL,
   SUPABASE_ADMIN_MODERATION_SQL,
@@ -98,15 +101,23 @@ import {
 import {
   ArchiveGenerationProgress,
   ArchiveMasterPasswordStatus,
+  backupAndCleanOldChatMedia,
+  BackupAndCleanProgress,
+  clearSavedArchiveMasterPassword,
   downloadStagedArchiveBlob,
   formatArchiveBytes,
+  formatArchiveMb,
   GeneratedMonthlyArchiveResult,
   generateEncryptedMonthlyArchivePdf,
   getArchiveMasterPasswordStatus,
   getDefaultArchiveMonthKey,
+  hasSavedArchiveMasterPassword,
   listStagedMonthlyArchives,
+  loadSavedArchiveMasterPassword,
   openNativeArchivePdf,
   purgeStagedArchiveFromBucket,
+  runAutoClean30dWithPdfBackup,
+  saveAutoArchivePasswordLocally,
   setArchiveMasterPassword,
   StagedArchiveItem,
   triggerLocalPdfDownload,
@@ -128,6 +139,7 @@ import {
 import {
   DEFAULT_SAFE_FEEDBACK_NOTE,
   DEFAULT_VIOLATION_TRAINING_NOTE,
+  extractChatMediaStoragePath,
   extractMessageIdFromEvidencePath,
   formatBanCooldownRemaining,
   readConfirmedViolationLogsMap,
@@ -155,8 +167,11 @@ import {
   resolveDeviceDisplayInfo,
 } from '../lib/deviceTelemetry';
 import {
+  cleanupOldChatMedia,
   FullMediaCleanupSummary,
   getAutoCleanOldChatMediaEnabled,
+  OldChatMediaPreview,
+  previewOldChatMedia,
   setAutoCleanOldChatMediaEnabled,
 } from '../lib/storageCleanup';
 import { AdminDeviceMaps } from './AdminDeviceMaps';
@@ -178,6 +193,7 @@ import { VerificationVideoPlayer } from './VerificationVideoPlayer';
 type AdminTab =
   | 'members'
   | 'pending'
+  | 'appeals'
   | 'videos'
   | 'broadcast'
   | 'activity'
@@ -260,6 +276,7 @@ interface SuperAdminDashboardModalProps {
   }) => Promise<void>;
   onRunMediaCleanup: (options?: {
     includeChatMedia?: boolean;
+    chatMediaDays?: number;
     silent?: boolean;
   }) => Promise<FullMediaCleanupSummary>;
   onRetryConnection: () => Promise<void>;
@@ -434,6 +451,44 @@ export const SuperAdminDashboardModal: React.FC<
   const [markingSafeLogId, setMarkingSafeLogId] = useState<string | null>(null);
   const [purgingMediaKey, setPurgingMediaKey] = useState<string | null>(null);
   const [showActiveMediaPurge, setShowActiveMediaPurge] = useState(false);
+  const [selectedActiveMediaIds, setSelectedActiveMediaIds] = useState<
+    string[]
+  >([]);
+  const [bulkPurgeMode, setBulkPurgeMode] = useState<null | 'clean' | 'strike'>(
+    null
+  );
+  const [bulkPurgeProgress, setBulkPurgeProgress] = useState<string | null>(
+    null
+  );
+  const [bulkPurgeNotice, setBulkPurgeNotice] = useState<string | null>(null);
+  const [locallyCleanedMediaIds, setLocallyCleanedMediaIds] = useState<
+    Record<string, boolean>
+  >({});
+  const [adminNowMs, setAdminNowMs] = useState<number>(() => Date.now());
+  const [appealsFilter, setAppealsFilter] = useState<'pending' | 'all'>('pending');
+  const [appealReplyDrafts, setAppealReplyDrafts] = useState<
+    Record<string, string>
+  >({});
+  const [busyAppealId, setBusyAppealId] = useState<string | null>(null);
+  const [appealActionNotice, setAppealActionNotice] = useState<string | null>(
+    null
+  );
+  const [localAppealResolutions, setLocalAppealResolutions] = useState<
+    Record<
+      string,
+      { status: 'replied' | 'approved' | 'rejected'; text: string; at: string }
+    >
+  >(() => {
+    if (typeof window === 'undefined') return {};
+    try {
+      const raw = window.localStorage.getItem('fdc_admin_appeal_resolutions_v1');
+      if (!raw) return {};
+      const parsed = JSON.parse(raw);
+      return parsed && typeof parsed === 'object' ? parsed : {};
+    } catch {
+      return {};
+    }
+  });
   const [thumbnailUrls, setThumbnailUrls] = useState<
     Record<string, string | null>
   >({});
@@ -580,8 +635,32 @@ export const SuperAdminDashboardModal: React.FC<
   const [busyStagedPath, setBusyStagedPath] = useState<string | null>(null);
   const [confirmPurgePath, setConfirmPurgePath] = useState<string | null>(null);
   const [archiveNotice, setArchiveNotice] = useState<string | null>(null);
-  const [confirmCleanupWithoutArchive, setConfirmCleanupWithoutArchive] =
+  const [archivePasswordSavedLocally, setArchivePasswordSavedLocally] =
     useState(false);
+  const [autoClean30dNotice, setAutoClean30dNotice] = useState<string | null>(
+    null
+  );
+  const [cleanupConfirmDays, setCleanupConfirmDays] = useState<
+    7 | 15 | 30 | null
+  >(null);
+  const [cleanupPreviewLoading, setCleanupPreviewLoading] = useState(false);
+  const [cleanupPreview, setCleanupPreview] =
+    useState<OldChatMediaPreview | null>(null);
+  const [cleanupDialogBusyMode, setCleanupDialogBusyMode] = useState<
+    'backup_delete' | 'delete_only' | null
+  >(null);
+  const [cleanupDialogProgress, setCleanupDialogProgress] =
+    useState<BackupAndCleanProgress | null>(null);
+  const [cleanupDialogError, setCleanupDialogError] = useState<string | null>(
+    null
+  );
+  const [cleanupInlinePassword, setCleanupInlinePassword] = useState('');
+  const [cleanupInlinePasswordConfirm, setCleanupInlinePasswordConfirm] =
+    useState('');
+  const [cleanupInlineShowPassword, setCleanupInlineShowPassword] =
+    useState(false);
+  const cleanupPreviewReqRef = useRef(0);
+  const manualVaultLockedRef = useRef(false);
 
   const wasOpenedRef = useRef(false);
   const thumbnailFetchedIdsRef = useRef<Set<string>>(new Set());
@@ -902,7 +981,7 @@ export const SuperAdminDashboardModal: React.FC<
   }, [isSuperAdminMode, activeTab]);
 
   // Load Archive Vault status & staged PDFs when Super Admin opens Database & SQL tab
-  const refreshArchiveVaultState = async (uid: string) => {
+  const refreshArchiveVaultState = useCallback(async (uid: string) => {
     setArchiveLoadingStatus(true);
     setLoadingStagedArchives(true);
     try {
@@ -914,11 +993,34 @@ export const SuperAdminDashboardModal: React.FC<
       setStagedArchives(stagedRes.items);
       setStagedTotalBytes(stagedRes.totalBytes);
       setStagedBucketMissing(stagedRes.bucketMissing);
+
+      if (pwdStatus.configured && pwdStatus.hash) {
+        const savedPwd = await loadSavedArchiveMasterPassword(uid);
+        if (savedPwd) {
+          const valid = await verifyArchiveMasterPassword(
+            savedPwd,
+            pwdStatus.hash
+          );
+          if (valid) {
+            setArchivePasswordSavedLocally(true);
+            if (!manualVaultLockedRef.current) {
+              setArchiveUnlockedPassword((prev) => prev || savedPwd);
+            }
+          } else {
+            clearSavedArchiveMasterPassword(uid);
+            setArchivePasswordSavedLocally(false);
+          }
+        } else {
+          setArchivePasswordSavedLocally(false);
+        }
+      } else {
+        setArchivePasswordSavedLocally(hasSavedArchiveMasterPassword(uid));
+      }
     } finally {
       setArchiveLoadingStatus(false);
       setLoadingStagedArchives(false);
     }
-  };
+  }, []);
 
   const refreshUsageStats = useCallback(async (): Promise<AdminUsageStats | null> => {
     if (!isSuperAdminMode) return null;
@@ -940,7 +1042,11 @@ export const SuperAdminDashboardModal: React.FC<
   }, [isSuperAdminMode]);
 
   const executeMediaCleanupWithStats = useCallback(
-    async (includeChatMedia: boolean, silent: boolean) => {
+    async (
+      includeChatMedia: boolean,
+      silent: boolean,
+      chatMediaDays = 30
+    ) => {
       setCleaningMedia(true);
       try {
         const beforeStats =
@@ -948,6 +1054,7 @@ export const SuperAdminDashboardModal: React.FC<
           (await fetchAdminUsageStats().catch(() => null));
         const summary = await onRunMediaCleanup({
           includeChatMedia,
+          chatMediaDays,
           silent,
         });
         setLastCleanupSummary(summary);
@@ -990,22 +1097,77 @@ export const SuperAdminDashboardModal: React.FC<
     [onRunMediaCleanup]
   );
 
+  const openAgeCleanupDialog = useCallback(
+    async (days: 7 | 15 | 30) => {
+      if (!currentUser?.id) return;
+      const reqId = cleanupPreviewReqRef.current + 1;
+      cleanupPreviewReqRef.current = reqId;
+      setCleanupConfirmDays(days);
+      setCleanupPreview(null);
+      setCleanupPreviewLoading(true);
+      setCleanupDialogBusyMode(null);
+      setCleanupDialogProgress(null);
+      setCleanupDialogError(null);
+      setCleanupInlinePassword('');
+      setCleanupInlinePasswordConfirm('');
+      setCleanupInlineShowPassword(false);
+
+      const previewPromise = previewOldChatMedia(days);
+      if (!archivePasswordStatus || !archiveUnlockedPassword) {
+        void refreshArchiveVaultState(currentUser.id).catch(() => undefined);
+      }
+
+      try {
+        const res = await previewPromise;
+        if (cleanupPreviewReqRef.current !== reqId) return;
+        setCleanupPreview(res);
+        if (res.error) {
+          setCleanupDialogError(res.error);
+        }
+      } finally {
+        if (cleanupPreviewReqRef.current === reqId) {
+          setCleanupPreviewLoading(false);
+        }
+      }
+    },
+    [
+      currentUser?.id,
+      archivePasswordStatus,
+      archiveUnlockedPassword,
+      refreshArchiveVaultState,
+    ]
+  );
+
   useEffect(() => {
     if (!isOpen || !isSuperAdminMode || !currentUser?.id) {
+      manualVaultLockedRef.current = false;
       setArchiveUnlockedPassword(null);
       setArchiveUnlockInput('');
       setArchiveSetupDraft('');
       setArchiveSetupConfirm('');
       setArchiveRotatingPassword(false);
-      setConfirmCleanupWithoutArchive(false);
       setConfirmPurgePath(null);
+      setCleanupConfirmDays(null);
+      setCleanupPreview(null);
+      setCleanupDialogBusyMode(null);
+      setCleanupDialogProgress(null);
+      setCleanupDialogError(null);
+      setCleanupInlinePassword('');
+      setCleanupInlinePasswordConfirm('');
       return;
     }
     if (activeTab === 'database') {
       void refreshArchiveVaultState(currentUser.id);
       void refreshUsageStats();
     }
-  }, [isOpen, isSuperAdminMode, activeTab, currentUser?.id, refreshUsageStats]);
+  }, [
+    isOpen,
+    isSuperAdminMode,
+    activeTab,
+    currentUser?.id,
+    refreshArchiveVaultState,
+    refreshUsageStats,
+  ]);
 
   // Close 3-dot dropdown on outside click or Escape key
   useEffect(() => {
@@ -1577,15 +1739,61 @@ export const SuperAdminDashboardModal: React.FC<
     }
 
     if (justOpened && isSuperAdminMode) {
-      void executeMediaCleanupWithStats(autoClean30dChatMedia, true).catch(
-        () => undefined
-      );
+      void (async () => {
+        // 1. Clean expired 24h clips/selfies first without deleting >30d chat media
+        const baseSummary = await executeMediaCleanupWithStats(
+          false,
+          true
+        ).catch(() => null);
+        // 2. If 30-day auto-clean is ON, ALWAYS save an Encrypted PDF backup first
+        if (autoClean30dChatMedia && currentUser) {
+          const autoRes = await runAutoClean30dWithPdfBackup({
+            currentUser,
+            profiles,
+            fallbackMessages: chatMessages,
+          }).catch(() => null);
+          if (!autoRes) return;
+          if (autoRes.status === 'cleaned' && autoRes.cleanupResult) {
+            const c = autoRes.cleanupResult;
+            if (baseSummary) {
+              setLastCleanupSummary({
+                ...baseSummary,
+                chatMediaFilesRemoved: c.deletedStorageFiles,
+                chatMediaDbCleared: c.clearedMessageRecords,
+                chatMediaBytesFreed: c.freedBytes,
+                chatMediaRetentionDays: 30,
+                estimatedBytesFreed:
+                  (baseSummary.estimatedBytesFreed || 0) + c.freedBytes,
+                ranAt: new Date().toISOString(),
+              });
+            }
+            setAutoClean30dNotice(
+              `Auto-backup saved (${autoRes.archiveFileName || 'Encrypted PDF'}) in PDF Archives Vault & cleaned ${c.deletedStorageFiles} file(s) (>30d), freeing ${formatArchiveMb(c.freedBytes)}.`
+            );
+            void refreshArchiveVaultState(currentUser.id).catch(() => undefined);
+            void refreshUsageStats().catch(() => undefined);
+          } else if (autoRes.status === 'skipped_no_password') {
+            setAutoClean30dNotice(
+              `${autoRes.preview?.fileCount ?? 0} file(s) (${formatArchiveMb(autoRes.preview?.totalBytes ?? 0)}) are older than 30 days — preserved safely. ${autoRes.message || ''}`
+            );
+          } else if (autoRes.status === 'error' && autoRes.message) {
+            setAutoClean30dNotice(
+              `Auto 30-day backup paused (>30d media preserved): ${autoRes.message}`
+            );
+          }
+        }
+      })();
     }
   }, [
     isOpen,
     isSuperAdminMode,
     autoClean30dChatMedia,
+    currentUser,
+    profiles,
+    chatMessages,
     executeMediaCleanupWithStats,
+    refreshArchiveVaultState,
+    refreshUsageStats,
     stopAllBroadcastCaptures,
     clearBroadcastPendingMedia,
   ]);
@@ -1657,6 +1865,143 @@ export const SuperAdminDashboardModal: React.FC<
     };
   }, [isOpen, authorized, isSuperAdminMode, activeTab, moderationLogs]);
 
+  // Lightweight 1-second live cooldown ticker while modal is open & any member has an active timed ban
+  const hasAnyActiveMemberCooldown = useMemo(
+    () =>
+      profiles.some(
+        (p) =>
+          !isProtectedSuperAdmin(p) &&
+          !p.is_permanently_blocked &&
+          Boolean(p.ban_until) &&
+          new Date(p.ban_until!).getTime() > Date.now()
+      ),
+    [profiles]
+  );
+
+  useEffect(() => {
+    if (!isOpen || !hasAnyActiveMemberCooldown) return;
+    setAdminNowMs(Date.now());
+    const id = window.setInterval(() => setAdminNowMs(Date.now()), 1000);
+    return () => window.clearInterval(id);
+  }, [isOpen, hasAnyActiveMemberCooldown]);
+
+  const isMemberRestrictedNow = useCallback(
+    (p: FamilyProfile): boolean => {
+      if (isProtectedSuperAdmin(p)) return false;
+      const activeTimedBan = Boolean(
+        !p.is_permanently_blocked &&
+          p.ban_until &&
+          new Date(p.ban_until).getTime() > adminNowMs
+      );
+      return Boolean(p.is_blocked || p.is_permanently_blocked || activeTimedBan);
+    },
+    [adminNowMs]
+  );
+
+  const isUserAppealLog = (log: ModerationLog): boolean =>
+    log.rule_triggered === 'User Appeal / Maafinama';
+
+  const isAppealResolutionLog = (log: ModerationLog): boolean =>
+    log.rule_triggered === 'Appeal Reply' ||
+    log.rule_triggered === 'Appeal Approved' ||
+    log.rule_triggered === 'Appeal Rejected';
+
+  const appealEntries = useMemo(() => {
+    if (!isSuperAdminMode) return [];
+    const resolutionByAppealId = new Map<
+      string,
+      Array<{
+        status: 'replied' | 'approved' | 'rejected';
+        text: string;
+        at: string;
+      }>
+    >();
+
+    for (const log of moderationLogs) {
+      if (!isAppealResolutionLog(log)) continue;
+      const match = /appeal_ref:([^\s|]+)/.exec(log.notes || '');
+      if (!match) continue;
+      const appealId = match[1];
+      const status: 'replied' | 'approved' | 'rejected' =
+        log.rule_triggered === 'Appeal Approved'
+          ? 'approved'
+          : log.rule_triggered === 'Appeal Rejected'
+            ? 'rejected'
+            : 'replied';
+      const arr = resolutionByAppealId.get(appealId) || [];
+      arr.push({
+        status,
+        text: (log.flagged_content || '').trim(),
+        at: log.created_at,
+      });
+      resolutionByAppealId.set(appealId, arr);
+    }
+
+    return moderationLogs
+      .filter((log) => isUserAppealLog(log))
+      .map((log) => {
+        const dbReplies = (resolutionByAppealId.get(log.id) || []).sort(
+          (a, b) => new Date(a.at).getTime() - new Date(b.at).getTime()
+        );
+        const rawFb = (log.admin_feedback || '').trim();
+        let fbStatus: 'replied' | 'approved' | 'rejected' | null = null;
+        let fbText = '';
+        if (rawFb.startsWith('[APPEAL_APPROVED]')) {
+          fbStatus = 'approved';
+          fbText = rawFb.replace(/^\[APPEAL_APPROVED\]\s*/, '').trim();
+        } else if (rawFb.startsWith('[APPEAL_REJECTED]')) {
+          fbStatus = 'rejected';
+          fbText = rawFb.replace(/^\[APPEAL_REJECTED\]\s*/, '').trim();
+        } else if (rawFb.startsWith('[APPEAL_REPLY]')) {
+          fbStatus = 'replied';
+          fbText = rawFb.replace(/^\[APPEAL_REPLY\]\s*/, '').trim();
+        }
+        const localRes = localAppealResolutions[log.id] || null;
+        const latestDb = dbReplies[dbReplies.length - 1] || null;
+
+        let status: 'pending' | 'replied' | 'approved' | 'rejected' = 'pending';
+        let latestReplyText = '';
+        let latestReplyAt: string | null = null;
+
+        if (latestDb) {
+          status = latestDb.status;
+          latestReplyText = latestDb.text;
+          latestReplyAt = latestDb.at;
+        } else if (fbStatus) {
+          status = fbStatus;
+          latestReplyText = fbText;
+          latestReplyAt = log.reviewed_at || null;
+        }
+        if (
+          localRes &&
+          (!latestReplyAt ||
+            new Date(localRes.at).getTime() >= new Date(latestReplyAt).getTime())
+        ) {
+          status = localRes.status;
+          latestReplyText = localRes.text;
+          latestReplyAt = localRes.at;
+        }
+
+        return {
+          log,
+          status,
+          latestReplyText,
+          latestReplyAt,
+          replies: dbReplies,
+        };
+      })
+      .sort(
+        (a, b) =>
+          new Date(b.log.created_at).getTime() -
+          new Date(a.log.created_at).getTime()
+      );
+  }, [isSuperAdminMode, moderationLogs, localAppealResolutions]);
+
+  const pendingAppealsCount = useMemo(
+    () => appealEntries.filter((entry) => entry.status === 'pending').length,
+    [appealEntries]
+  );
+
   const helperAdminCount = useMemo(
     () =>
       profiles.filter((p) => isHelperAdminProfile(p, helperAdminIds)).length,
@@ -1697,7 +2042,10 @@ export const SuperAdminDashboardModal: React.FC<
     return visibleDirectoryMembers.filter((p) => {
       if (memberFilter === 'blocked') {
         const isPeerBlocked = peerBlockedRequestByMemberId.has(p.id);
-        if (isProtectedSuperAdmin(p) || (!p.is_blocked && !isPeerBlocked)) {
+        if (
+          isProtectedSuperAdmin(p) ||
+          (!isMemberRestrictedNow(p) && !isPeerBlocked)
+        ) {
           return false;
         }
       }
@@ -1715,6 +2063,7 @@ export const SuperAdminDashboardModal: React.FC<
     memberSearch,
     memberFilter,
     peerBlockedRequestByMemberId,
+    isMemberRestrictedNow,
   ]);
 
   const latestUnexpiredVideoByUser = useMemo(() => {
@@ -1865,9 +2214,9 @@ export const SuperAdminDashboardModal: React.FC<
       visibleDirectoryMembers.filter(
         (p) =>
           !isProtectedSuperAdmin(p) &&
-          (p.is_blocked || peerBlockedRequestByMemberId.has(p.id))
+          (isMemberRestrictedNow(p) || peerBlockedRequestByMemberId.has(p.id))
       ).length,
-    [visibleDirectoryMembers, peerBlockedRequestByMemberId]
+    [visibleDirectoryMembers, peerBlockedRequestByMemberId, isMemberRestrictedNow]
   );
 
   const isHadithCorrectionLog = (log: ModerationLog): boolean =>
@@ -2459,6 +2808,354 @@ export const SuperAdminDashboardModal: React.FC<
                                   ? SUPABASE_RLS_FIX_SQL
                                   : SUPABASE_SCHEMA_SQL;
 
+  const saveLocalAppealResolution = (
+    appealId: string,
+    entry: { status: 'replied' | 'approved' | 'rejected'; text: string; at: string }
+  ) => {
+    setLocalAppealResolutions((prev) => {
+      const next = { ...prev, [appealId]: entry };
+      try {
+        window.localStorage.setItem(
+          'fdc_admin_appeal_resolutions_v1',
+          JSON.stringify(next)
+        );
+      } catch {
+        // ignore storage quota errors
+      }
+      return next;
+    });
+  };
+
+  const handleResolveAppeal = async (
+    appealLog: ModerationLog,
+    decision: 'reply' | 'approve' | 'reject'
+  ) => {
+    if (!currentUser || !isSuperAdminMode || busyAppealId) return;
+    const rawDraft = (appealReplyDrafts[appealLog.id] || '').trim().slice(0, 500);
+    if (decision === 'reply' && !rawDraft) return;
+
+    setBusyAppealId(appealLog.id);
+    setAppealActionNotice(null);
+    const nowIso = new Date().toISOString();
+    const targetProf = profiles.find((p) => p.id === appealLog.user_id) || null;
+    const resolvedText =
+      rawDraft ||
+      (decision === 'approve'
+        ? 'Appeal approved by Super Admin. Your account is unblocked and strikes reset to 0/5.'
+        : 'Your appeal was reviewed and declined by Super Admin. Please follow Family Deen Chat rules.');
+
+    const ruleName =
+      decision === 'approve'
+        ? 'Appeal Approved'
+        : decision === 'reject'
+          ? 'Appeal Rejected'
+          : 'Appeal Reply';
+    const prefix =
+      decision === 'approve'
+        ? '[APPEAL_APPROVED]'
+        : decision === 'reject'
+          ? '[APPEAL_REJECTED]'
+          : '[APPEAL_REPLY]';
+    const localStatus: 'replied' | 'approved' | 'rejected' =
+      decision === 'approve'
+        ? 'approved'
+        : decision === 'reject'
+          ? 'rejected'
+          : 'replied';
+
+    try {
+      // 1. If approving, lift cooldown/ban & reset active strikes to 0/5 via existing handler
+      if (decision === 'approve' && targetProf && !isProtectedSuperAdmin(targetProf)) {
+        await onUnblockMember(appealLog.user_id);
+      }
+
+      // 2. Deliver live reply/decision straight to the user's own `profiles` row (readable even while blocked!)
+      if (
+        decision === 'reply' ||
+        decision === 'reject' ||
+        (decision === 'approve' && rawDraft)
+      ) {
+        await supabase
+          .from('profiles')
+          .update({
+            admin_warning_message: `${prefix} ${resolvedText}`,
+            admin_warning_at: nowIso,
+            updated_at: nowIso,
+          })
+          .eq('id', appealLog.user_id)
+          .then(() => undefined, () => undefined);
+      }
+
+      // 3. Persist cross-device resolution row in `moderation_logs` (always allowed by Super Admin INSERT RLS)
+      await supabase
+        .from('moderation_logs')
+        .insert({
+          user_id: appealLog.user_id,
+          user_email: appealLog.user_email ?? targetProf?.email ?? null,
+          user_name: appealLog.user_name ?? targetProf?.full_name ?? 'Member',
+          user_role: appealLog.user_role || targetProf?.role || 'member',
+          action_type: decision === 'approve' ? 'manual_unblock' : 'custom_warning',
+          rule_triggered: ruleName,
+          flagged_content: resolvedText,
+          was_blocked: decision === 'reject',
+          notes: `appeal_ref:${appealLog.id}`,
+          created_by: currentUser.id,
+        })
+        .then(() => undefined, () => undefined);
+
+      // 4. Best-effort stamp on the original appeal row if UPDATE RLS policy is present
+      if (!appealLog.id.startsWith('local-')) {
+        await supabase
+          .from('moderation_logs')
+          .update({
+            reviewed_safe: decision === 'approve',
+            admin_feedback: `${prefix} ${resolvedText}`,
+            reviewed_at: nowIso,
+          })
+          .eq('id', appealLog.id)
+          .then(() => undefined, () => undefined);
+      }
+
+      saveLocalAppealResolution(appealLog.id, {
+        status: localStatus,
+        text: resolvedText,
+        at: nowIso,
+      });
+      setAppealReplyDrafts((prev) => ({ ...prev, [appealLog.id]: '' }));
+      setAppealActionNotice(
+        decision === 'approve'
+          ? `${appealLog.user_name || 'Member'} unblocked & strikes reset to 0/5.`
+          : decision === 'reject'
+            ? `Appeal from ${appealLog.user_name || 'Member'} declined and member notified.`
+            : `Reply sent to ${appealLog.user_name || 'Member'}.`
+      );
+      await onRetryConnection().catch(() => undefined);
+    } finally {
+      setBusyAppealId(null);
+    }
+  };
+
+  const isMediaSenderSuperAdminImmune = (senderId: string): boolean => {
+    const senderProf =
+      profiles.find((p) => p.id === senderId) ||
+      (currentUser?.id === senderId ? currentUser : null);
+    if (!senderProf) return false;
+    return (
+      senderProf.role === 'super_admin' || isProtectedSuperAdmin(senderProf)
+    );
+  };
+
+  // Permanently removes a chat media file from Supabase Storage (`chat-media`) and redacts/deletes
+  // the `messages` row WITHOUT issuing any strike or moderation penalty.
+  const cleanDeleteChatMediaMessage = async (
+    mediaMsg: ChatMessage
+  ): Promise<boolean> => {
+    const storagePath = extractChatMediaStoragePath(
+      mediaMsg.media_path,
+      mediaMsg.media_url
+    );
+    if (storagePath) {
+      const firstRemove = await supabase.storage
+        .from('chat-media')
+        .remove([storagePath]);
+      if (firstRemove.error) {
+        await supabase.storage
+          .from('chat-media')
+          .remove([storagePath])
+          .catch(() => undefined);
+      }
+    }
+
+    if (!mediaMsg.id || mediaMsg.id.startsWith('temp-')) {
+      return true;
+    }
+
+    const { data: updatedRows, error: updErr } = await supabase
+      .from('messages')
+      .update({
+        is_deleted: true,
+        media_url: null,
+        media_path: null,
+        media_expires_at: null,
+        content: DELETED_FOR_EVERYONE_SENTINEL,
+        reactions: {},
+      })
+      .eq('id', mediaMsg.id)
+      .select('id');
+
+    if (!updErr && Array.isArray(updatedRows) && updatedRows.length > 0) {
+      return true;
+    }
+
+    if (
+      updErr &&
+      (updErr.code === '42703' ||
+        updErr.code === 'PGRST204' ||
+        updErr.message?.includes('is_deleted') ||
+        updErr.message?.includes('reactions'))
+    ) {
+      const fallbackUpd = await supabase
+        .from('messages')
+        .update({
+          media_url: null,
+          media_path: null,
+          media_expires_at: null,
+          content: DELETED_FOR_EVERYONE_SENTINEL,
+        })
+        .eq('id', mediaMsg.id)
+        .select('id');
+      if (
+        !fallbackUpd.error &&
+        Array.isArray(fallbackUpd.data) &&
+        fallbackUpd.data.length > 0
+      ) {
+        return true;
+      }
+    }
+
+    const hardDel = await supabase
+      .from('messages')
+      .delete()
+      .eq('id', mediaMsg.id);
+    return !hardDel.error;
+  };
+
+  const handleBulkCleanDeleteMedia = async (selectedMsgs: ChatMessage[]) => {
+    if (selectedMsgs.length === 0 || bulkPurgeMode) return;
+    setBulkPurgeMode('clean');
+    setBulkPurgeNotice(null);
+    let cleanedCount = 0;
+    let failedCount = 0;
+    const cleanedIds: string[] = [];
+
+    try {
+      for (let i = 0; i < selectedMsgs.length; i += 1) {
+        const mediaMsg = selectedMsgs[i];
+        setBulkPurgeProgress(`Cleaning ${i + 1}/${selectedMsgs.length}...`);
+        try {
+          const ok = await cleanDeleteChatMediaMessage(mediaMsg);
+          if (ok) {
+            cleanedCount += 1;
+            cleanedIds.push(mediaMsg.id);
+            setLocallyCleanedMediaIds((prev) => ({
+              ...prev,
+              [mediaMsg.id]: true,
+            }));
+          } else {
+            failedCount += 1;
+          }
+        } catch {
+          failedCount += 1;
+        }
+      }
+
+      if (cleanedIds.length > 0) {
+        const cleanedSet = new Set(cleanedIds);
+        setSelectedActiveMediaIds((prev) =>
+          prev.filter((id) => !cleanedSet.has(id))
+        );
+        await onRetryConnection().catch(() => undefined);
+      }
+
+      setBulkPurgeNotice(
+        failedCount > 0
+          ? `Cleaned ${cleanedCount} item(s) without strikes · ${failedCount} could not be removed.`
+          : `Cleaned ${cleanedCount} media item(s) from chat & Supabase Storage (0 strikes issued).`
+      );
+    } finally {
+      setBulkPurgeMode(null);
+      setBulkPurgeProgress(null);
+    }
+  };
+
+  const handleBulkDeleteAndStrikeMedia = async (
+    selectedMsgs: ChatMessage[]
+  ) => {
+    if (selectedMsgs.length === 0 || bulkPurgeMode || !onInstantPurgeMedia) {
+      return;
+    }
+    setBulkPurgeMode('strike');
+    setBulkPurgeNotice(null);
+    let removedCount = 0;
+    let strikedCount = 0;
+    let immuneCount = 0;
+    let failedCount = 0;
+    let cleanedAnyImmune = false;
+    const processedIds: string[] = [];
+
+    try {
+      for (let i = 0; i < selectedMsgs.length; i += 1) {
+        const mediaMsg = selectedMsgs[i];
+        const isImmune = isMediaSenderSuperAdminImmune(mediaMsg.sender_id);
+        setBulkPurgeProgress(
+          isImmune
+            ? `Cleaning immune ${i + 1}/${selectedMsgs.length}...`
+            : `Purging + striking ${i + 1}/${selectedMsgs.length}...`
+        );
+        try {
+          if (isImmune) {
+            // Super Admin is permanently strike-immune: clean-delete without issuing any strike
+            const ok = await cleanDeleteChatMediaMessage(mediaMsg);
+            if (ok) {
+              removedCount += 1;
+              immuneCount += 1;
+              cleanedAnyImmune = true;
+              processedIds.push(mediaMsg.id);
+              setLocallyCleanedMediaIds((prev) => ({
+                ...prev,
+                [mediaMsg.id]: true,
+              }));
+            } else {
+              failedCount += 1;
+            }
+          } else {
+            await onInstantPurgeMedia({
+              messageId: mediaMsg.id,
+              mediaPath: mediaMsg.media_path,
+              mediaUrl: mediaMsg.media_url,
+              senderId: mediaMsg.sender_id,
+              reason: 'Super Admin Bulk Media Purge + Strike',
+            });
+            removedCount += 1;
+            strikedCount += 1;
+            processedIds.push(mediaMsg.id);
+            setLocallyCleanedMediaIds((prev) => ({
+              ...prev,
+              [mediaMsg.id]: true,
+            }));
+          }
+        } catch {
+          failedCount += 1;
+        }
+      }
+
+      if (processedIds.length > 0) {
+        const doneSet = new Set(processedIds);
+        setSelectedActiveMediaIds((prev) =>
+          prev.filter((id) => !doneSet.has(id))
+        );
+      }
+      if (cleanedAnyImmune) {
+        await onRetryConnection().catch(() => undefined);
+      }
+
+      const parts: string[] = [`Deleted ${removedCount} item(s)`];
+      if (strikedCount > 0) {
+        parts.push(`${strikedCount} strike(s) issued`);
+      }
+      if (immuneCount > 0) {
+        parts.push(`${immuneCount} Super Admin item(s) immune (0 strikes)`);
+      }
+      if (failedCount > 0) {
+        parts.push(`${failedCount} failed`);
+      }
+      setBulkPurgeNotice(`${parts.join(' · ')}.`);
+    } finally {
+      setBulkPurgeMode(null);
+      setBulkPurgeProgress(null);
+    }
+  };
+
   const handleToggleEvidence = async (log: ModerationLog) => {
     if (revealedEvidence[log.id] !== undefined) {
       setRevealedEvidence((prev) => {
@@ -2718,6 +3415,35 @@ export const SuperAdminDashboardModal: React.FC<
               {pendingApprovalMembers.length}
             </span>
           </button>
+          {isSuperAdminMode && (
+            <button
+              type="button"
+              onClick={() => setActiveTab('appeals')}
+              className={`min-h-[40px] px-3.5 py-2 rounded-xl text-xs font-semibold whitespace-nowrap shrink-0 transition-colors tabular-nums flex items-center gap-1.5 ${
+                activeTab === 'appeals'
+                  ? 'bg-[#15803D] text-white'
+                  : pendingAppealsCount > 0
+                    ? 'bg-red-50 border border-red-300 text-red-900 hover:bg-red-100/80'
+                    : 'bg-white border border-[#E2EBE4] text-[#4A6355] hover:text-[#0F2419]'
+              }`}
+            >
+              <MessageSquare className="w-3.5 h-3.5 shrink-0" />
+              <span>Appeals / Messages</span>
+              <span
+                className={`px-1.5 py-0.5 rounded-md text-[11px] font-mono tabular-nums ${
+                  activeTab === 'appeals'
+                    ? pendingAppealsCount > 0
+                      ? 'bg-amber-400 text-[#0F2419] font-bold'
+                      : 'bg-white/20 text-white'
+                    : pendingAppealsCount > 0
+                      ? 'bg-red-600 text-white font-bold'
+                      : 'bg-[#F2F6F3] text-[#4A6355]'
+                }`}
+              >
+                {pendingAppealsCount}
+              </span>
+            </button>
+          )}
           <button
             type="button"
             onClick={() => setActiveTab('videos')}
@@ -2870,7 +3596,10 @@ export const SuperAdminDashboardModal: React.FC<
               const isBlockingThis = blockingTargetId === member.id;
               const isWarningThis = warningTargetId === member.id;
               const isMenuOpen = openMenuMemberId === member.id;
-              const cooldownText = formatBanCooldownRemaining(member.ban_until);
+              const isRestricted = isMemberRestrictedNow(member);
+              const cooldownText = !member.is_permanently_blocked
+                ? formatBanCooldownRemaining(member.ban_until, adminNowMs)
+                : null;
 
               return (
                 <div
@@ -2878,7 +3607,7 @@ export const SuperAdminDashboardModal: React.FC<
                   className={`rounded-2xl border p-4 space-y-3 overflow-visible ${
                     isImmune
                       ? 'border-[#15803D]/30 bg-[#F2F6F3]'
-                      : member.is_blocked || peerBlockReq
+                      : isRestricted || peerBlockReq
                         ? 'border-red-200 bg-red-50/40'
                         : isHelper
                           ? 'border-teal-200 bg-teal-50/25'
@@ -3056,6 +3785,26 @@ export const SuperAdminDashboardModal: React.FC<
                             </button>
                           )}
 
+                        {isRestricted && (
+                          <button
+                            type="button"
+                            disabled={isBusy}
+                            onClick={async () => {
+                              setBusyMemberId(member.id);
+                              await onUnblockMember(member.id);
+                              setBusyMemberId(null);
+                            }}
+                            className="min-h-[38px] px-3 py-1.5 rounded-xl bg-[#15803D] hover:bg-[#14532D] text-white text-xs font-semibold inline-flex items-center gap-1.5 disabled:opacity-50"
+                          >
+                            <Unlock className="w-3.5 h-3.5 shrink-0" />
+                            <span>
+                              {isBusy
+                                ? 'Unblocking...'
+                                : 'Unblock / Lift Cooldown & Reset Strikes'}
+                            </span>
+                          </button>
+                        )}
+
                         {/* Clean Horizontal 3-Dot (•••) Action Button */}
                         <button
                           type="button"
@@ -3158,7 +3907,7 @@ export const SuperAdminDashboardModal: React.FC<
                               <span>Warn</span>
                             </button>
 
-                            {!member.is_blocked && (
+                            {!isRestricted && (
                               <button
                                 type="button"
                                 role="menuitem"
@@ -3197,7 +3946,7 @@ export const SuperAdminDashboardModal: React.FC<
                               </button>
                             )}
 
-                            {member.is_blocked ? (
+                            {isRestricted ? (
                               <button
                                 type="button"
                                 role="menuitem"
@@ -3208,10 +3957,10 @@ export const SuperAdminDashboardModal: React.FC<
                                   await onUnblockMember(member.id);
                                   setBusyMemberId(null);
                                 }}
-                                className="w-full min-h-[40px] px-3.5 py-2 text-left text-xs font-medium text-[#14532D] hover:bg-[#F2F6F3] flex items-center gap-2"
+                                className="w-full min-h-[40px] px-3.5 py-2 text-left text-xs font-semibold text-[#14532D] hover:bg-[#F2F6F3] flex items-center gap-2"
                               >
                                 <Unlock className="w-3.5 h-3.5 text-[#15803D] shrink-0" />
-                                <span>Unban &amp; Reset</span>
+                                <span>Unblock / Lift Cooldown &amp; Reset Strikes</span>
                               </button>
                             ) : (
                               <button
@@ -3489,6 +4238,284 @@ export const SuperAdminDashboardModal: React.FC<
                     )}
                   </div>
                 )}
+
+                {/* TAB 1C: APPEALS / MESSAGES INBOX (SUPER ADMIN ONLY) */}
+                {isSuperAdminMode && activeTab === 'appeals' && (() => {
+                  const visibleAppeals =
+                    appealsFilter === 'pending'
+                      ? appealEntries.filter((e) => e.status === 'pending')
+                      : appealEntries;
+                  return (
+                    <div className="space-y-4">
+                      <div className="flex flex-wrap items-center justify-between gap-2.5">
+                        <div>
+                          <h3 className="font-serif text-base font-semibold text-[#0F2419]">
+                            Member Appeals &amp; Maafinama Inbox
+                          </h3>
+                          <p className="text-xs text-[#4A6355]">
+                            Review appeals from cooldown or banned members, send
+                            a live reply, unblock &amp; reset strikes, or reject.
+                          </p>
+                        </div>
+                        <div className="flex items-center gap-2">
+                          <div className="inline-flex items-center gap-1 p-1 rounded-xl bg-[#F2F6F3] border border-[#E2EBE4]">
+                            <button
+                              type="button"
+                              onClick={() => setAppealsFilter('pending')}
+                              className={`min-h-[34px] px-3 py-1 rounded-lg text-xs font-semibold tabular-nums ${
+                                appealsFilter === 'pending'
+                                  ? 'bg-red-600 text-white shadow-2xs'
+                                  : 'text-[#4A6355] hover:text-[#0F2419]'
+                              }`}
+                            >
+                              Pending ({pendingAppealsCount})
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setAppealsFilter('all')}
+                              className={`min-h-[34px] px-3 py-1 rounded-lg text-xs font-semibold tabular-nums ${
+                                appealsFilter === 'all'
+                                  ? 'bg-white text-[#0F2419] shadow-2xs'
+                                  : 'text-[#4A6355] hover:text-[#0F2419]'
+                              }`}
+                            >
+                              All ({appealEntries.length})
+                            </button>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => void onRetryConnection()}
+                            className="min-h-[36px] px-3 py-1.5 rounded-xl border border-[#E2EBE4] bg-white hover:bg-[#FAFBF9] text-xs font-semibold text-[#14532D] inline-flex items-center gap-1.5"
+                          >
+                            <RefreshCw className="w-3.5 h-3.5" />
+                            Refresh
+                          </button>
+                        </div>
+                      </div>
+
+                      {appealActionNotice && (
+                        <div className="rounded-xl border border-[#15803D]/30 bg-[#F2F6F3] px-3.5 py-2.5 flex items-center justify-between gap-2 text-xs font-medium text-[#14532D]">
+                          <span>{appealActionNotice}</span>
+                          <button
+                            type="button"
+                            onClick={() => setAppealActionNotice(null)}
+                            aria-label="Dismiss notice"
+                            className="text-[#4A6355] hover:text-[#0F2419]"
+                          >
+                            <X className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                      )}
+
+                      {visibleAppeals.length === 0 ? (
+                        <div className="rounded-2xl border border-[#E2EBE4] bg-[#FAFBF9] p-8 text-center space-y-2">
+                          <MessageSquare className="w-8 h-8 text-[#15803D] mx-auto" />
+                          <p className="font-serif text-base font-semibold text-[#0F2419]">
+                            {appealsFilter === 'pending'
+                              ? 'No Pending Appeals'
+                              : 'No Appeals Received Yet'}
+                          </p>
+                          <p className="text-xs text-[#4A6355]">
+                            When a member on cooldown or permanent ban submits an
+                            appeal / maafinama, it will appear here in real time.
+                          </p>
+                        </div>
+                      ) : (
+                        <div className="space-y-3">
+                          {visibleAppeals.map((entry) => {
+                            const { log, status, latestReplyText, latestReplyAt } =
+                              entry;
+                            const memberProf =
+                              profiles.find((p) => p.id === log.user_id) || null;
+                            const memberCooldown =
+                              memberProf && !memberProf.is_permanently_blocked
+                                ? formatBanCooldownRemaining(
+                                    memberProf.ban_until,
+                                    adminNowMs
+                                  )
+                                : null;
+                            const memberStillRestricted = memberProf
+                              ? isMemberRestrictedNow(memberProf)
+                              : false;
+                            const isBusyAppeal = busyAppealId === log.id;
+                            const replyDraft = appealReplyDrafts[log.id] ?? '';
+
+                            return (
+                              <div
+                                key={log.id}
+                                className={`rounded-2xl border p-4 space-y-3 ${
+                                  status === 'pending'
+                                    ? 'border-red-200 bg-red-50/35'
+                                    : status === 'approved'
+                                      ? 'border-[#15803D]/30 bg-[#F2F6F3]/60'
+                                      : status === 'rejected'
+                                        ? 'border-amber-200 bg-amber-50/35'
+                                        : 'border-[#E2EBE4] bg-white'
+                                }`}
+                              >
+                                <div className="flex flex-wrap items-start justify-between gap-2.5">
+                                  <div className="flex items-center gap-3 min-w-0">
+                                    <Avatar
+                                      src={memberProf?.avatar_url}
+                                      name={
+                                        memberProf?.full_name ||
+                                        log.user_name ||
+                                        'Member'
+                                      }
+                                      size="md"
+                                    />
+                                    <div className="min-w-0 space-y-0.5">
+                                      <div className="flex flex-wrap items-center gap-1.5">
+                                        <p className="text-sm font-semibold text-[#0F2419] truncate">
+                                          {memberProf?.full_name ||
+                                            log.user_name ||
+                                            'Family Member'}
+                                        </p>
+                                        <span
+                                          className={`px-2 py-0.5 rounded-md text-[10px] font-semibold border ${
+                                            status === 'pending'
+                                              ? 'bg-red-100 text-red-800 border-red-200'
+                                              : status === 'approved'
+                                                ? 'bg-[#DCFCE7] text-[#14532D] border-[#15803D]/30'
+                                                : status === 'rejected'
+                                                  ? 'bg-amber-100 text-amber-900 border-amber-300'
+                                                  : 'bg-sky-50 text-sky-900 border-sky-200'
+                                          }`}
+                                        >
+                                          {status === 'pending'
+                                            ? 'Pending Review'
+                                            : status === 'approved'
+                                              ? 'Approved & Unblocked'
+                                              : status === 'rejected'
+                                                ? 'Rejected'
+                                                : 'Replied'}
+                                        </span>
+                                      </div>
+                                      <p className="text-[11px] text-[#4A6355] truncate">
+                                        {memberProf?.email || log.user_email || ''}
+                                        {memberProf?.phone
+                                          ? ` · ${memberProf.phone}`
+                                          : ''}
+                                      </p>
+                                      <p className="text-[11px] tabular-nums">
+                                        <span
+                                          className={
+                                            memberStillRestricted
+                                              ? 'font-semibold text-red-700'
+                                              : 'font-medium text-[#15803D]'
+                                          }
+                                        >
+                                          {memberProf?.is_permanently_blocked
+                                            ? 'Permanently Blocked'
+                                            : memberCooldown
+                                              ? `Cooldown (${memberCooldown} left)`
+                                              : memberProf?.is_blocked
+                                                ? 'Restricted / Blocked'
+                                                : 'Active'}
+                                        </span>
+                                        <span className="text-[#4A6355]">
+                                          {' '}
+                                          · Strikes:{' '}
+                                          <span className="font-mono font-semibold text-[#0F2419]">
+                                            {memberProf?.moderation_flags_count ??
+                                              log.strike_number ??
+                                              0}
+                                            /5
+                                          </span>
+                                        </span>
+                                      </p>
+                                    </div>
+                                  </div>
+                                  <span className="text-[11px] font-mono tabular-nums text-[#4A6355]">
+                                    {new Date(log.created_at).toLocaleString()}
+                                  </span>
+                                </div>
+
+                                <div className="rounded-xl border border-[#E2EBE4] bg-white p-3 space-y-1">
+                                  <p className="text-[10px] font-semibold uppercase tracking-wide text-[#4A6355]">
+                                    Member&apos;s Appeal / Maafinama
+                                  </p>
+                                  <p className="text-xs sm:text-sm text-[#0F2419] leading-relaxed break-words">
+                                    &ldquo;{log.flagged_content || 'No text provided.'}&rdquo;
+                                  </p>
+                                </div>
+
+                                {latestReplyText && (
+                                  <div className="rounded-xl border border-[#15803D]/25 bg-[#F2F6F3] px-3 py-2 text-xs text-[#14532D] space-y-0.5">
+                                    <p className="text-[10px] font-semibold uppercase tracking-wide">
+                                      Last Super Admin Response
+                                      {latestReplyAt
+                                        ? ` · ${new Date(latestReplyAt).toLocaleString()}`
+                                        : ''}
+                                    </p>
+                                    <p className="break-words">{latestReplyText}</p>
+                                  </div>
+                                )}
+
+                                <div className="space-y-2 pt-0.5">
+                                  <input
+                                    type="text"
+                                    maxLength={500}
+                                    value={replyDraft}
+                                    disabled={isBusyAppeal}
+                                    onChange={(e) =>
+                                      setAppealReplyDrafts((prev) => ({
+                                        ...prev,
+                                        [log.id]: e.target.value,
+                                      }))
+                                    }
+                                    placeholder="Reply ya decision note likhein (user ke lock card par live dikhega)..."
+                                    aria-label={`Reply to appeal from ${log.user_name || 'member'}`}
+                                    className="w-full min-h-[40px] px-3 rounded-xl border border-[#E2EBE4] bg-white text-xs text-[#0F2419] focus:outline-none focus:border-[#15803D]"
+                                  />
+                                  <div className="flex flex-wrap items-center gap-2">
+                                    <button
+                                      type="button"
+                                      disabled={isBusyAppeal || !replyDraft.trim()}
+                                      onClick={() =>
+                                        void handleResolveAppeal(log, 'reply')
+                                      }
+                                      className="min-h-[38px] px-3.5 py-1.5 rounded-xl bg-[#0F2419] hover:bg-[#14532D] text-white text-xs font-semibold inline-flex items-center gap-1.5 disabled:opacity-50"
+                                    >
+                                      {isBusyAppeal ? (
+                                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                                      ) : (
+                                        <Send className="w-3.5 h-3.5" />
+                                      )}
+                                      Send Reply
+                                    </button>
+                                    <button
+                                      type="button"
+                                      disabled={isBusyAppeal}
+                                      onClick={() =>
+                                        void handleResolveAppeal(log, 'approve')
+                                      }
+                                      className="min-h-[38px] px-3.5 py-1.5 rounded-xl bg-[#15803D] hover:bg-[#14532D] text-white text-xs font-semibold inline-flex items-center gap-1.5 disabled:opacity-50"
+                                    >
+                                      <Unlock className="w-3.5 h-3.5" />
+                                      Unblock &amp; Reset Strikes
+                                    </button>
+                                    <button
+                                      type="button"
+                                      disabled={isBusyAppeal}
+                                      onClick={() =>
+                                        void handleResolveAppeal(log, 'reject')
+                                      }
+                                      className="min-h-[38px] px-3.5 py-1.5 rounded-xl border border-red-200 bg-white hover:bg-red-50 text-red-700 text-xs font-semibold inline-flex items-center gap-1.5 disabled:opacity-50"
+                                    >
+                                      <X className="w-3.5 h-3.5" />
+                                      Reject
+                                    </button>
+                                  </div>
+                                </div>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })()}
 
                 {/* TAB 1B: DEDICATED PENDING APPROVALS */}
                 {activeTab === 'pending' && (
@@ -3903,13 +4930,22 @@ export const SuperAdminDashboardModal: React.FC<
                     const activeMediaCount = (chatMessages || []).filter(
                       (m) =>
                         Boolean(m.media_url) &&
-                        !m.is_deleted &&
-                        !m._isUploading
+                        !isDeletedMessage(m) &&
+                        !m._isUploading &&
+                        !locallyCleanedMediaIds[m.id]
                     ).length;
                     return (
                       <button
                         type="button"
-                        onClick={() => setShowActiveMediaPurge((prev) => !prev)}
+                        onClick={() =>
+                          setShowActiveMediaPurge((prev) => {
+                            const next = !prev;
+                            if (!next) {
+                              setSelectedActiveMediaIds([]);
+                            }
+                            return next;
+                          })
+                        }
                         className={`min-h-[44px] px-3.5 py-2 rounded-xl text-xs font-semibold whitespace-nowrap inline-flex items-center justify-center gap-1.5 border ${
                           showActiveMediaPurge
                             ? 'bg-red-700 text-white border-red-700'
@@ -3927,45 +4963,207 @@ export const SuperAdminDashboardModal: React.FC<
                     .filter(
                       (m) =>
                         Boolean(m.media_url) &&
-                        !m.is_deleted &&
-                        !m._isUploading
+                        !isDeletedMessage(m) &&
+                        !m._isUploading &&
+                        !locallyCleanedMediaIds[m.id]
                     )
                     .sort(
                       (a, b) =>
                         new Date(b.created_at).getTime() -
                         new Date(a.created_at).getTime()
                     )
-                    .slice(0, 12);
+                    .slice(0, 50);
+
+                  const selectedIdSet = new Set(selectedActiveMediaIds);
+                  const visibleSelectedMsgs = activeMediaMsgs.filter((m) =>
+                    selectedIdSet.has(m.id)
+                  );
+                  const selectedCount = visibleSelectedMsgs.length;
+                  const allVisibleSelected =
+                    activeMediaMsgs.length > 0 &&
+                    selectedCount === activeMediaMsgs.length;
+                  const someVisibleSelected =
+                    selectedCount > 0 && !allVisibleSelected;
+                  const selectedImmuneCount = visibleSelectedMsgs.filter((m) =>
+                    isMediaSenderSuperAdminImmune(m.sender_id)
+                  ).length;
+                  const selectedStrikeableCount =
+                    selectedCount - selectedImmuneCount;
+                  const isBulkBusy = bulkPurgeMode !== null;
+
+                  const toggleSelectAllVisible = () => {
+                    if (isBulkBusy) return;
+                    if (allVisibleSelected) {
+                      setSelectedActiveMediaIds([]);
+                    } else {
+                      setSelectedActiveMediaIds(
+                        activeMediaMsgs.map((m) => m.id)
+                      );
+                    }
+                  };
+
+                  const toggleSelectMediaId = (id: string) => {
+                    if (isBulkBusy) return;
+                    setSelectedActiveMediaIds((prev) =>
+                      prev.includes(id)
+                        ? prev.filter((item) => item !== id)
+                        : [...prev, id]
+                    );
+                  };
+
                   return (
-                    <div className="mt-3 rounded-xl border border-red-200 bg-red-50/50 p-3 space-y-2">
-                      <div className="flex items-center justify-between gap-2">
-                        <span className="text-xs font-semibold text-red-900">
-                          Active Chat Media · 1-Tap Delete + Strike
-                        </span>
-                        <span className="text-[11px] text-red-700">
-                          Deletes from chat &amp; Supabase Storage immediately
-                        </span>
+                    <div className="mt-3 rounded-xl border border-red-200 bg-red-50/50 p-3 space-y-2.5">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="min-w-0">
+                          <span className="text-xs font-semibold text-red-900 block">
+                            Active Chat Media · 1-Tap Delete + Strike
+                          </span>
+                          <span className="text-[11px] text-red-700">
+                            Deletes from chat &amp; Supabase Storage immediately
+                          </span>
+                        </div>
+                        {activeMediaMsgs.length > 0 && (
+                          <div className="flex items-center gap-2">
+                            <label className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-white border border-red-200 text-xs font-semibold text-[#0F2419] cursor-pointer select-none min-h-[34px]">
+                              <input
+                                type="checkbox"
+                                checked={allVisibleSelected}
+                                ref={(el) => {
+                                  if (el) {
+                                    el.indeterminate = someVisibleSelected;
+                                  }
+                                }}
+                                disabled={isBulkBusy}
+                                onChange={toggleSelectAllVisible}
+                                aria-label="Select all active chat media"
+                                className="w-4 h-4 rounded accent-red-700 cursor-pointer"
+                              />
+                              <span>Select All</span>
+                              <span className="text-[10px] font-mono text-[#4A6355]">
+                                ({selectedCount}/{activeMediaMsgs.length})
+                              </span>
+                            </label>
+                            {selectedCount > 0 && !isBulkBusy && (
+                              <button
+                                type="button"
+                                onClick={() => setSelectedActiveMediaIds([])}
+                                className="text-[11px] font-medium text-red-800 hover:underline px-1"
+                              >
+                                Clear
+                              </button>
+                            )}
+                          </div>
+                        )}
                       </div>
+
+                      {selectedCount > 0 && (
+                        <div className="rounded-lg border border-red-200 bg-white p-2.5 space-y-2">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <button
+                              type="button"
+                              disabled={isBulkBusy}
+                              onClick={() =>
+                                handleBulkCleanDeleteMedia(visibleSelectedMsgs)
+                              }
+                              className="min-h-[38px] px-3 py-1.5 rounded-lg bg-[#0F2419] hover:bg-[#14532D] text-white text-xs font-semibold inline-flex items-center justify-center gap-1.5 disabled:opacity-60"
+                            >
+                              {bulkPurgeMode === 'clean' ? (
+                                <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+                              ) : (
+                                <Trash2 className="w-3.5 h-3.5 shrink-0" />
+                              )}
+                              {bulkPurgeMode === 'clean'
+                                ? bulkPurgeProgress || 'Cleaning...'
+                                : `Delete Selected (Clean Only) · ${selectedCount}`}
+                            </button>
+                            <button
+                              type="button"
+                              disabled={isBulkBusy}
+                              onClick={() =>
+                                handleBulkDeleteAndStrikeMedia(
+                                  visibleSelectedMsgs
+                                )
+                              }
+                              className="min-h-[38px] px-3 py-1.5 rounded-lg bg-red-700 hover:bg-red-800 text-white text-xs font-semibold inline-flex items-center justify-center gap-1.5 disabled:opacity-60"
+                            >
+                              {bulkPurgeMode === 'strike' ? (
+                                <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+                              ) : (
+                                <ShieldAlert className="w-3.5 h-3.5 shrink-0" />
+                              )}
+                              {bulkPurgeMode === 'strike'
+                                ? bulkPurgeProgress || 'Purging + Striking...'
+                                : `Delete + Strike Selected · ${selectedCount}`}
+                            </button>
+                          </div>
+                          {selectedImmuneCount > 0 && (
+                            <p className="text-[11px] text-[#14532D] inline-flex items-center gap-1">
+                              <ShieldCheck className="w-3.5 h-3.5 text-[#15803D] shrink-0" />
+                              {selectedImmuneCount} Super Admin item(s) are
+                              strike-immune (will clean-delete only);{' '}
+                              {selectedStrikeableCount} member item(s) eligible
+                              for strike.
+                            </p>
+                          )}
+                        </div>
+                      )}
+
+                      {bulkPurgeNotice && (
+                        <div className="rounded-lg border border-[#15803D]/30 bg-[#F2F6F3] px-2.5 py-2 flex items-center justify-between gap-2 text-[11px] font-medium text-[#14532D]">
+                          <span>{bulkPurgeNotice}</span>
+                          <button
+                            type="button"
+                            onClick={() => setBulkPurgeNotice(null)}
+                            aria-label="Dismiss bulk delete notice"
+                            className="text-[#4A6355] hover:text-[#0F2419] p-0.5 shrink-0"
+                          >
+                            <X className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                      )}
+
                       {activeMediaMsgs.length === 0 ? (
                         <p className="text-xs text-[#4A6355]">
                           No active unpurged media files found in loaded chats.
                         </p>
                       ) : (
-                        <div className="space-y-1.5 max-h-56 overflow-y-auto pr-1">
+                        <div className="space-y-1.5 max-h-72 overflow-y-auto pr-1">
                           {activeMediaMsgs.map((mediaMsg) => {
-                            const senderProf = profiles.find(
-                              (p) => p.id === mediaMsg.sender_id
-                            );
+                            const senderProf =
+                              profiles.find(
+                                (p) => p.id === mediaMsg.sender_id
+                              ) ||
+                              (currentUser?.id === mediaMsg.sender_id
+                                ? currentUser
+                                : undefined);
+                            const isSuperAdminSender =
+                              isMediaSenderSuperAdminImmune(mediaMsg.sender_id);
+                            const isSelected = selectedIdSet.has(mediaMsg.id);
                             const isBusy = purgingMediaKey === mediaMsg.id;
-                            const isImageLike = !/\.(mp4|mov|webm|ogg|m4a|mp3|wav|pdf)(\?|$)/i.test(
-                              mediaMsg.media_path || mediaMsg.media_url || ''
-                            );
+                            const isImageLike =
+                              !/\.(mp4|mov|webm|ogg|m4a|mp3|wav|pdf)(\?|$)/i.test(
+                                mediaMsg.media_path || mediaMsg.media_url || ''
+                              );
                             return (
                               <div
                                 key={mediaMsg.id}
-                                className="flex items-center justify-between gap-2.5 bg-white border border-red-100 rounded-lg px-2.5 py-2"
+                                className={`flex items-center justify-between gap-2.5 rounded-lg px-2.5 py-2 border transition-colors ${
+                                  isSelected
+                                    ? 'bg-red-50/70 border-red-300'
+                                    : 'bg-white border-red-100'
+                                }`}
                               >
                                 <div className="flex items-center gap-2.5 min-w-0">
+                                  <input
+                                    type="checkbox"
+                                    checked={isSelected}
+                                    disabled={isBulkBusy || isBusy}
+                                    onChange={() =>
+                                      toggleSelectMediaId(mediaMsg.id)
+                                    }
+                                    aria-label={`Select media sent by ${senderProf?.full_name || 'Family Member'}`}
+                                    className="w-4 h-4 rounded accent-red-700 cursor-pointer shrink-0"
+                                  />
                                   {isImageLike && mediaMsg.media_url ? (
                                     <div className="w-10 h-10 rounded-md overflow-hidden bg-[#0F2419]/10 shrink-0 relative">
                                       <img
@@ -3981,35 +5179,84 @@ export const SuperAdminDashboardModal: React.FC<
                                     </div>
                                   )}
                                   <div className="min-w-0">
-                                    <p className="text-xs font-semibold text-[#0F2419] truncate">
-                                      {senderProf?.full_name || 'Family Member'}
-                                    </p>
+                                    <div className="flex flex-wrap items-center gap-1.5">
+                                      <p className="text-xs font-semibold text-[#0F2419] truncate">
+                                        {senderProf?.full_name ||
+                                          'Family Member'}
+                                      </p>
+                                      {isSuperAdminSender && (
+                                        <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-[#F2F6F3] border border-[#15803D]/30 text-[10px] font-semibold text-[#14532D] whitespace-nowrap">
+                                          <ShieldCheck className="w-2.5 h-2.5 text-[#15803D] shrink-0" />
+                                          Super Admin (Strike Immune)
+                                        </span>
+                                      )}
+                                    </div>
                                     <p className="text-[11px] text-[#4A6355] truncate">
-                                      {new Date(mediaMsg.created_at).toLocaleString()}
+                                      {new Date(
+                                        mediaMsg.created_at
+                                      ).toLocaleString()}
                                     </p>
                                   </div>
                                 </div>
                                 <button
                                   type="button"
-                                  disabled={isBusy}
+                                  disabled={isBusy || isBulkBusy}
                                   onClick={async () => {
                                     setPurgingMediaKey(mediaMsg.id);
                                     try {
-                                      await onInstantPurgeMedia({
-                                        messageId: mediaMsg.id,
-                                        mediaPath: mediaMsg.media_path,
-                                        mediaUrl: mediaMsg.media_url,
-                                        senderId: mediaMsg.sender_id,
-                                        reason: 'Super Admin Instant Media Purge',
-                                      });
+                                      if (isSuperAdminSender) {
+                                        const ok =
+                                          await cleanDeleteChatMediaMessage(
+                                            mediaMsg
+                                          );
+                                        if (ok) {
+                                          setLocallyCleanedMediaIds((prev) => ({
+                                            ...prev,
+                                            [mediaMsg.id]: true,
+                                          }));
+                                          setSelectedActiveMediaIds((prev) =>
+                                            prev.filter(
+                                              (id) => id !== mediaMsg.id
+                                            )
+                                          );
+                                          await onRetryConnection().catch(
+                                            () => undefined
+                                          );
+                                          setBulkPurgeNotice(
+                                            'Super Admin media deleted cleanly (0 strikes — Super Admin is immune).'
+                                          );
+                                        }
+                                      } else {
+                                        await onInstantPurgeMedia({
+                                          messageId: mediaMsg.id,
+                                          mediaPath: mediaMsg.media_path,
+                                          mediaUrl: mediaMsg.media_url,
+                                          senderId: mediaMsg.sender_id,
+                                          reason:
+                                            'Super Admin Instant Media Purge',
+                                        });
+                                        setSelectedActiveMediaIds((prev) =>
+                                          prev.filter(
+                                            (id) => id !== mediaMsg.id
+                                          )
+                                        );
+                                      }
                                     } finally {
                                       setPurgingMediaKey(null);
                                     }
                                   }}
-                                  className="min-h-[34px] px-2.5 py-1 rounded-lg bg-red-600 hover:bg-red-700 text-white text-[11px] font-semibold inline-flex items-center gap-1 shrink-0 disabled:opacity-60"
+                                  className={`min-h-[34px] px-2.5 py-1 rounded-lg text-white text-[11px] font-semibold inline-flex items-center gap-1 shrink-0 disabled:opacity-60 ${
+                                    isSuperAdminSender
+                                      ? 'bg-[#0F2419] hover:bg-[#14532D]'
+                                      : 'bg-red-600 hover:bg-red-700'
+                                  }`}
                                 >
                                   <Trash2 className="w-3 h-3 shrink-0" />
-                                  {isBusy ? 'Purging...' : 'Delete + Strike'}
+                                  {isBusy
+                                    ? 'Deleting...'
+                                    : isSuperAdminSender
+                                      ? 'Delete Only'
+                                      : 'Delete + Strike'}
                                 </button>
                               </div>
                             );
@@ -6583,73 +7830,46 @@ export const SuperAdminDashboardModal: React.FC<
                         Free-Tier Media Storage Optimizer (500 MB DB · 1 GB Storage)
                       </p>
                       <p className="text-xs text-[#2E523A] leading-relaxed">
-                        Avatars &amp; chat photos auto-compress to ≤1080px WebP/JPEG (~120–180 KB). Expired 5s verification videos (&gt;24h) auto-purge when this dashboard opens, and chat media (&gt;30d) cleans safely without touching text messages.
+                        Avatars &amp; chat photos auto-compress to ≤1080px WebP/JPEG (~120–180 KB). Expired 24h clips auto-purge on open. Choose an age window below to preview exact file count &amp; MB, optionally back up to an Encrypted PDF first, and delete old media safely (text messages stay 100% intact).
                       </p>
                     </div>
                   </div>
                   <button
                     type="button"
-                    disabled={cleaningMedia}
+                    disabled={cleaningMedia || cleanupDialogBusyMode !== null}
                     onClick={async () => {
-                      if (!lastGeneratedArchive && !confirmCleanupWithoutArchive) {
-                        setConfirmCleanupWithoutArchive(true);
-                        return;
-                      }
-                      setConfirmCleanupWithoutArchive(false);
-                      await executeMediaCleanupWithStats(true, false);
+                      await executeMediaCleanupWithStats(false, false);
                     }}
-                    className="min-h-[44px] px-4 py-2 rounded-xl bg-[#15803D] hover:bg-[#14532D] text-white text-xs font-semibold flex items-center justify-center gap-2 shrink-0 disabled:opacity-55"
+                    className="min-h-[40px] px-3.5 py-2 rounded-xl border border-[#15803D]/35 bg-white hover:bg-[#E8F2EB] text-[#14532D] text-xs font-semibold flex items-center justify-center gap-1.5 shrink-0 disabled:opacity-55"
                   >
-                    <Trash2 className="w-4 h-4" />
-                    {cleaningMedia ? 'Cleaning Media...' : 'Clean Old Media'}
+                    <RefreshCw className={`w-3.5 h-3.5 ${cleaningMedia ? 'animate-spin' : ''}`} />
+                    {cleaningMedia ? 'Cleaning...' : 'Purge 24h Clips'}
                   </button>
                 </div>
 
-                {confirmCleanupWithoutArchive && !lastGeneratedArchive && (
-                  <div className="rounded-xl border border-amber-300 bg-amber-50 p-3 space-y-2.5 text-xs text-amber-950">
-                    <div className="flex items-start gap-2">
-                      <AlertTriangle className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" />
-                      <p className="leading-relaxed">
-                        <strong>Pre-Deletion Reminder:</strong> You haven&rsquo;t generated this month&rsquo;s password-encrypted PDF Archive yet. Purging media older than 30 days permanently deletes expired chat photos from storage.
-                      </p>
-                    </div>
-                    <div className="flex flex-wrap items-center gap-2">
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setConfirmCleanupWithoutArchive(false);
-                          document
-                            .getElementById('super-admin-archive-vault-card')
-                            ?.scrollIntoView({ behavior: 'smooth', block: 'start' });
-                        }}
-                        className="min-h-[36px] px-3 py-1.5 rounded-lg bg-[#15803D] hover:bg-[#14532D] text-white font-semibold text-xs flex items-center gap-1.5"
-                      >
-                        <Lock className="w-3.5 h-3.5" />
-                        Archive First (Recommended)
-                      </button>
-                      <button
-                        type="button"
-                        disabled={cleaningMedia}
-                        onClick={async () => {
-                          setConfirmCleanupWithoutArchive(false);
-                          await executeMediaCleanupWithStats(true, false);
-                        }}
-                        className="min-h-[36px] px-3 py-1.5 rounded-lg border border-amber-300 bg-white hover:bg-amber-100 text-amber-900 font-semibold text-xs"
-                      >
-                        Proceed with Cleanup Anyway
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => setConfirmCleanupWithoutArchive(false)}
-                        className="min-h-[36px] px-2.5 py-1.5 text-xs text-[#4A6355] hover:underline"
-                      >
-                        Cancel
-                      </button>
-                    </div>
-                  </div>
-                )}
+                {/* 7-Day, 15-Day & 30-Day Manual Media Cleanup Controls */}
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 pt-0.5">
+                  {([7, 15, 30] as const).map((days) => (
+                    <button
+                      key={days}
+                      type="button"
+                      disabled={cleaningMedia || cleanupDialogBusyMode !== null}
+                      onClick={() => void openAgeCleanupDialog(days)}
+                      className={`min-h-[44px] px-3.5 py-2.5 rounded-xl text-xs font-semibold flex items-center justify-center gap-2 transition-colors disabled:opacity-55 ${
+                        days === 30
+                          ? 'bg-[#15803D] hover:bg-[#14532D] text-white shadow-xs'
+                          : days === 15
+                            ? 'bg-[#0F2419] hover:bg-[#14532D] text-white shadow-xs'
+                            : 'bg-white hover:bg-amber-50 text-[#0F2419] border border-[#C9DBD0] hover:border-amber-300'
+                      }`}
+                    >
+                      <Trash2 className="w-3.5 h-3.5 shrink-0" />
+                      <span>Clean Media (&gt; {days} Days)</span>
+                    </button>
+                  ))}
+                </div>
 
-                <label className="flex items-center gap-2.5 text-xs text-[#14532D] cursor-pointer select-none pt-1">
+                <label className="flex items-start gap-2.5 text-xs text-[#14532D] cursor-pointer select-none pt-1">
                   <input
                     type="checkbox"
                     checked={autoClean30dChatMedia}
@@ -6657,13 +7877,58 @@ export const SuperAdminDashboardModal: React.FC<
                       const next = e.target.checked;
                       setAutoClean30dChatMedia(next);
                       setAutoCleanOldChatMediaEnabled(next);
+                      if (!next) setAutoClean30dNotice(null);
                     }}
-                    className="w-4 h-4 rounded accent-[#15803D]"
+                    className="w-4 h-4 rounded accent-[#15803D] mt-0.5 shrink-0"
                   />
-                  <span>
-                    Also auto-clean chat images older than 30 days on Dashboard open (keeps text messages intact)
+                  <span className="leading-relaxed">
+                    Auto-clean chat media older than 30 days on Dashboard open —{' '}
+                    <strong className="font-semibold">
+                      backs up to Encrypted PDF Archive Vault first
+                    </strong>{' '}
+                    (keeps all text messages &amp; SOS evidence intact)
                   </span>
                 </label>
+
+                {autoClean30dChatMedia &&
+                  !archivePasswordSavedLocally &&
+                  !archiveUnlockedPassword &&
+                  !autoClean30dNotice && (
+                    <div className="rounded-xl border border-amber-200 bg-amber-50 px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-[11px] text-amber-950">
+                      <span className="flex items-center gap-1.5">
+                        <Lock className="w-3.5 h-3.5 text-amber-700 shrink-0" />
+                        Set or unlock your Archive Master Password once below so automatic 30-day cleanup can encrypt &amp; save PDFs before deleting media.
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          document
+                            .getElementById('super-admin-archive-vault-card')
+                            ?.scrollIntoView({ behavior: 'smooth', block: 'start' })
+                        }
+                        className="px-2.5 py-1 rounded-lg bg-amber-700 hover:bg-amber-800 text-white font-semibold shrink-0"
+                      >
+                        Set / Unlock PDF Password
+                      </button>
+                    </div>
+                  )}
+
+                {autoClean30dNotice && (
+                  <div className="rounded-xl border border-[#15803D]/30 bg-white px-3 py-2 flex items-start justify-between gap-2 text-[11px] text-[#0F2419]">
+                    <span className="flex items-start gap-1.5 leading-relaxed">
+                      <ShieldCheck className="w-3.5 h-3.5 text-[#15803D] shrink-0 mt-0.5" />
+                      <span>{autoClean30dNotice}</span>
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setAutoClean30dNotice(null)}
+                      className="text-[#4A6355] hover:text-[#0F2419] shrink-0"
+                      aria-label="Dismiss notice"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                )}
 
                 {lastCleanupSummary && (
                   <div className="rounded-xl bg-white border border-[#E2EBE4] px-3.5 py-2.5 text-xs text-[#0F2419] space-y-1">
@@ -6674,7 +7939,7 @@ export const SuperAdminDashboardModal: React.FC<
                       </span>
                       ,{' '}
                       <span className="font-semibold text-[#15803D]">
-                        {lastCleanupSummary.chatMediaFilesRemoved} chat photo(s) (&gt;30d)
+                        {lastCleanupSummary.chatMediaFilesRemoved} chat media file(s) (&gt;{lastCleanupSummary.chatMediaRetentionDays ?? 30}d)
                       </span>
                       ,{' '}
                       <span className="font-semibold text-[#15803D]">
@@ -6759,6 +8024,7 @@ export const SuperAdminDashboardModal: React.FC<
                         <button
                           type="button"
                           onClick={() => {
+                            manualVaultLockedRef.current = true;
                             setArchiveUnlockedPassword(null);
                             setArchiveUnlockInput('');
                             setArchiveRotatingPassword(false);
@@ -6842,18 +8108,25 @@ export const SuperAdminDashboardModal: React.FC<
                                   'Saved locally only — run Archive Vault SQL below to persist in Supabase.'
                               );
                             }
+                            manualVaultLockedRef.current = false;
                             setArchivePasswordStatus({
                               configured: true,
                               hash: res.hash,
                               tableMissing: res.tableMissing,
                             });
                             setArchiveUnlockedPassword(archiveSetupDraft);
+                            const savedLocal = await saveAutoArchivePasswordLocally(
+                              currentUser.id,
+                              archiveSetupDraft
+                            );
+                            setArchivePasswordSavedLocally(savedLocal);
+                            setAutoClean30dNotice(null);
                             setArchiveSetupDraft('');
                             setArchiveSetupConfirm('');
                             setArchiveRotatingPassword(false);
                             setArchivePasswordSuccess(
                               res.ok
-                                ? 'Archive Master Password saved & vault unlocked.'
+                                ? 'Archive Master Password saved & vault unlocked (ready for 1-tap & 30d auto-backup).'
                                 : 'Vault unlocked locally (run Archive Vault SQL below to sync to Supabase).'
                             );
                           } finally {
@@ -6895,10 +8168,18 @@ export const SuperAdminDashboardModal: React.FC<
                                       );
                                       return;
                                     }
+                                    manualVaultLockedRef.current = false;
                                     setArchiveUnlockedPassword(archiveUnlockInput);
+                                    const savedLocal =
+                                      await saveAutoArchivePasswordLocally(
+                                        currentUser.id,
+                                        archiveUnlockInput
+                                      );
+                                    setArchivePasswordSavedLocally(savedLocal);
+                                    setAutoClean30dNotice(null);
                                     setArchiveUnlockInput('');
                                     setArchivePasswordSuccess(
-                                      'Archive Vault unlocked for PDF encryption.'
+                                      'Archive Vault unlocked & saved encrypted on this device for auto-backup.'
                                     );
                                   } finally {
                                     setArchivePasswordBusy(false);
@@ -6940,10 +8221,18 @@ export const SuperAdminDashboardModal: React.FC<
                                 );
                                 return;
                               }
+                              manualVaultLockedRef.current = false;
                               setArchiveUnlockedPassword(archiveUnlockInput);
+                              const savedLocal =
+                                await saveAutoArchivePasswordLocally(
+                                  currentUser.id,
+                                  archiveUnlockInput
+                                );
+                              setArchivePasswordSavedLocally(savedLocal);
+                              setAutoClean30dNotice(null);
                               setArchiveUnlockInput('');
                               setArchivePasswordSuccess(
-                                'Archive Vault unlocked for PDF encryption.'
+                                'Archive Vault unlocked & saved encrypted on this device for auto-backup.'
                               );
                             } finally {
                               setArchivePasswordBusy(false);
@@ -6957,11 +8246,19 @@ export const SuperAdminDashboardModal: React.FC<
                       </div>
                     </div>
                   ) : (
-                    <div className="flex items-center gap-2 text-xs text-[#15803D] font-semibold">
-                      <ShieldCheck className="w-4 h-4 shrink-0" />
-                      <span>
-                        Vault Unlocked · Generated PDFs will require your Archive Master Password to open.
-                      </span>
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-[#15803D] font-semibold">
+                      <div className="flex items-center gap-2 min-w-0">
+                        <ShieldCheck className="w-4 h-4 shrink-0" />
+                        <span>
+                          Vault Unlocked · Generated PDFs require your Archive Master Password to open.
+                        </span>
+                      </div>
+                      {archivePasswordSavedLocally && (
+                        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-[#E8F4EC] border border-[#C6E2CF] text-[10px] font-semibold text-[#14532D]">
+                          <Lock className="w-2.5 h-2.5" />
+                          Saved for Auto-Backup
+                        </span>
+                      )}
                     </div>
                   )}
 
@@ -7291,16 +8588,25 @@ export const SuperAdminDashboardModal: React.FC<
                   )}
                 </div>
 
-                {/* Layer 3: Private Supabase Bucket Staged Files & 0 KB Instant Purge */}
+                {/* Layer 3: Encrypted PDF Archives Vault (admin-archives) — Download & Delete */}
                 <div className="rounded-xl border border-[#E2EBE4] bg-[#FAFBF9] p-3.5 space-y-2.5">
                   <div className="flex flex-wrap items-center justify-between gap-2">
-                    <span className="text-xs font-semibold text-[#0F2419]">
-                      Layer 3 · Private Bucket Staging (admin-archives)
-                    </span>
+                    <div className="flex flex-wrap items-center gap-2 min-w-0">
+                      <span className="text-xs font-semibold text-[#0F2419] flex items-center gap-1.5">
+                        <Lock className="w-3.5 h-3.5 text-[#15803D] shrink-0" />
+                        Layer 3 · PDF Archives Vault (admin-archives)
+                      </span>
+                      <span className="inline-flex items-center px-2 py-0.5 rounded-md bg-white border border-[#D4E2D7] text-[10px] font-mono font-semibold text-[#14532D]">
+                        {stagedArchives.length} PDF{stagedArchives.length === 1 ? '' : 's'} · {formatArchiveMb(stagedTotalBytes)}
+                      </span>
+                    </div>
                     <button
                       type="button"
                       disabled={loadingStagedArchives}
-                      onClick={() => refreshArchiveVaultState(currentUser.id)}
+                      onClick={() => {
+                        void refreshArchiveVaultState(currentUser.id);
+                        void refreshUsageStats();
+                      }}
                       className="min-h-[30px] px-2.5 py-1 rounded-lg border border-[#E2EBE4] bg-white hover:bg-[#F2F6F3] text-[11px] font-semibold text-[#14532D] flex items-center gap-1 disabled:opacity-55"
                     >
                       <RefreshCw
@@ -7331,128 +8637,156 @@ export const SuperAdminDashboardModal: React.FC<
                     </div>
                   ) : stagedArchives.length === 0 ? (
                     <p className="text-[11px] text-[#4A6355]">
-                      0 staged files in <code className="font-mono">admin-archives</code> (0 KB Supabase archive storage used).
+                      No saved encrypted PDFs in <code className="font-mono">PDF Archives</code> yet (0.00 MB Supabase archive storage used). Backups created during 7d / 15d / 30d cleanup or Layer 2 appear here.
                     </p>
                   ) : (
                     <div className="space-y-2">
-                      {stagedArchives.map((item) => (
-                        <div
-                          key={item.path}
-                          className="rounded-xl bg-white border border-[#E2EBE4] p-2.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2"
-                        >
-                          <div className="min-w-0">
-                            <p className="text-xs font-semibold text-[#0F2419] truncate">
-                              {item.name}
-                            </p>
-                            <p className="text-[10px] font-mono text-[#4A6355]">
-                              {formatArchiveBytes(item.sizeBytes)}
-                              {item.updatedAt || item.createdAt
-                                ? ` · ${new Date(
-                                    item.updatedAt || item.createdAt || ''
-                                  ).toLocaleString()}`
-                                : ''}
-                            </p>
-                          </div>
-                          <div className="flex flex-wrap items-center gap-1.5 shrink-0">
-                            <button
-                              type="button"
-                              disabled={busyStagedPath === item.path}
-                              onClick={async () => {
-                                setBusyStagedPath(item.path);
-                                try {
-                                  const res = await downloadStagedArchiveBlob(
-                                    item.path
-                                  );
-                                  if (res.blob) {
-                                    const dl = await triggerLocalPdfDownload(
-                                      res.blob,
-                                      item.name
-                                    );
-                                    if (!dl.ok) {
-                                      setArchiveNotice(
-                                        dl.error || 'Could not save staged PDF.'
-                                      );
-                                    } else if (dl.mode === 'native_downloads') {
-                                      if (dl.canOpen && dl.cacheFileName) {
-                                        setLastSavedNativePdf({
-                                          cacheFileName: dl.cacheFileName,
-                                          displayName: dl.fileName,
-                                        });
-                                      }
-                                      setArchiveNotice(
-                                        `${dl.savedToPublicDownloads ? 'Saved to Downloads' : 'Saved PDF'}: ${dl.fileName} (${formatArchiveBytes(res.blob.size)}).`
-                                      );
-                                    }
-                                  } else {
-                                    setArchiveNotice(
-                                      res.error || 'Could not download staged PDF.'
-                                    );
-                                  }
-                                } finally {
-                                  setBusyStagedPath(null);
-                                }
-                              }}
-                              className="min-h-[32px] px-2.5 py-1 rounded-lg bg-[#15803D] hover:bg-[#14532D] text-white text-[11px] font-semibold flex items-center gap-1 disabled:opacity-55"
-                            >
-                              <Download className="w-3 h-3" />
-                              Download
-                            </button>
-
-                            {confirmPurgePath === item.path ? (
-                              <>
-                                <button
-                                  type="button"
-                                  disabled={busyStagedPath === item.path}
-                                  onClick={async () => {
-                                    setBusyStagedPath(item.path);
-                                    try {
-                                      const res =
-                                        await purgeStagedArchiveFromBucket(
-                                          item.path
-                                        );
-                                      setConfirmPurgePath(null);
-                                      if (res.ok) {
-                                        await refreshArchiveVaultState(
-                                          currentUser.id
-                                        );
-                                        setArchiveNotice(
-                                          `Purged ${item.name} from Supabase Storage.`
-                                        );
-                                      } else {
-                                        setArchiveNotice(
-                                          res.error || 'Unable to purge file.'
-                                        );
-                                      }
-                                    } finally {
-                                      setBusyStagedPath(null);
-                                    }
-                                  }}
-                                  className="min-h-[32px] px-2.5 py-1 rounded-lg bg-red-600 hover:bg-red-700 text-white text-[11px] font-semibold"
-                                >
-                                  Confirm Purge
-                                </button>
-                                <button
-                                  type="button"
-                                  onClick={() => setConfirmPurgePath(null)}
-                                  className="min-h-[32px] px-2 py-1 text-[11px] text-[#4A6355] hover:underline"
-                                >
-                                  Cancel
-                                </button>
-                              </>
-                            ) : (
+                      {stagedArchives.map((item) => {
+                        const dateIso = item.updatedAt || item.createdAt;
+                        const formattedDate = dateIso
+                          ? new Date(dateIso).toLocaleString('en-GB', {
+                              day: '2-digit',
+                              month: 'short',
+                              year: 'numeric',
+                              hour: '2-digit',
+                              minute: '2-digit',
+                            })
+                          : 'Saved PDF';
+                        return (
+                          <div
+                            key={item.path}
+                            className="rounded-xl bg-white border border-[#E2EBE4] p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5"
+                          >
+                            <div className="min-w-0 space-y-1">
+                              <div className="flex flex-wrap items-center gap-1.5 min-w-0">
+                                <FileText className="w-3.5 h-3.5 text-[#15803D] shrink-0" />
+                                <p className="text-xs font-semibold text-[#0F2419] truncate">
+                                  {item.name}
+                                </p>
+                                <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md bg-[#E8F4EC] border border-[#C6E2CF] text-[10px] font-semibold text-[#14532D] shrink-0">
+                                  <Lock className="w-2.5 h-2.5" />
+                                  Password-Protected
+                                </span>
+                              </div>
+                              <p className="text-[11px] font-mono text-[#4A6355] tabular-nums">
+                                {formattedDate} ·{' '}
+                                <span className="font-semibold text-[#0F2419]">
+                                  {formatArchiveMb(item.sizeBytes)}
+                                </span>
+                              </p>
+                            </div>
+                            <div className="flex flex-wrap items-center gap-1.5 shrink-0">
                               <button
                                 type="button"
                                 disabled={busyStagedPath === item.path}
-                                onClick={() => setConfirmPurgePath(item.path)}
-                                className="min-h-[32px] px-2.5 py-1 rounded-lg border border-red-200 bg-red-50 hover:bg-red-100 text-red-700 text-[11px] font-semibold flex items-center gap-1 disabled:opacity-55"
+                                onClick={async () => {
+                                  setBusyStagedPath(item.path);
+                                  try {
+                                    const res = await downloadStagedArchiveBlob(
+                                      item.path
+                                    );
+                                    if (res.blob) {
+                                      const dl = await triggerLocalPdfDownload(
+                                        res.blob,
+                                        item.name
+                                      );
+                                      if (!dl.ok) {
+                                        setArchiveNotice(
+                                          dl.error || 'Could not save PDF.'
+                                        );
+                                      } else if (dl.mode === 'native_downloads') {
+                                        if (dl.canOpen && dl.cacheFileName) {
+                                          setLastSavedNativePdf({
+                                            cacheFileName: dl.cacheFileName,
+                                            displayName: dl.fileName,
+                                          });
+                                        }
+                                        setArchiveNotice(
+                                          `${dl.savedToPublicDownloads ? 'Saved to Downloads' : 'Saved PDF'}: ${dl.fileName} (${formatArchiveMb(res.blob.size)}).`
+                                        );
+                                      } else {
+                                        setArchiveNotice(
+                                          `Downloaded ${dl.fileName} (${formatArchiveMb(res.blob.size)}).`
+                                        );
+                                      }
+                                    } else {
+                                      setArchiveNotice(
+                                        res.error || 'Could not download PDF.'
+                                      );
+                                    }
+                                  } finally {
+                                    setBusyStagedPath(null);
+                                  }
+                                }}
+                                className="min-h-[34px] px-3 py-1.5 rounded-lg bg-[#15803D] hover:bg-[#14532D] text-white text-[11px] font-semibold flex items-center gap-1.5 disabled:opacity-55"
                               >
-                                <Trash2 className="w-3 h-3" />
-                                Purge (0 KB)
+                                {busyStagedPath === item.path ? (
+                                  <Loader2 className="w-3 h-3 animate-spin" />
+                                ) : (
+                                  <Download className="w-3 h-3" />
+                                )}
+                                Download PDF
                               </button>
-                            )}
+
+                              {confirmPurgePath === item.path ? (
+                                <>
+                                  <button
+                                    type="button"
+                                    disabled={busyStagedPath === item.path}
+                                    onClick={async () => {
+                                      setBusyStagedPath(item.path);
+                                      try {
+                                        const res =
+                                          await purgeStagedArchiveFromBucket(
+                                            item.path
+                                          );
+                                        setConfirmPurgePath(null);
+                                        if (res.ok) {
+                                          await Promise.all([
+                                            refreshArchiveVaultState(
+                                              currentUser.id
+                                            ),
+                                            refreshUsageStats(),
+                                          ]);
+                                          setArchiveNotice(
+                                            `Deleted ${item.name} (${formatArchiveMb(item.sizeBytes)}) from PDF Archives Vault & updated storage meter.`
+                                          );
+                                        } else {
+                                          setArchiveNotice(
+                                            res.error || 'Unable to delete PDF.'
+                                          );
+                                        }
+                                      } finally {
+                                        setBusyStagedPath(null);
+                                      }
+                                    }}
+                                    className="min-h-[34px] px-3 py-1.5 rounded-lg bg-red-600 hover:bg-red-700 text-white text-[11px] font-semibold"
+                                  >
+                                    Confirm Delete
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => setConfirmPurgePath(null)}
+                                    className="min-h-[34px] px-2 py-1 text-[11px] text-[#4A6355] hover:underline"
+                                  >
+                                    Cancel
+                                  </button>
+                                </>
+                              ) : (
+                                <button
+                                  type="button"
+                                  disabled={busyStagedPath === item.path}
+                                  onClick={() => setConfirmPurgePath(item.path)}
+                                  className="min-h-[34px] px-3 py-1.5 rounded-lg border border-red-200 bg-red-50 hover:bg-red-100 text-red-700 text-[11px] font-semibold flex items-center gap-1.5 disabled:opacity-55"
+                                >
+                                  <Trash2 className="w-3 h-3" />
+                                  Delete PDF
+                                </button>
+                              )}
+                            </div>
                           </div>
-                        </div>
-                      ))}
+                        );
+                      })}
                     </div>
                   )}
                 </div>
@@ -8869,6 +10203,531 @@ export const SuperAdminDashboardModal: React.FC<
               </div>
             );
           })()}
+
+          {/* 7 / 15 / 30-Day Media Cleanup & Encrypted PDF Backup Confirmation Modal */}
+          {cleanupConfirmDays !== null && isSuperAdminMode && currentUser && (
+            <div
+              className="fixed inset-0 z-[130] flex items-center justify-center bg-[#0A1811]/70 backdrop-blur-xs p-4"
+              onClick={() => {
+                if (!cleanupDialogBusyMode) setCleanupConfirmDays(null);
+              }}
+            >
+              <div
+                className="w-full max-w-md rounded-2xl bg-white border border-[#D4E2D7] shadow-2xl overflow-hidden"
+                onClick={(e) => e.stopPropagation()}
+              >
+                <div className="px-4 py-3.5 bg-[#0F2419] text-white flex items-center justify-between gap-3">
+                  <div className="flex items-center gap-2 min-w-0">
+                    <HardDrive className="w-4 h-4 text-[#86EFAC] shrink-0" />
+                    <h3 className="text-sm font-semibold truncate">
+                      Clean Media (&gt; {cleanupConfirmDays} Days)
+                    </h3>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={cleanupDialogBusyMode !== null}
+                    onClick={() => setCleanupConfirmDays(null)}
+                    className="p-1 rounded-lg text-white/75 hover:text-white hover:bg-white/10 disabled:opacity-40"
+                    aria-label="Close cleanup dialog"
+                  >
+                    <X className="w-4 h-4" />
+                  </button>
+                </div>
+
+                <div className="p-4 space-y-3.5 text-xs text-[#0F2419]">
+                  {cleanupPreviewLoading ? (
+                    <div className="rounded-xl border border-[#E2EBE4] bg-[#F6F9F7] p-4 flex items-center justify-center gap-2.5 text-[#2E523A]">
+                      <Loader2 className="w-4 h-4 animate-spin text-[#15803D]" />
+                      <span>
+                        Scanning files older than {cleanupConfirmDays} days...
+                      </span>
+                    </div>
+                  ) : (
+                    <div className="grid grid-cols-2 gap-2.5">
+                      <div className="rounded-xl border border-[#E2EBE4] bg-[#F6F9F7] p-3">
+                        <p className="text-[10px] font-semibold uppercase tracking-wide text-[#4A6355]">
+                          Files (&gt; {cleanupConfirmDays}d)
+                        </p>
+                        <p className="text-lg font-mono font-bold text-[#0F2419] tabular-nums mt-0.5">
+                          {cleanupPreview?.fileCount ?? 0}
+                        </p>
+                        <p className="text-[10px] text-[#4A6355]">
+                          {cleanupPreview?.messageCount ?? 0} chat media link(s)
+                        </p>
+                      </div>
+                      <div className="rounded-xl border border-[#E2EBE4] bg-[#F6F9F7] p-3">
+                        <p className="text-[10px] font-semibold uppercase tracking-wide text-[#4A6355]">
+                          Total Size (MB)
+                        </p>
+                        <p className="text-lg font-mono font-bold text-[#15803D] tabular-nums mt-0.5">
+                          {formatArchiveMb(cleanupPreview?.totalBytes ?? 0)}
+                        </p>
+                        <p className="text-[10px] text-[#4A6355]">
+                          Before{' '}
+                          {cleanupPreview?.cutoffIso
+                            ? new Date(
+                                cleanupPreview.cutoffIso
+                              ).toLocaleDateString('en-GB', {
+                                day: '2-digit',
+                                month: 'short',
+                                year: 'numeric',
+                              })
+                            : `${cleanupConfirmDays}d ago`}
+                        </p>
+                      </div>
+                    </div>
+                  )}
+
+                  {!cleanupPreviewLoading &&
+                    cleanupPreview &&
+                    cleanupPreview.fileCount === 0 &&
+                    cleanupPreview.messageCount === 0 && (
+                      <div className="rounded-xl border border-[#C6E2CF] bg-[#F2F8F4] px-3 py-2 text-[11px] text-[#14532D] flex items-center gap-2">
+                        <ShieldCheck className="w-4 h-4 text-[#15803D] shrink-0" />
+                        <span>
+                          No chat media older than {cleanupConfirmDays} days found in storage. You&rsquo;re already clean!
+                        </span>
+                      </div>
+                    )}
+
+                  <p className="text-[11px] text-[#4A6355] leading-relaxed">
+                    All text messages and SOS emergency evidence stay{' '}
+                    <strong className="text-[#0F2419]">100% intact</strong>. Choosing{' '}
+                    <strong className="text-[#0F2419]">
+                      Backup to Encrypted PDF &amp; Delete
+                    </strong>{' '}
+                    saves chat threads &amp; compressed photo thumbnails into your{' '}
+                    <code className="font-mono">PDF Archives</code> Vault first, and only deletes originals after the PDF upload succeeds.
+                  </p>
+
+                  {/* Saved PDF Password Status / Inline Unlock if not yet cached */}
+                  {archiveUnlockedPassword ? (
+                    <div className="rounded-xl border border-[#C6E2CF] bg-[#F2F8F4] px-3 py-2 text-[11px] text-[#14532D] flex items-center gap-2 font-medium">
+                      <Lock className="w-3.5 h-3.5 text-[#15803D] shrink-0" />
+                      <span>
+                        PDF password ready (your saved Archive Master Password will encrypt this backup).
+                      </span>
+                    </div>
+                  ) : archivePasswordStatus?.configured ? (
+                    <div className="rounded-xl border border-amber-200 bg-amber-50 p-3 space-y-2">
+                      <p className="text-[11px] font-semibold text-amber-950 flex items-center gap-1.5">
+                        <KeyRound className="w-3.5 h-3.5 text-amber-700 shrink-0" />
+                        Enter your saved PDF Master Password to enable backup (remembered on this device)
+                      </p>
+                      <div className="relative">
+                        <input
+                          type={cleanupInlineShowPassword ? 'text' : 'password'}
+                          value={cleanupInlinePassword}
+                          disabled={cleanupDialogBusyMode !== null}
+                          onChange={(e) => {
+                            setCleanupInlinePassword(e.target.value);
+                            setCleanupDialogError(null);
+                          }}
+                          placeholder="Enter Archive Master Password..."
+                          className="w-full min-h-[38px] px-3 pr-9 rounded-lg border border-amber-300 bg-white text-xs text-[#0F2419] focus:outline-none focus:border-[#15803D]"
+                        />
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setCleanupInlineShowPassword((v) => !v)
+                          }
+                          className="absolute right-2.5 top-1/2 -translate-y-1/2 text-[#4A6355]"
+                          aria-label="Toggle password visibility"
+                        >
+                          {cleanupInlineShowPassword ? (
+                            <EyeOff className="w-3.5 h-3.5" />
+                          ) : (
+                            <Eye className="w-3.5 h-3.5" />
+                          )}
+                        </button>
+                      </div>
+                    </div>
+                  ) : (
+                    <div className="rounded-xl border border-amber-200 bg-amber-50 p-3 space-y-2">
+                      <p className="text-[11px] font-semibold text-amber-950 flex items-center gap-1.5">
+                        <KeyRound className="w-3.5 h-3.5 text-amber-700 shrink-0" />
+                        Set your PDF Master Password once (min {VAULT_SECRET_MIN_LENGTH} chars) for encrypted backup
+                      </p>
+                      <div className="space-y-1.5">
+                        <div className="relative">
+                          <input
+                            type={
+                              cleanupInlineShowPassword ? 'text' : 'password'
+                            }
+                            value={cleanupInlinePassword}
+                            disabled={cleanupDialogBusyMode !== null}
+                            onChange={(e) => {
+                              setCleanupInlinePassword(e.target.value);
+                              setCleanupDialogError(null);
+                            }}
+                            placeholder={`New Archive Password (min ${VAULT_SECRET_MIN_LENGTH} chars)`}
+                            className="w-full min-h-[36px] px-3 pr-9 rounded-lg border border-amber-300 bg-white text-xs text-[#0F2419] focus:outline-none focus:border-[#15803D]"
+                          />
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setCleanupInlineShowPassword((v) => !v)
+                            }
+                            className="absolute right-2.5 top-1/2 -translate-y-1/2 text-[#4A6355]"
+                            aria-label="Toggle password visibility"
+                          >
+                            {cleanupInlineShowPassword ? (
+                              <EyeOff className="w-3.5 h-3.5" />
+                            ) : (
+                              <Eye className="w-3.5 h-3.5" />
+                            )}
+                          </button>
+                        </div>
+                        <input
+                          type={cleanupInlineShowPassword ? 'text' : 'password'}
+                          value={cleanupInlinePasswordConfirm}
+                          disabled={cleanupDialogBusyMode !== null}
+                          onChange={(e) => {
+                            setCleanupInlinePasswordConfirm(e.target.value);
+                            setCleanupDialogError(null);
+                          }}
+                          placeholder="Confirm Archive Password"
+                          className="w-full min-h-[36px] px-3 rounded-lg border border-amber-300 bg-white text-xs text-[#0F2419] focus:outline-none focus:border-[#15803D]"
+                        />
+                      </div>
+                    </div>
+                  )}
+
+                  {cleanupDialogProgress && (
+                    <div className="rounded-xl border border-[#D4E2D7] bg-[#F2F6F3] p-2.5 space-y-1.5">
+                      <div className="flex items-center justify-between gap-2 text-[11px] font-medium text-[#14532D]">
+                        <span className="truncate">
+                          {cleanupDialogProgress.label}
+                        </span>
+                        <span className="font-mono shrink-0">
+                          {cleanupDialogProgress.percent}%
+                        </span>
+                      </div>
+                      <div className="w-full h-1.5 rounded-full bg-[#D4E2D7] overflow-hidden">
+                        <div
+                          className="h-full bg-[#15803D] transition-all duration-300"
+                          style={{
+                            width: `${Math.min(100, Math.max(4, cleanupDialogProgress.percent))}%`,
+                          }}
+                        />
+                      </div>
+                    </div>
+                  )}
+
+                  {cleanupDialogError && (
+                    <div className="rounded-xl border border-red-200 bg-red-50 px-3 py-2 text-[11px] text-red-800 flex items-start gap-2">
+                      <AlertTriangle className="w-3.5 h-3.5 text-red-600 shrink-0 mt-0.5" />
+                      <span>{cleanupDialogError}</span>
+                    </div>
+                  )}
+
+                  <div className="flex flex-col gap-2 pt-1">
+                    <button
+                      type="button"
+                      disabled={
+                        cleanupPreviewLoading ||
+                        cleanupDialogBusyMode !== null ||
+                        ((cleanupPreview?.fileCount ?? 0) === 0 &&
+                          (cleanupPreview?.messageCount ?? 0) === 0)
+                      }
+                      onClick={async () => {
+                        if (!cleanupConfirmDays || !currentUser) return;
+                        setCleanupDialogError(null);
+                        let activePwd = archiveUnlockedPassword;
+
+                        if (!activePwd) {
+                          const candidate = cleanupInlinePassword;
+                          if (archivePasswordStatus?.configured) {
+                            if (!candidate) {
+                              setCleanupDialogError(
+                                'Please enter your saved Archive Master Password to encrypt the PDF backup.'
+                              );
+                              return;
+                            }
+                            const ok = await verifyArchiveMasterPassword(
+                              candidate,
+                              archivePasswordStatus.hash
+                            );
+                            if (!ok) {
+                              setCleanupDialogError(
+                                'Incorrect Archive Master Password.'
+                              );
+                              return;
+                            }
+                            activePwd = candidate;
+                            manualVaultLockedRef.current = false;
+                            setArchiveUnlockedPassword(candidate);
+                            const savedLocal =
+                              await saveAutoArchivePasswordLocally(
+                                currentUser.id,
+                                candidate
+                              );
+                            setArchivePasswordSavedLocally(savedLocal);
+                          } else {
+                            if (
+                              candidate.trim().length < VAULT_SECRET_MIN_LENGTH
+                            ) {
+                              setCleanupDialogError(
+                                `Archive Master Password must be at least ${VAULT_SECRET_MIN_LENGTH} characters.`
+                              );
+                              return;
+                            }
+                            if (candidate !== cleanupInlinePasswordConfirm) {
+                              setCleanupDialogError('Passwords do not match.');
+                              return;
+                            }
+                            const setRes = await setArchiveMasterPassword(
+                              candidate,
+                              currentUser.id
+                            );
+                            setArchivePasswordStatus({
+                              configured: true,
+                              hash: setRes.hash,
+                              tableMissing: setRes.tableMissing,
+                            });
+                            activePwd = candidate;
+                            manualVaultLockedRef.current = false;
+                            setArchiveUnlockedPassword(candidate);
+                            const savedLocal =
+                              await saveAutoArchivePasswordLocally(
+                                currentUser.id,
+                                candidate
+                              );
+                            setArchivePasswordSavedLocally(savedLocal);
+                          }
+                        }
+
+                        setCleanupDialogBusyMode('backup_delete');
+                        setCleanupDialogProgress({
+                          phase: 'fetching',
+                          label: `Starting encrypted PDF backup (> ${cleanupConfirmDays} days)...`,
+                          percent: 6,
+                        });
+                        try {
+                          const beforeStats =
+                            usageStatsRef.current ||
+                            (await fetchAdminUsageStats().catch(() => null));
+
+                          const res = await backupAndCleanOldChatMedia({
+                            retentionDays: cleanupConfirmDays,
+                            archiveMasterPassword: activePwd,
+                            currentUser,
+                            profiles,
+                            fallbackMessages: chatMessages,
+                            kind: 'manual',
+                            onProgress: (p) => setCleanupDialogProgress(p),
+                          });
+
+                          if (res.archiveResult) {
+                            setLastGeneratedArchive(res.archiveResult);
+                          }
+
+                          if (!res.ok || !res.cleanupResult) {
+                            setCleanupDialogError(
+                              res.error ||
+                                'Encrypted PDF backup failed. Original media was NOT deleted.'
+                            );
+                            if (res.archiveResult?.stagedPath) {
+                              await refreshArchiveVaultState(currentUser.id);
+                            }
+                            return;
+                          }
+
+                          const c = res.cleanupResult;
+                          const nowIso = new Date().toISOString();
+                          setLastCleanupSummary({
+                            verificationVideosRemoved: 0,
+                            verificationDbCleared: 0,
+                            verificationBytesFreed: 0,
+                            expiredChatVideosRemoved: 0,
+                            expiredChatVideoDbDeleted: 0,
+                            expiredChatVideoBytesFreed: 0,
+                            chatMediaFilesRemoved: c.deletedStorageFiles,
+                            chatMediaDbCleared: c.clearedMessageRecords,
+                            chatMediaBytesFreed: c.freedBytes,
+                            chatMediaRetentionDays: cleanupConfirmDays,
+                            safeCheckInSelfiesRemoved: 0,
+                            safeCheckInBytesFreed: 0,
+                            estimatedBytesFreed: c.freedBytes,
+                            errors: c.error ? [c.error] : [],
+                            ranAt: nowIso,
+                          });
+
+                          await Promise.all([
+                            refreshArchiveVaultState(currentUser.id),
+                            onRunMediaCleanup({
+                              includeChatMedia: false,
+                              silent: true,
+                            }).catch(() => undefined),
+                          ]);
+                          const afterStats = await refreshUsageStats();
+                          const measuredStorageFreed =
+                            beforeStats && afterStats
+                              ? Math.max(
+                                  0,
+                                  beforeStats.storageUsedBytes -
+                                    afterStats.storageUsedBytes
+                                )
+                              : 0;
+                          setCleanupDelta({
+                            storageFreedBytes: Math.max(
+                              measuredStorageFreed,
+                              c.freedBytes
+                            ),
+                            dbFreedBytes:
+                              beforeStats &&
+                              afterStats &&
+                              beforeStats.dbUsedBytes !== null &&
+                              afterStats.dbUsedBytes !== null
+                                ? Math.max(
+                                    0,
+                                    beforeStats.dbUsedBytes -
+                                      afterStats.dbUsedBytes
+                                  )
+                                : 0,
+                            ranAt: nowIso,
+                          });
+
+                          const pdfName =
+                            res.archiveResult?.fileName || 'Encrypted PDF';
+                          const pdfSizeLabel = res.archiveResult
+                            ? formatArchiveMb(res.archiveResult.blob.size)
+                            : '';
+                          const msg = `Backed up ${pdfName}${pdfSizeLabel ? ` (${pdfSizeLabel})` : ''} to PDF Archives Vault & deleted ${c.deletedStorageFiles} file(s) (>${cleanupConfirmDays}d), freeing ${formatArchiveMb(c.freedBytes)}.`;
+                          setArchiveNotice(msg);
+                          setAutoClean30dNotice(msg);
+                          setCleanupConfirmDays(null);
+                        } finally {
+                          setCleanupDialogBusyMode(null);
+                        }
+                      }}
+                      className="w-full min-h-[44px] px-4 py-2.5 rounded-xl bg-[#15803D] hover:bg-[#14532D] text-white text-xs font-semibold flex items-center justify-center gap-2 disabled:opacity-50"
+                    >
+                      {cleanupDialogBusyMode === 'backup_delete' ? (
+                        <Loader2 className="w-4 h-4 animate-spin" />
+                      ) : (
+                        <Lock className="w-4 h-4" />
+                      )}
+                      <span>
+                        {cleanupDialogBusyMode === 'backup_delete'
+                          ? 'Backing Up PDF & Deleting...'
+                          : 'Backup to Encrypted PDF & Delete'}
+                      </span>
+                    </button>
+
+                    <button
+                      type="button"
+                      disabled={
+                        cleanupPreviewLoading ||
+                        cleanupDialogBusyMode !== null ||
+                        ((cleanupPreview?.fileCount ?? 0) === 0 &&
+                          (cleanupPreview?.messageCount ?? 0) === 0)
+                      }
+                      onClick={async () => {
+                        if (!cleanupConfirmDays) return;
+                        setCleanupDialogError(null);
+                        setCleanupDialogBusyMode('delete_only');
+                        setCleanupDialogProgress({
+                          phase: 'deleting',
+                          label: `Permanently deleting media older than ${cleanupConfirmDays} days...`,
+                          percent: 55,
+                        });
+                        try {
+                          const beforeStats =
+                            usageStatsRef.current ||
+                            (await fetchAdminUsageStats().catch(() => null));
+                          const c = await cleanupOldChatMedia(
+                            cleanupConfirmDays
+                          );
+                          if (c.error) {
+                            setCleanupDialogError(c.error);
+                            return;
+                          }
+                          const nowIso = new Date().toISOString();
+                          setLastCleanupSummary({
+                            verificationVideosRemoved: 0,
+                            verificationDbCleared: 0,
+                            verificationBytesFreed: 0,
+                            expiredChatVideosRemoved: 0,
+                            expiredChatVideoDbDeleted: 0,
+                            expiredChatVideoBytesFreed: 0,
+                            chatMediaFilesRemoved: c.deletedStorageFiles,
+                            chatMediaDbCleared: c.clearedMessageRecords,
+                            chatMediaBytesFreed: c.freedBytes,
+                            chatMediaRetentionDays: cleanupConfirmDays,
+                            safeCheckInSelfiesRemoved: 0,
+                            safeCheckInBytesFreed: 0,
+                            estimatedBytesFreed: c.freedBytes,
+                            errors: [],
+                            ranAt: nowIso,
+                          });
+                          await onRunMediaCleanup({
+                            includeChatMedia: false,
+                            silent: true,
+                          }).catch(() => undefined);
+                          const afterStats = await refreshUsageStats();
+                          const measuredStorageFreed =
+                            beforeStats && afterStats
+                              ? Math.max(
+                                  0,
+                                  beforeStats.storageUsedBytes -
+                                    afterStats.storageUsedBytes
+                                )
+                              : 0;
+                          setCleanupDelta({
+                            storageFreedBytes: Math.max(
+                              measuredStorageFreed,
+                              c.freedBytes
+                            ),
+                            dbFreedBytes:
+                              beforeStats &&
+                              afterStats &&
+                              beforeStats.dbUsedBytes !== null &&
+                              afterStats.dbUsedBytes !== null
+                                ? Math.max(
+                                    0,
+                                    beforeStats.dbUsedBytes -
+                                      afterStats.dbUsedBytes
+                                  )
+                                : 0,
+                            ranAt: nowIso,
+                          });
+                          setAutoClean30dNotice(
+                            `Deleted ${c.deletedStorageFiles} media file(s) (>${cleanupConfirmDays}d) without PDF backup, freeing ${formatArchiveMb(c.freedBytes)}. Text messages kept intact.`
+                          );
+                          setCleanupConfirmDays(null);
+                        } finally {
+                          setCleanupDialogBusyMode(null);
+                          setCleanupDialogProgress(null);
+                        }
+                      }}
+                      className="w-full min-h-[42px] px-4 py-2 rounded-xl border border-red-200 bg-red-50 hover:bg-red-100 text-red-700 text-xs font-semibold flex items-center justify-center gap-2 disabled:opacity-50"
+                    >
+                      {cleanupDialogBusyMode === 'delete_only' ? (
+                        <Loader2 className="w-4 h-4 animate-spin" />
+                      ) : (
+                        <Trash2 className="w-4 h-4" />
+                      )}
+                      <span>
+                        {cleanupDialogBusyMode === 'delete_only'
+                          ? 'Deleting Permanently...'
+                          : 'Delete Permanently Without PDF'}
+                      </span>
+                    </button>
+
+                    <button
+                      type="button"
+                      disabled={cleanupDialogBusyMode !== null}
+                      onClick={() => setCleanupConfirmDays(null)}
+                      className="w-full min-h-[36px] px-3 py-1.5 rounded-xl text-xs font-medium text-[#4A6355] hover:bg-[#F2F6F3] disabled:opacity-40"
+                    >
+                      Cancel
+                    </button>
+                  </div>
+                </div>
+              </div>
+            </div>
+          )}
 
         </div>
       )}

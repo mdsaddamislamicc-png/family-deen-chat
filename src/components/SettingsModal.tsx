@@ -28,6 +28,7 @@ import {
   Trash2,
   Users,
   Volume2,
+  Wifi,
   WifiOff,
   X,
 } from 'lucide-react';
@@ -38,6 +39,7 @@ import {
   formatAutoReplyMessage,
 } from '../lib/autoReply';
 import { useBackHandler } from '../lib/backNavigation';
+import { AutoDownloadNetworkMode } from '../lib/localMediaCache';
 import {
   CALL_RINGBACK_OPTIONS,
   CALL_RING_VOLUME_OPTIONS,
@@ -104,6 +106,10 @@ export interface SettingsModalProps {
   onOpenKidsDressUp?: () => void;
   autoReplyConfig?: AutoReplyConfig;
   onSaveAutoReplyConfig?: (nextConfig: AutoReplyConfig) => Promise<void> | void;
+  autoCacheMediaEnabled?: boolean;
+  onToggleAutoCacheMedia?: (enabled: boolean) => void;
+  autoDownloadNetworkMode?: AutoDownloadNetworkMode;
+  onChangeAutoDownloadNetworkMode?: (mode: AutoDownloadNetworkMode) => void;
 }
 
 export const SettingsModal: React.FC<SettingsModalProps> = ({
@@ -131,6 +137,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   onOpenKidsDressUp,
   autoReplyConfig = DEFAULT_AUTO_REPLY_CONFIG,
   onSaveAutoReplyConfig,
+  autoCacheMediaEnabled = false,
+  onToggleAutoCacheMedia,
+  autoDownloadNetworkMode = 'wifi_and_mobile',
+  onChangeAutoDownloadNetworkMode,
 }) => {
   const [activeTab, setActiveTab] = useState<SettingsTab>(initialTab);
   const initialOpenedTabRef = React.useRef<SettingsTab>(initialTab);
@@ -509,6 +519,102 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         <div className="flex-1 overflow-y-auto p-5 space-y-5">
           {activeTab === 'general' ? (
             <>
+              {/* Auto-Download Media (Wi-Fi / Mobile Data) */}
+              {onToggleAutoCacheMedia && (
+                <section
+                  className={`rounded-2xl border p-4 space-y-3 transition-colors ${
+                    autoCacheMediaEnabled
+                      ? 'border-[#15803D]/35 bg-[#F4F9F5]'
+                      : 'border-[#E2EBE4] bg-[#FAFBF9]'
+                  }`}
+                >
+                  <div className="flex items-start justify-between gap-3">
+                    <div className="flex items-start gap-2.5 min-w-0">
+                      <div
+                        className={`w-9 h-9 rounded-xl flex items-center justify-center shrink-0 ${
+                          autoCacheMediaEnabled
+                            ? 'bg-[#15803D] text-white'
+                            : 'bg-white border border-[#E2EBE4] text-[#4A6355]'
+                        }`}
+                      >
+                        <Wifi className="w-4 h-4" />
+                      </div>
+                      <div className="min-w-0 space-y-0.5">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <h3 className="text-sm font-semibold text-[#0F2419]">
+                            Auto-Download Media (Wi-Fi / Mobile Data)
+                          </h3>
+                          <span
+                            className={`px-2 py-0.5 rounded-md text-[10px] font-bold uppercase tracking-wide ${
+                              autoCacheMediaEnabled
+                                ? 'bg-[#15803D] text-white'
+                                : 'bg-[#E2EBE4] text-[#4A6355]'
+                            }`}
+                          >
+                            {autoCacheMediaEnabled ? 'ON' : 'OFF'}
+                          </span>
+                        </div>
+                        <p className="text-xs text-[#4A6355] leading-relaxed">
+                          Automatically saves incoming photos &amp; videos to device storage using resumable download so videos remain playable even after 24h cloud auto-delete.
+                        </p>
+                      </div>
+                    </div>
+
+                    <button
+                      type="button"
+                      role="switch"
+                      aria-checked={autoCacheMediaEnabled}
+                      aria-label="Toggle Auto-Download Media (Wi-Fi / Mobile Data)"
+                      onClick={() =>
+                        onToggleAutoCacheMedia(!autoCacheMediaEnabled)
+                      }
+                      className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full transition-colors ${
+                        autoCacheMediaEnabled ? 'bg-[#15803D]' : 'bg-[#C8D8CC]'
+                      }`}
+                    >
+                      <span
+                        className={`inline-block h-4 w-4 transform rounded-full bg-white shadow-xs transition-transform ${
+                          autoCacheMediaEnabled
+                            ? 'translate-x-6'
+                            : 'translate-x-1'
+                        }`}
+                      />
+                    </button>
+                  </div>
+
+                  {autoCacheMediaEnabled && onChangeAutoDownloadNetworkMode && (
+                    <div className="grid grid-cols-2 gap-2 pt-1">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          onChangeAutoDownloadNetworkMode('wifi_and_mobile')
+                        }
+                        className={`min-h-[38px] px-3 py-2 rounded-xl text-xs font-semibold border transition-colors ${
+                          autoDownloadNetworkMode === 'wifi_and_mobile'
+                            ? 'bg-[#15803D] text-white border-[#15803D]'
+                            : 'bg-white text-[#4A6355] border-[#E2EBE4] hover:text-[#0F2419]'
+                        }`}
+                      >
+                        Wi-Fi + Mobile Data
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          onChangeAutoDownloadNetworkMode('wifi_only')
+                        }
+                        className={`min-h-[38px] px-3 py-2 rounded-xl text-xs font-semibold border transition-colors ${
+                          autoDownloadNetworkMode === 'wifi_only'
+                            ? 'bg-[#15803D] text-white border-[#15803D]'
+                            : 'bg-white text-[#4A6355] border-[#E2EBE4] hover:text-[#0F2419]'
+                        }`}
+                      >
+                        Wi-Fi Only
+                      </button>
+                    </div>
+                  )}
+                </section>
+              )}
+
               {/* Auto-Reply / Answering Machine */}
               {onSaveAutoReplyConfig && (
                 <section

@@ -27,6 +27,7 @@ import {
   Navigation,
   RefreshCw,
   Search,
+  Send,
   ShieldAlert,
   ShieldCheck,
   ShieldOff,
@@ -160,7 +161,6 @@ import {
   evaluateImageModerationViaApi,
   extractChatMediaStoragePath,
   extractMessageIdFromEvidencePath,
-  formatBanCooldownRemaining,
   formatStrikeWarningMessage,
   isImageModerationAvailable,
   isModerationRemovedContent,
@@ -191,23 +191,32 @@ import {
   cleanupExpiredChatVideos,
   cleanupExpiredSafeCheckInSelfies,
   cleanupExpiredVerificationVideos,
-  cleanupOldChatMedia,
   extractStoragePathFromUrl,
   FullMediaCleanupSummary,
   getAutoCleanOldChatMediaEnabled,
   runFullMediaStorageCleanup,
 } from './lib/storageCleanup';
+import { runAutoClean30dWithPdfBackup } from './lib/archiveVault';
 import { renderWatermarkedImageBlob } from './lib/mediaOptimization';
 import {
+  AutoDownloadNetworkMode,
+  canAutoDownloadOnCurrentNetwork,
   clearAllOfflineDataForUser,
   clearCachedMediaByPeer,
   deleteCachedMedia,
+  deleteMessageDeviceMedia,
+  fetchMediaBlobResumable,
+  getAutoDownloadNetworkMode,
   getCachedMedia,
+  hydrateAutoDownloadPrefsFromNative,
   isAutoCacheMediaEnabled,
   listRestoredMessages,
   MAX_CACHEABLE_ITEM_BYTES,
+  MAX_CACHEABLE_VIDEO_BYTES,
   putCachedMedia,
+  putRestoredMessages,
   setAutoCacheMediaEnabled,
+  setAutoDownloadNetworkMode,
 } from './lib/localMediaCache';
 import {
   exportEncryptedChatBackup,
@@ -1206,6 +1215,20 @@ export default function App() {
     null
   );
   const [nowMs, setNowMs] = useState<number>(() => Date.now());
+  const [blockedAppealDraft, setBlockedAppealDraft] = useState('');
+  const [sendingBlockedAppeal, setSendingBlockedAppeal] = useState(false);
+  const [blockedAppealNotice, setBlockedAppealNotice] = useState<string | null>(
+    null
+  );
+  const [blockedAppealError, setBlockedAppealError] = useState<string | null>(
+    null
+  );
+  const [lastSubmittedAppeal, setLastSubmittedAppeal] = useState<{
+    text: string;
+    sentAt: string;
+  } | null>(null);
+  const lastAppealSentAtRef = useRef<number>(0);
+  const cooldownAutoLiftKeyRef = useRef<string | null>(null);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
   const [hiddenMessageIds, setHiddenMessageIds] = useState<string[]>(() =>
     readHiddenMessageIds(initialBootstrap.uid)
@@ -1219,6 +1242,11 @@ export default function App() {
   const [restoredMessages, setRestoredMessages] = useState<ChatMessage[]>([]);
   const [autoCacheMediaEnabled, setAutoCacheMediaEnabledState] =
     useState<boolean>(() => isAutoCacheMediaEnabled(initialBootstrap.uid));
+  const [autoDownloadNetworkMode, setAutoDownloadNetworkModeState] =
+    useState<AutoDownloadNetworkMode>(() =>
+      getAutoDownloadNetworkMode(initialBootstrap.uid)
+    );
+  const [mediaNetworkResumeTick, setMediaNetworkResumeTick] = useState(0);
   const autoCachedAttemptedRef = useRef<Set<string>>(new Set());
   const [deferredInstallPrompt, setDeferredInstallPrompt] = useState<{
     prompt: () => Promise<void>;
@@ -3516,11 +3544,18 @@ export default function App() {
         (payload) => {
           const oldRow = payload.old as { id?: string } | null;
           if (oldRow?.id) {
-            void deleteCachedMedia(sessionUserId, oldRow.id);
-            setMessages((prev) => prev.filter((m) => m.id !== oldRow.id));
-            setRestoredMessages((prev) =>
-              prev.filter((m) => m.id !== oldRow.id)
-            );
+            const removedId = oldRow.id;
+            setMessages((prev) => prev.filter((m) => m.id !== removedId));
+            // Preserve locally downloaded/cached videos when 24-hour Supabase auto-delete purges the cloud row
+            void getCachedMedia(sessionUserId, removedId).then((cached) => {
+              if (cached?.kind === 'video') {
+                return;
+              }
+              void deleteCachedMedia(sessionUserId, removedId);
+              setRestoredMessages((prev) =>
+                prev.filter((m) => m.id !== removedId)
+              );
+            });
           }
         }
       )
@@ -3921,15 +3956,28 @@ export default function App() {
     const runExpiredVideoPurge = async () => {
       if (!active) return;
       await cleanupExpiredVerificationVideos().catch(() => undefined);
-      const [chatVideoRes, broadcastMediaRes, safeCheckInRes, oldChatRes] =
+      const activeUser = currentUserRef.current;
+      const canRunAuto30dBackup =
+        getAutoCleanOldChatMediaEnabled() &&
+        Boolean(activeUser && isSuperAdminMenuAuthorized(activeUser));
+
+      const [chatVideoRes, broadcastMediaRes, safeCheckInRes, oldChatAutoRes] =
         await Promise.all([
           cleanupExpiredChatVideos().catch(() => null),
           cleanupExpiredBroadcastMedia().catch(() => null),
           cleanupExpiredSafeCheckInSelfies().catch(() => null),
-          getAutoCleanOldChatMediaEnabled()
-            ? cleanupOldChatMedia(30).catch(() => null)
+          canRunAuto30dBackup && activeUser
+            ? runAutoClean30dWithPdfBackup({
+                currentUser: activeUser,
+                profiles: profilesRef.current,
+                fallbackMessages: messagesRef.current,
+              }).catch(() => null)
             : Promise.resolve(null),
         ]);
+      const oldChatRes =
+        oldChatAutoRes && oldChatAutoRes.status === 'cleaned'
+          ? oldChatAutoRes.cleanupResult ?? null
+          : null;
       if (
         active &&
         ((chatVideoRes &&
@@ -4047,7 +4095,150 @@ export default function App() {
     };
   }, [currentUser?.id, activeChatPeerId, flushReadReceipts]);
 
-  // Live cooldown countdown ticker when a regular member has an active timed ban
+  // Sync user's cached last appeal/maafinama from localStorage (regular users have INSERT-only RLS on moderation_logs)
+  useEffect(() => {
+    if (!currentUser?.id || typeof window === 'undefined') {
+      setLastSubmittedAppeal(null);
+      return;
+    }
+    try {
+      const raw = window.localStorage.getItem(
+        `fdc_last_moderation_appeal_${currentUser.id}`
+      );
+      if (!raw) {
+        setLastSubmittedAppeal(null);
+        return;
+      }
+      const parsed = JSON.parse(raw) as { text?: unknown; sentAt?: unknown };
+      if (typeof parsed?.text === 'string' && typeof parsed?.sentAt === 'string') {
+        setLastSubmittedAppeal({ text: parsed.text, sentAt: parsed.sentAt });
+      }
+    } catch {
+      setLastSubmittedAppeal(null);
+    }
+  }, [currentUser?.id]);
+
+  const handleAutoLiftExpiredCooldown = useCallback(async () => {
+    if (
+      !currentUser ||
+      isProtectedSuperAdmin(currentUser) ||
+      currentUser.is_permanently_blocked ||
+      !currentUser.ban_until
+    ) {
+      return;
+    }
+    const targetMs = new Date(currentUser.ban_until).getTime();
+    if (!Number.isFinite(targetMs) || targetMs > Date.now()) return;
+
+    const uid = currentUser.id;
+    setCurrentUser((prev) =>
+      prev && prev.id === uid
+        ? normalizeProfile({
+            ...prev,
+            is_blocked: false,
+            ban_until: null,
+            block_reason: null,
+          })
+        : prev
+    );
+    await supabase
+      .from('profiles')
+      .update({
+        is_blocked: false,
+        ban_until: null,
+        block_reason: null,
+        updated_at: new Date().toISOString(),
+      })
+      .eq('id', uid)
+      .then(() => undefined, () => undefined);
+
+    showToast('Cooldown timer khatam! Aapka chat box unlock ho gaya hai.');
+    await loadAppData().catch(() => undefined);
+  }, [currentUser, loadAppData, showToast]);
+
+  const handleSubmitModerationAppeal = useCallback(
+    async (
+      rawAppealText: string
+    ): Promise<{ ok: boolean; error?: string; sentAt?: string }> => {
+      if (!currentUser) {
+        return { ok: false, error: 'Please sign in first.' };
+      }
+      const cleaned = rawAppealText
+        .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]+/g, ' ')
+        .trim()
+        .slice(0, 500);
+      if (!cleaned) {
+        return { ok: false, error: 'Kripya apni safai ya maafi likhein.' };
+      }
+      const now = Date.now();
+      if (now - lastAppealSentAtRef.current < 10_000) {
+        return {
+          ok: false,
+          error: 'Kripya 10 second wait karke agli appeal bhejein.',
+        };
+      }
+
+      const nowIso = new Date().toISOString();
+      const isPerm = Boolean(currentUser.is_permanently_blocked);
+      const baseRow = {
+        user_id: currentUser.id,
+        user_email: currentUser.email,
+        user_name: currentUser.full_name,
+        user_role: currentUser.role,
+        action_type: 'flagged' as const,
+        rule_triggered: 'User Appeal / Maafinama',
+        flagged_content: cleaned,
+        was_blocked: Boolean(currentUser.is_blocked || isPerm),
+        notes: isPerm
+          ? 'Permanent ban appeal / maafinama sent to Super Admin'
+          : 'Cooldown appeal / maafinama sent to Super Admin',
+        created_by: currentUser.id,
+      };
+
+      // Minimal INSERT without .select() so blocked/regular users pass moderation_logs INSERT RLS cleanly
+      const { error } = await supabase.from('moderation_logs').insert({
+        ...baseRow,
+        strike_number: currentUser.moderation_flags_count || 0,
+        ban_status_snapshot: isPerm
+          ? 'Permanent Ban Appeal'
+          : currentUser.ban_until
+            ? 'Cooldown Appeal'
+            : 'Restricted Account Appeal',
+      });
+
+      if (error && (error.code === '42703' || error.code === 'PGRST204')) {
+        const retry = await supabase.from('moderation_logs').insert(baseRow);
+        if (retry.error) {
+          return {
+            ok: false,
+            error: retry.error.message || 'Appeal send nahi ho saki.',
+          };
+        }
+      } else if (error) {
+        return {
+          ok: false,
+          error: error.message || 'Appeal send nahi ho saki.',
+        };
+      }
+
+      lastAppealSentAtRef.current = now;
+      const saved = { text: cleaned, sentAt: nowIso };
+      setLastSubmittedAppeal(saved);
+      try {
+        window.localStorage.setItem(
+          `fdc_last_moderation_appeal_${currentUser.id}`,
+          JSON.stringify(saved)
+        );
+      } catch {
+        // ignore storage quota errors
+      }
+      showToast('Appeal / maafinama Super Admin ko bhej di gayi hai.');
+      return { ok: true, sentAt: nowIso };
+    },
+    [currentUser, showToast]
+  );
+
+  // Live cooldown countdown ticker when a regular member has an active timed ban (auto-unlocks at 00:00:00)
   useEffect(() => {
     if (
       !currentUser ||
@@ -4055,13 +4246,29 @@ export default function App() {
       !currentUser.ban_until ||
       currentUser.is_permanently_blocked
     ) {
+      cooldownAutoLiftKeyRef.current = null;
       return;
     }
-    const timer = window.setInterval(() => {
-      setNowMs(Date.now());
-    }, 1000);
+    const targetMs = new Date(currentUser.ban_until).getTime();
+    if (!Number.isFinite(targetMs)) return;
+
+    const tick = () => {
+      const now = Date.now();
+      setNowMs(now);
+      if (
+        now >= targetMs &&
+        cooldownAutoLiftKeyRef.current !== currentUser.ban_until
+      ) {
+        cooldownAutoLiftKeyRef.current = currentUser.ban_until ?? null;
+        void handleAutoLiftExpiredCooldown();
+      }
+    };
+
+    tick();
+    if (Date.now() >= targetMs) return;
+    const timer = window.setInterval(tick, 1000);
     return () => window.clearInterval(timer);
-  }, [currentUser]);
+  }, [currentUser, handleAutoLiftExpiredCooldown]);
 
   // Persist profiles.last_seen_at (with automatic fallback to profiles.last_seen) every 15s while open
   const updateOwnLastSeen = useCallback(
@@ -6686,6 +6893,7 @@ export default function App() {
     if (!sessionUserId) {
       setRestoredMessages([]);
       setAutoCacheMediaEnabledState(false);
+      setAutoDownloadNetworkModeState('wifi_and_mobile');
       return;
     }
     setHiddenMessageIds(readHiddenMessageIds(sessionUserId));
@@ -6694,8 +6902,15 @@ export default function App() {
     );
     setLocalReactionsMap(readLocalReactionsMap(sessionUserId));
     setAutoCacheMediaEnabledState(isAutoCacheMediaEnabled(sessionUserId));
+    setAutoDownloadNetworkModeState(getAutoDownloadNetworkMode(sessionUserId));
 
     let cancelled = false;
+    void hydrateAutoDownloadPrefsFromNative(sessionUserId).then((prefs) => {
+      if (!cancelled) {
+        setAutoCacheMediaEnabledState(prefs.enabled);
+        setAutoDownloadNetworkModeState(prefs.networkMode);
+      }
+    });
     void listRestoredMessages(sessionUserId).then((rows) => {
       if (!cancelled) {
         setRestoredMessages(rows);
@@ -6706,12 +6921,37 @@ export default function App() {
     };
   }, [sessionUserId]);
 
-  // Background Auto-Cache hook: stores watermarked photos, voice notes & PDFs (<= 5 MB)
-  // in IndexedDB strictly when user toggle is ON, user is verified, chat is unblocked,
-  // and message is not deleted or moderation-removed.
+  // Automatically resume paused/interrupted chunked media downloads when network reconnects or changes
+  useEffect(() => {
+    if (!autoCacheMediaEnabled || typeof window === 'undefined') return;
+    const triggerResume = () => {
+      if (canAutoDownloadOnCurrentNetwork(autoDownloadNetworkMode)) {
+        setMediaNetworkResumeTick((t) => t + 1);
+      }
+    };
+    window.addEventListener('online', triggerResume);
+    const conn = (
+      navigator as Navigator & {
+        connection?: {
+          addEventListener?: (type: string, cb: () => void) => void;
+          removeEventListener?: (type: string, cb: () => void) => void;
+        };
+      }
+    ).connection;
+    conn?.addEventListener?.('change', triggerResume);
+    return () => {
+      window.removeEventListener('online', triggerResume);
+      conn?.removeEventListener?.('change', triggerResume);
+    };
+  }, [autoCacheMediaEnabled, autoDownloadNetworkMode]);
+
+  // Background Auto-Download hook: uses resumable 512 KB Range chunked fetch to cache
+  // watermarked photos, chat videos (<= 25 MB, kept offline after 24h cloud auto-delete),
+  // voice notes & PDFs (<= 5 MB) in IndexedDB when user toggle is ON.
   useEffect(() => {
     if (
       !autoCacheMediaEnabled ||
+      !canAutoDownloadOnCurrentNetwork(autoDownloadNetworkMode) ||
       !currentUser ||
       currentUser.verification_status !== 'verified' ||
       currentUser.is_blocked ||
@@ -6784,76 +7024,151 @@ export default function App() {
 
     if (candidates.length === 0) return;
 
+    const abortController = new AbortController();
+
     const timerId = window.setTimeout(() => {
       void (async () => {
         for (const msg of candidates) {
-          if (cancelled) break;
+          if (cancelled || abortController.signal.aborted) break;
+          if (!canAutoDownloadOnCurrentNetwork(autoDownloadNetworkMode)) break;
+
           const attemptKey = `${uid}::${msg.id}`;
           if (autoCachedAttemptedRef.current.has(attemptKey)) continue;
-          autoCachedAttemptedRef.current.add(attemptKey);
 
           try {
             const existing = await getCachedMedia(uid, msg.id);
-            if (existing || cancelled) continue;
+            if (existing) {
+              autoCachedAttemptedRef.current.add(attemptKey);
+              continue;
+            }
+            if (cancelled || abortController.signal.aborted) break;
 
             const peerId =
               msg.sender_id === uid ? msg.receiver_id : msg.sender_id;
             const mediaUrl = msg.media_url;
-            if (!mediaUrl) continue;
+            if (!mediaUrl) {
+              autoCachedAttemptedRef.current.add(attemptKey);
+              continue;
+            }
 
             if (isVoiceNoteMedia(msg)) {
-              const resp = await fetch(mediaUrl, { mode: 'cors' });
-              if (!resp.ok) continue;
-              const blob = await resp.blob();
-              if (blob.size <= 0 || blob.size > MAX_CACHEABLE_ITEM_BYTES) {
+              const res = await fetchMediaBlobResumable(mediaUrl, {
+                ownerUid: uid,
+                messageId: msg.id,
+                maxBytes: MAX_CACHEABLE_ITEM_BYTES,
+                signal: abortController.signal,
+              });
+              if (res.aborted) break;
+              if (res.permanentFailure || res.oversize) {
+                autoCachedAttemptedRef.current.add(attemptKey);
                 continue;
               }
-              await putCachedMedia(uid, {
+              if (!res.blob) continue; // Keep partial chunks for resume when online
+              const saved = await putCachedMedia(uid, {
                 messageId: msg.id,
                 peerId,
                 kind: 'voice',
-                blob,
-                mimeType: blob.type || 'audio/webm',
+                blob: res.blob,
+                mimeType: res.blob.type || 'audio/webm',
                 isWatermarked: false,
               });
+              if (saved) autoCachedAttemptedRef.current.add(attemptKey);
             } else if (isPdfDocumentMedia(msg)) {
-              const resp = await fetch(mediaUrl, { mode: 'cors' });
-              if (!resp.ok) continue;
-              const blob = await resp.blob();
-              if (blob.size <= 0 || blob.size > MAX_CACHEABLE_ITEM_BYTES) {
+              const res = await fetchMediaBlobResumable(mediaUrl, {
+                ownerUid: uid,
+                messageId: msg.id,
+                maxBytes: MAX_CACHEABLE_ITEM_BYTES,
+                signal: abortController.signal,
+              });
+              if (res.aborted) break;
+              if (res.permanentFailure || res.oversize) {
+                autoCachedAttemptedRef.current.add(attemptKey);
                 continue;
               }
-              await putCachedMedia(uid, {
+              if (!res.blob) continue;
+              const saved = await putCachedMedia(uid, {
                 messageId: msg.id,
                 peerId,
                 kind: 'pdf',
-                blob,
-                mimeType: blob.type || 'application/pdf',
+                blob: res.blob,
+                mimeType: res.blob.type || 'application/pdf',
                 isWatermarked: false,
               });
+              if (saved) autoCachedAttemptedRef.current.add(attemptKey);
             } else if (isVideoMedia(msg)) {
-              // Videos auto-delete permanently after 24 hours; never persist offline
-              continue;
-            } else {
-              // Strictly watermark photos BEFORE storing locally (throws if CORS fails)
-              const watermarkedBlob = await renderWatermarkedImageBlob(mediaUrl);
-              if (
-                watermarkedBlob.size <= 0 ||
-                watermarkedBlob.size > MAX_CACHEABLE_ITEM_BYTES
-              ) {
+              // Resumable chunked fetch for <=30s chat videos so they remain playable
+              // on this device even after Supabase auto-deletes cloud storage at 24h
+              const res = await fetchMediaBlobResumable(mediaUrl, {
+                ownerUid: uid,
+                messageId: msg.id,
+                maxBytes: MAX_CACHEABLE_VIDEO_BYTES,
+                signal: abortController.signal,
+              });
+              if (res.aborted) break;
+              if (res.permanentFailure || res.oversize) {
+                autoCachedAttemptedRef.current.add(attemptKey);
                 continue;
               }
-              await putCachedMedia(uid, {
+              if (!res.blob) continue; // Partial chunks kept in IndexedDB for next resume
+              const saved = await putCachedMedia(uid, {
                 messageId: msg.id,
                 peerId,
-                kind: 'photo',
-                blob: watermarkedBlob,
-                mimeType: 'image/jpeg',
-                isWatermarked: true,
+                kind: 'video',
+                blob: res.blob,
+                mimeType: res.blob.type || 'video/mp4',
+                isWatermarked: false,
               });
+              if (saved) {
+                autoCachedAttemptedRef.current.add(attemptKey);
+                await putRestoredMessages(uid, [msg]);
+                setRestoredMessages((prev) =>
+                  prev.some((r) => r.id === msg.id) ? prev : [...prev, msg]
+                );
+              }
+            } else {
+              // Resumable fetch + strict brand watermark BEFORE storing locally
+              const res = await fetchMediaBlobResumable(mediaUrl, {
+                ownerUid: uid,
+                messageId: msg.id,
+                maxBytes: MAX_CACHEABLE_ITEM_BYTES * 2,
+                signal: abortController.signal,
+              });
+              if (res.aborted) break;
+              if (res.permanentFailure || res.oversize) {
+                autoCachedAttemptedRef.current.add(attemptKey);
+                continue;
+              }
+              if (!res.blob) continue;
+              const tempBlobUrl = URL.createObjectURL(res.blob);
+              try {
+                const watermarkedBlob =
+                  await renderWatermarkedImageBlob(tempBlobUrl);
+                if (
+                  watermarkedBlob.size <= 0 ||
+                  watermarkedBlob.size > MAX_CACHEABLE_ITEM_BYTES
+                ) {
+                  autoCachedAttemptedRef.current.add(attemptKey);
+                  continue;
+                }
+                const saved = await putCachedMedia(uid, {
+                  messageId: msg.id,
+                  peerId,
+                  kind: 'photo',
+                  blob: watermarkedBlob,
+                  mimeType: 'image/jpeg',
+                  isWatermarked: true,
+                });
+                if (saved) autoCachedAttemptedRef.current.add(attemptKey);
+              } finally {
+                try {
+                  URL.revokeObjectURL(tempBlobUrl);
+                } catch {
+                  // ignore
+                }
+              }
             }
           } catch {
-            // Skip failed/CORS-blocked items cleanly without caching unwatermarked raw files
+            // Keep transient errors retryable; never cache unwatermarked raw photos
           }
         }
       })();
@@ -6861,10 +7176,13 @@ export default function App() {
 
     return () => {
       cancelled = true;
+      abortController.abort();
       window.clearTimeout(timerId);
     };
   }, [
     autoCacheMediaEnabled,
+    autoDownloadNetworkMode,
+    mediaNetworkResumeTick,
     currentUser,
     messages,
     requests,
@@ -11180,6 +11498,32 @@ export default function App() {
         }
       }
 
+      // If Auto-Download Media is ON, cache the sender's own uploaded video locally immediately
+      // so it stays playable offline even after 24h Supabase cloud auto-delete without re-fetching.
+      if (
+        autoCacheMediaEnabled &&
+        finalMedia?.videoBlob &&
+        finalMedia.videoBlob.size <= MAX_CACHEABLE_VIDEO_BYTES
+      ) {
+        const senderUid = currentUser.id;
+        const videoBlobCopy = finalMedia.videoBlob;
+        void putCachedMedia(senderUid, {
+          messageId: saved.id,
+          peerId: activeChatPeerId,
+          kind: 'video',
+          blob: videoBlobCopy,
+          mimeType: finalMedia.videoMimeType || videoBlobCopy.type || 'video/mp4',
+          isWatermarked: false,
+        }).then((ok) => {
+          if (!ok) return;
+          autoCachedAttemptedRef.current.add(`${senderUid}::${saved.id}`);
+          void putRestoredMessages(senderUid, [saved]);
+          setRestoredMessages((prev) =>
+            prev.some((r) => r.id === saved.id) ? prev : [...prev, saved]
+          );
+        });
+      }
+
       // Post-Send Asynchronous AI Vision Safety Check (only for photos, never blocks legitimate uploads)
       const isImageAttachment =
         Boolean(finalMedia) &&
@@ -11670,7 +12014,11 @@ export default function App() {
   );
 
   const handleDeleteMessage = useCallback(
-    async (msg: ChatMessage, mode: 'everyone' | 'me') => {
+    async (
+      msg: ChatMessage,
+      mode: 'everyone' | 'me',
+      options?: { deleteLocalMedia?: boolean }
+    ) => {
       if (!currentUser) return;
       const uid = currentUser.id;
       const peerId =
@@ -11678,9 +12026,14 @@ export default function App() {
       const peerName =
         profilesRef.current.find((p) => p.id === peerId)?.full_name ||
         'Family Member';
+      const shouldDeleteLocalMedia = options?.deleteLocalMedia ?? true;
+      const hasMediaAttachment = Boolean(msg.media_url || msg.media_path);
 
       if (mode === 'me') {
-        void deleteCachedMedia(uid, msg.id);
+        if (shouldDeleteLocalMedia) {
+          void deleteMessageDeviceMedia(uid, msg.id, msg.media_url);
+          setRestoredMessages((prev) => prev.filter((m) => m.id !== msg.id));
+        }
         setHiddenMessageIds((prev) => {
           if (prev.includes(msg.id)) return prev;
           const next = [...prev, msg.id];
@@ -11692,14 +12045,22 @@ export default function App() {
           eventType: 'message_deleted_me',
           summary: `${currentUser.full_name} deleted a message for self in chat with ${peerName}`,
         });
-        showToast('Message deleted for you.');
+        showToast(
+          hasMediaAttachment
+            ? shouldDeleteLocalMedia
+              ? 'Message & downloaded media deleted from device.'
+              : 'Message deleted for you (downloaded media kept).'
+            : 'Message deleted for you.'
+        );
         return;
       }
 
       // Delete for everyone (sender only)
       if (msg.sender_id !== uid) return;
 
-      void deleteCachedMedia(uid, msg.id);
+      if (shouldDeleteLocalMedia) {
+        void deleteMessageDeviceMedia(uid, msg.id, msg.media_url);
+      }
       setRestoredMessages((prev) =>
         prev.filter((m) => m.id !== msg.id)
       );
@@ -13675,10 +14036,13 @@ export default function App() {
   const handleRunMediaCleanup = useCallback(
     async (options?: {
       includeChatMedia?: boolean;
+      chatMediaDays?: number;
       silent?: boolean;
     }): Promise<FullMediaCleanupSummary> => {
+      const chatDays = options?.chatMediaDays ?? 30;
       const summary = await runFullMediaStorageCleanup({
         includeChatMedia: options?.includeChatMedia ?? true,
+        chatMediaDays: chatDays,
       });
 
       const totalRemoved =
@@ -13700,7 +14064,7 @@ export default function App() {
           const total24hVideos =
             summary.verificationVideosRemoved + summary.expiredChatVideosRemoved;
           showToast(
-            `Cleaned ${total24hVideos} expired video(s) (>24h) & ${summary.chatMediaFilesRemoved} chat photo(s) (>30d).`
+            `Cleaned ${total24hVideos} expired video(s) (>24h) & ${summary.chatMediaFilesRemoved} chat media file(s) (>${chatDays}d).`
           );
         }
       }
@@ -14022,10 +14386,26 @@ export default function App() {
   const isVerifiedUser =
     currentUser?.verification_status === 'verified' ||
     isUserVerifiedLocked(currentUser?.id);
+  const hasActiveTimedCooldown = Boolean(
+    currentUser &&
+      !isProtectedSuperAdmin(currentUser) &&
+      !currentUser.is_permanently_blocked &&
+      currentUser.ban_until &&
+      new Date(currentUser.ban_until).getTime() > nowMs
+  );
+  const didTimedCooldownExpire = Boolean(
+    currentUser &&
+      !isProtectedSuperAdmin(currentUser) &&
+      !currentUser.is_permanently_blocked &&
+      currentUser.ban_until &&
+      new Date(currentUser.ban_until).getTime() <= nowMs
+  );
   const isRegularMemberBlocked =
     Boolean(currentUser) &&
     !isProtectedSuperAdmin(currentUser) &&
-    Boolean(currentUser?.is_blocked);
+    (Boolean(currentUser?.is_permanently_blocked) ||
+      hasActiveTimedCooldown ||
+      (Boolean(currentUser?.is_blocked) && !didTimedCooldownExpire));
   const isNewDeviceLocked =
     !canOpenSuperAdminDashboard && deviceSecurityLockState.locked;
   const activeTheme = getChatTheme(wallpaperId);
@@ -15441,9 +15821,17 @@ export default function App() {
             Boolean(
               currentUser.admin_warning_message?.startsWith('[5S_VIDEO_REQUEST]')
             );
+          const isAppealReplyNotice = Boolean(
+            currentUser.admin_warning_message?.startsWith('[APPEAL_REPLY]') ||
+              currentUser.admin_warning_message?.startsWith('[APPEAL_APPROVED]') ||
+              currentUser.admin_warning_message?.startsWith('[APPEAL_REJECTED]')
+          );
           const cleanWarningText = currentUser.admin_warning_message
             ? currentUser.admin_warning_message
-                .replace(/^\[5S_VIDEO_REQUEST\]\s*/, '')
+                .replace(
+                  /^\[(5S_VIDEO_REQUEST|APPEAL_REPLY|APPEAL_APPROVED|APPEAL_REJECTED)\]\s*/,
+                  ''
+                )
                 .trim()
             : 'Super Admin requested a live 5-second front-camera video to verify your identity.';
           return (
@@ -15461,7 +15849,9 @@ export default function App() {
                   <span className="font-semibold">
                     {isFiveSecRequest
                       ? '5s Live Verification Requested: '
-                      : 'Super Admin Warning: '}
+                      : isAppealReplyNotice
+                        ? 'Super Admin Appeal Update: '
+                        : 'Super Admin Warning: '}
                   </span>
                   <span>{cleanWarningText}</span>
                 </div>
@@ -15667,28 +16057,68 @@ export default function App() {
         />
       ) : isRegularMemberBlocked ? (
         (() => {
-          const remainingCooldown = !currentUser.is_permanently_blocked
-            ? formatBanCooldownRemaining(currentUser.ban_until, nowMs)
-            : null;
+          const targetBanMs =
+            !currentUser.is_permanently_blocked && currentUser.ban_until
+              ? new Date(currentUser.ban_until).getTime()
+              : NaN;
+          const remainingMs = Number.isFinite(targetBanMs)
+            ? Math.max(0, targetBanMs - nowMs)
+            : 0;
+          const remainingTotalSec = Math.ceil(remainingMs / 1000);
+          const pad2 = (n: number) => String(n).padStart(2, '0');
+          const remainingCooldown =
+            !currentUser.is_permanently_blocked && remainingMs > 0
+              ? (() => {
+                  const d = Math.floor(remainingTotalSec / 86400);
+                  const h = Math.floor((remainingTotalSec % 86400) / 3600);
+                  const m = Math.floor((remainingTotalSec % 3600) / 60);
+                  const s = remainingTotalSec % 60;
+                  return d > 0
+                    ? `${d}d ${pad2(h)}h ${pad2(m)}m ${pad2(s)}s`
+                    : `${pad2(h)}h ${pad2(m)}m ${pad2(s)}s`;
+                })()
+              : null;
+          const rawAdminMsg = (currentUser.admin_warning_message || '').trim();
+          const appealReplyStatus = rawAdminMsg.startsWith('[APPEAL_REJECTED]')
+            ? 'rejected'
+            : rawAdminMsg.startsWith('[APPEAL_REPLY]')
+              ? 'reply'
+              : null;
+          const appealReplyText = appealReplyStatus
+            ? rawAdminMsg
+                .replace(/^\[(APPEAL_REPLY|APPEAL_REJECTED)\]\s*/, '')
+                .trim()
+            : '';
+
           return (
-            <div className="flex-1 max-w-xl w-full mx-auto px-4 py-10 flex items-center justify-center">
+            <div className="flex-1 max-w-xl w-full mx-auto px-4 py-8 flex items-center justify-center">
               <section className="w-full rounded-3xl bg-white border border-red-200 p-6 sm:p-8 shadow-xs space-y-5 text-center">
-                <div className="w-12 h-12 rounded-2xl bg-red-50 border border-red-200 text-red-600 flex items-center justify-center mx-auto">
-                  <Ban className="w-6 h-6" />
+                <div
+                  className={`w-12 h-12 rounded-2xl border flex items-center justify-center mx-auto ${
+                    currentUser.is_permanently_blocked
+                      ? 'bg-red-50 border-red-200 text-red-600'
+                      : 'bg-amber-50 border-amber-200 text-amber-700'
+                  }`}
+                >
+                  {currentUser.is_permanently_blocked ? (
+                    <Ban className="w-6 h-6" />
+                  ) : (
+                    <Clock className="w-6 h-6" />
+                  )}
                 </div>
                 <div className="space-y-2.5">
                   <h1 className="font-serif text-xl sm:text-2xl font-semibold text-[#0F2419]">
                     {currentUser.is_permanently_blocked
                       ? 'Account Permanently Blocked'
                       : remainingCooldown
-                        ? 'Account Temporarily Banned'
+                        ? 'Chat Cooldown Active'
                         : 'Account Temporarily Restricted'}
                   </h1>
                   <p className="text-xs sm:text-sm text-[#4A6355] leading-relaxed">
                     {currentUser.block_reason ||
                       'Your account was paused by Family Safety Moderation. Only the Saddam Family Super Admin can review and unblock your account.'}
                   </p>
-                  <div className="rounded-2xl border border-red-200 bg-red-50/50 p-3.5 space-y-1.5 text-xs">
+                  <div className="rounded-2xl border border-red-200 bg-red-50/50 p-4 space-y-2 text-xs">
                     <p className="font-mono tabular-nums font-semibold text-red-800">
                       Moderation Strikes: {currentUser.moderation_flags_count} / 5
                     </p>
@@ -15698,9 +16128,21 @@ export default function App() {
                         this block.
                       </p>
                     ) : remainingCooldown ? (
-                      <p className="font-mono tabular-nums text-[#0F2419] font-semibold">
-                        Cooldown Remaining: {remainingCooldown}
-                      </p>
+                      <div className="space-y-1">
+                        <p className="text-[11px] uppercase tracking-wide font-semibold text-red-700">
+                          Cooldown Remaining
+                        </p>
+                        <p className="font-mono tabular-nums text-2xl sm:text-3xl text-[#0F2419] font-bold tracking-tight">
+                          {remainingCooldown}
+                        </p>
+                        <p className="text-[11px] text-[#4A6355]">
+                          Aap abhi message/media nahi bhej sakte. Timer{' '}
+                          <span className="font-mono font-semibold">
+                            00:00:00
+                          </span>{' '}
+                          hote hi chat box apne aap unlock ho jayega.
+                        </p>
+                      </div>
                     ) : (
                       <p className="text-[#4A6355]">
                         If your cooldown has finished, tap Check Status below.
@@ -15708,7 +16150,121 @@ export default function App() {
                     )}
                   </div>
                 </div>
-                <div className="flex flex-col sm:flex-row gap-3 pt-2">
+
+                {/* Live Super Admin Reply / Decision (synced via Realtime) */}
+                {appealReplyStatus && appealReplyText && (
+                  <div
+                    className={`rounded-2xl border p-3.5 text-left space-y-1 text-xs ${
+                      appealReplyStatus === 'rejected'
+                        ? 'border-red-200 bg-red-50/70 text-red-900'
+                        : 'border-[#15803D]/30 bg-[#F2F6F3] text-[#14532D]'
+                    }`}
+                  >
+                    <p className="font-semibold inline-flex items-center gap-1.5">
+                      <MessageCircle className="w-3.5 h-3.5 shrink-0" />
+                      {appealReplyStatus === 'rejected'
+                        ? 'Super Admin Decision (Appeal Declined)'
+                        : 'Super Admin Reply'}
+                    </p>
+                    <p className="leading-relaxed break-words">
+                      {appealReplyText}
+                    </p>
+                    {currentUser.admin_warning_at && (
+                      <p className="text-[10px] font-mono opacity-75">
+                        {new Date(currentUser.admin_warning_at).toLocaleString()}
+                      </p>
+                    )}
+                  </div>
+                )}
+
+                {/* Appeal / Maafinama Box */}
+                <form
+                  onSubmit={async (e) => {
+                    e.preventDefault();
+                    if (sendingBlockedAppeal || !blockedAppealDraft.trim()) {
+                      return;
+                    }
+                    setSendingBlockedAppeal(true);
+                    setBlockedAppealNotice(null);
+                    setBlockedAppealError(null);
+                    try {
+                      const res = await handleSubmitModerationAppeal(
+                        blockedAppealDraft
+                      );
+                      if (res.ok) {
+                        setBlockedAppealDraft('');
+                        setBlockedAppealNotice(
+                          'Aapki appeal / maafinama Super Admin ko bhej di gayi hai.'
+                        );
+                      } else {
+                        setBlockedAppealError(
+                          res.error || 'Appeal send nahi ho saki.'
+                        );
+                      }
+                    } finally {
+                      setSendingBlockedAppeal(false);
+                    }
+                  }}
+                  className="rounded-2xl border border-[#E2EBE4] bg-[#FAFBF9] p-4 text-left space-y-2.5"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <p className="text-xs font-semibold text-[#0F2419] inline-flex items-center gap-1.5">
+                      <MessageCircle className="w-3.5 h-3.5 text-[#15803D]" />
+                      Appeal / Maafinama to Super Admin
+                    </p>
+                    <span className="text-[10px] font-mono text-[#4A6355]">
+                      {blockedAppealDraft.length}/500
+                    </span>
+                  </div>
+                  {lastSubmittedAppeal && (
+                    <div className="rounded-xl border border-[#15803D]/25 bg-white px-3 py-2 text-[11px] text-[#4A6355] space-y-0.5">
+                      <p className="font-semibold text-[#14532D] inline-flex items-center gap-1">
+                        <Check className="w-3 h-3 text-[#15803D]" />
+                        Last Sent ·{' '}
+                        {new Date(lastSubmittedAppeal.sentAt).toLocaleString()}
+                      </p>
+                      <p className="break-words">
+                        &ldquo;{lastSubmittedAppeal.text}&rdquo;
+                      </p>
+                    </div>
+                  )}
+                  <textarea
+                    rows={3}
+                    maxLength={500}
+                    value={blockedAppealDraft}
+                    disabled={sendingBlockedAppeal}
+                    onChange={(e) => setBlockedAppealDraft(e.target.value)}
+                    placeholder="Apni safai ya maafi Super Admin ko likhein..."
+                    aria-label="Apni safai ya maafi Super Admin ko likhein"
+                    className="w-full px-3 py-2.5 rounded-xl border border-[#E2EBE4] bg-white text-xs sm:text-sm text-[#0F2419] focus:outline-none focus:border-[#15803D] resize-none"
+                  />
+                  <button
+                    type="submit"
+                    disabled={
+                      sendingBlockedAppeal || !blockedAppealDraft.trim()
+                    }
+                    className="w-full min-h-[42px] px-4 py-2 rounded-xl bg-[#0F2419] hover:bg-[#14532D] text-white text-xs sm:text-sm font-semibold inline-flex items-center justify-center gap-2 disabled:opacity-55"
+                  >
+                    {sendingBlockedAppeal ? (
+                      <Loader2 className="w-4 h-4 animate-spin" />
+                    ) : (
+                      <Send className="w-4 h-4" />
+                    )}
+                    {sendingBlockedAppeal ? 'Sending Appeal...' : 'Send Appeal'}
+                  </button>
+                  {blockedAppealNotice && (
+                    <p className="text-[11px] font-medium text-[#15803D]">
+                      {blockedAppealNotice}
+                    </p>
+                  )}
+                  {blockedAppealError && (
+                    <p className="text-[11px] font-medium text-red-700">
+                      {blockedAppealError}
+                    </p>
+                  )}
+                </form>
+
+                <div className="flex flex-col sm:flex-row gap-3 pt-1">
                   <button
                     type="button"
                     onClick={async () => {
@@ -15716,7 +16272,9 @@ export default function App() {
                       if (res.profile && !res.profile.is_blocked) {
                         showToast('Your account is now active again!');
                       } else {
-                        showToast('Still restricted — check cooldown timer or contact Super Admin.');
+                        showToast(
+                          'Still restricted — check cooldown timer or wait for Super Admin reply.'
+                        );
                       }
                     }}
                     className="flex-1 min-h-[44px] px-5 py-2.5 rounded-xl bg-[#15803D] hover:bg-[#14532D] text-white text-sm font-semibold flex items-center justify-center gap-2"
@@ -16501,6 +17059,8 @@ export default function App() {
                         })
                     : undefined
                 }
+                onSubmitModerationAppeal={handleSubmitModerationAppeal}
+                onCooldownExpired={handleAutoLiftExpiredCooldown}
               />
             ) : (
               <div
@@ -16681,10 +17241,25 @@ export default function App() {
           if (!currentUser) return;
           setAutoCacheMediaEnabled(currentUser.id, enabled);
           setAutoCacheMediaEnabledState(enabled);
+          if (enabled) {
+            setMediaNetworkResumeTick((t) => t + 1);
+          }
           showToast(
             enabled
-              ? 'Offline auto-cache enabled for watermarked photos, voice notes & PDFs.'
-              : 'Offline auto-cache paused.'
+              ? 'Auto-Download Media ON — photos & videos cache locally (resumable).'
+              : 'Auto-Download Media paused.'
+          );
+        }}
+        autoDownloadNetworkMode={autoDownloadNetworkMode}
+        onChangeAutoDownloadNetworkMode={(mode) => {
+          if (!currentUser) return;
+          setAutoDownloadNetworkMode(currentUser.id, mode);
+          setAutoDownloadNetworkModeState(mode);
+          setMediaNetworkResumeTick((t) => t + 1);
+          showToast(
+            mode === 'wifi_only'
+              ? 'Auto-Download set to Wi-Fi Only.'
+              : 'Auto-Download set to Wi-Fi + Mobile Data.'
           );
         }}
         onExportEncryptedBackup={
@@ -17242,6 +17817,32 @@ export default function App() {
           onOpenKidsDressUp={() => navigateToModal('kids_dressup', 'settings')}
           autoReplyConfig={autoReplyConfig}
           onSaveAutoReplyConfig={handleSaveAutoReplyConfig}
+          autoCacheMediaEnabled={autoCacheMediaEnabled}
+          onToggleAutoCacheMedia={(enabled) => {
+            if (!currentUser) return;
+            setAutoCacheMediaEnabled(currentUser.id, enabled);
+            setAutoCacheMediaEnabledState(enabled);
+            if (enabled) {
+              setMediaNetworkResumeTick((t) => t + 1);
+            }
+            showToast(
+              enabled
+                ? 'Auto-Download Media ON — photos & videos cache locally (resumable).'
+                : 'Auto-Download Media paused.'
+            );
+          }}
+          autoDownloadNetworkMode={autoDownloadNetworkMode}
+          onChangeAutoDownloadNetworkMode={(mode) => {
+            if (!currentUser) return;
+            setAutoDownloadNetworkMode(currentUser.id, mode);
+            setAutoDownloadNetworkModeState(mode);
+            setMediaNetworkResumeTick((t) => t + 1);
+            showToast(
+              mode === 'wifi_only'
+                ? 'Auto-Download set to Wi-Fi Only.'
+                : 'Auto-Download set to Wi-Fi + Mobile Data.'
+            );
+          }}
           onOpenSafetyShield={() => {
             setSafetyEditMode(false);
             navigateToModal('safety', 'settings');

@@ -5,6 +5,7 @@ import {
   ArrowLeft,
   Ban,
   Camera,
+  Check,
   Clock,
   Copy,
   Download,
@@ -15,6 +16,7 @@ import {
   Lock,
   MapPin,
   Megaphone,
+  MessageSquare,
   Mic,
   Navigation,
   Paperclip,
@@ -64,8 +66,14 @@ import {
 } from '../lib/mediaOptimization';
 import {
   CachedMediaKind,
+  deleteMessageDeviceMedia,
+  hasDownloadedDeviceMedia,
   listCachedMediaByPeer,
+  MAX_CACHEABLE_VIDEO_BYTES,
   MEDIA_CACHE_UPDATED_EVENT,
+  putCachedMedia,
+  putRestoredMessages,
+  recordDownloadedDeviceMedia,
 } from '../lib/localMediaCache';
 import {
   isModerationRemovedContent,
@@ -138,7 +146,8 @@ interface ChatWindowProps {
   onToggleReaction?: (messageId: string, emoji: string) => Promise<void> | void;
   onDeleteMessage?: (
     msg: ChatMessage,
-    mode: 'everyone' | 'me'
+    mode: 'everyone' | 'me',
+    options?: { deleteLocalMedia?: boolean }
   ) => Promise<void> | void;
   onAutoPurgeUnsafeLink?: (msg: ChatMessage) => Promise<void> | void;
   onClearChat?: (peerId: string) => Promise<void> | void;
@@ -157,11 +166,129 @@ interface ChatWindowProps {
   onStartCall?: (callType: CallKind) => void;
   emergencyKillSwitchActive?: boolean;
   onAdminInstantPurgeMedia?: (msg: ChatMessage) => Promise<void> | void;
+  onSubmitModerationAppeal?: (
+    appealText: string
+  ) => Promise<{ ok: boolean; error?: string; sentAt?: string }>;
+  onCooldownExpired?: () => Promise<void> | void;
 }
 
 const MAX_VOICE_NOTE_SECONDS = 120;
+const MAX_CHAT_VIDEO_SECONDS = 30;
 const LONG_PRESS_MS = 450;
 const REACTION_EMOJIS = ['👍', '❤️', '😂', '😮', '😢', '🙏'] as const;
+const APPEAL_RULE_LABEL = 'User Appeal / Maafinama';
+
+async function readVideoDurationSecondsSafe(file: File): Promise<number | null> {
+  if (typeof document === 'undefined' || typeof URL === 'undefined') {
+    return null;
+  }
+  const url = URL.createObjectURL(file);
+  const video = document.createElement('video');
+  video.preload = 'metadata';
+  video.muted = true;
+  video.playsInline = true;
+  try {
+    return await new Promise<number | null>((resolve) => {
+      let settled = false;
+      const done = (val: number | null) => {
+        if (settled) return;
+        settled = true;
+        window.clearTimeout(timer);
+        video.onloadedmetadata = null;
+        video.onerror = null;
+        resolve(val);
+      };
+      const timer = window.setTimeout(() => done(null), 2500);
+      video.onloadedmetadata = () => {
+        const d = video.duration;
+        done(Number.isFinite(d) && d > 0 ? d : null);
+      };
+      video.onerror = () => done(null);
+      video.src = url;
+    });
+  } finally {
+    try {
+      video.removeAttribute('src');
+      video.load();
+    } catch {
+      // ignore
+    }
+    try {
+      URL.revokeObjectURL(url);
+    } catch {
+      // ignore
+    }
+  }
+}
+
+function formatCooldownClockLabel(
+  banUntil: string | null | undefined,
+  nowMs: number
+): { label: string; hms: string; remainingMs: number } | null {
+  if (!banUntil) return null;
+  const targetMs = new Date(banUntil).getTime();
+  if (!Number.isFinite(targetMs)) return null;
+  const remainingMs = targetMs - nowMs;
+  if (remainingMs <= 0) return null;
+  const totalSec = Math.ceil(remainingMs / 1000);
+  const days = Math.floor(totalSec / 86400);
+  const hours = Math.floor((totalSec % 86400) / 3600);
+  const mins = Math.floor((totalSec % 3600) / 60);
+  const secs = totalSec % 60;
+  const pad = (n: number) => String(n).padStart(2, '0');
+  const label =
+    days > 0
+      ? `${days}d ${pad(hours)}h ${pad(mins)}m ${pad(secs)}s`
+      : `${pad(hours)}h ${pad(mins)}m ${pad(secs)}s`;
+  const totalHours = Math.floor(totalSec / 3600);
+  const hms = `${pad(totalHours)}:${pad(mins)}:${pad(secs)}`;
+  return { label, hms, remainingMs };
+}
+
+function parseAppealReplyFromWarning(
+  rawMessage: string | null | undefined
+): { status: 'reply' | 'rejected' | 'approved'; text: string } | null {
+  const msg = (rawMessage || '').trim();
+  if (!msg) return null;
+  if (msg.startsWith('[APPEAL_REPLY]')) {
+    return {
+      status: 'reply',
+      text: msg.replace(/^\[APPEAL_REPLY\]\s*/, '').trim(),
+    };
+  }
+  if (msg.startsWith('[APPEAL_REJECTED]')) {
+    return {
+      status: 'rejected',
+      text: msg.replace(/^\[APPEAL_REJECTED\]\s*/, '').trim(),
+    };
+  }
+  if (msg.startsWith('[APPEAL_APPROVED]')) {
+    return {
+      status: 'approved',
+      text: msg.replace(/^\[APPEAL_APPROVED\]\s*/, '').trim(),
+    };
+  }
+  return null;
+}
+
+function readCachedLastAppeal(
+  userId: string
+): { text: string; sentAt: string } | null {
+  if (typeof window === 'undefined' || !userId) return null;
+  try {
+    const raw = window.localStorage.getItem(
+      `fdc_last_moderation_appeal_${userId}`
+    );
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as { text?: unknown; sentAt?: unknown };
+    if (typeof parsed?.text === 'string' && typeof parsed?.sentAt === 'string') {
+      return { text: parsed.text, sentAt: parsed.sentAt };
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
 
 interface EmojiCategory {
   id: string;
@@ -977,6 +1104,8 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
   onStartCall,
   emergencyKillSwitchActive = false,
   onAdminInstantPurgeMedia,
+  onSubmitModerationAppeal,
+  onCooldownExpired,
 }) => {
   const activeTheme = getChatTheme(wallpaperId);
   const effectiveWallpaperClass = wallpaperId
@@ -1002,6 +1131,57 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
   );
   const [showSafetyMenu, setShowSafetyMenu] = useState(false);
   const [feedback, setFeedback] = useState<string | null>(null);
+  const [restrictionNowMs, setRestrictionNowMs] = useState<number>(() =>
+    Date.now()
+  );
+  const expiredCooldownKeyRef = useRef<string | null>(null);
+  const [appealDraft, setAppealDraft] = useState('');
+  const [sendingAppeal, setSendingAppeal] = useState(false);
+  const [appealStatusMsg, setAppealStatusMsg] = useState<string | null>(null);
+  const [appealErrorMsg, setAppealErrorMsg] = useState<string | null>(null);
+  const [lastSentAppeal, setLastSentAppeal] = useState<{
+    text: string;
+    sentAt: string;
+  } | null>(() => readCachedLastAppeal(currentUser.id));
+
+  useEffect(() => {
+    setLastSentAppeal(readCachedLastAppeal(currentUser.id));
+  }, [currentUser.id]);
+
+  // 1-second live countdown ticker for non-Super-Admin temporary cooldowns (auto-unlocks at 00:00:00)
+  useEffect(() => {
+    if (
+      isProtectedSuperAdmin(currentUser) ||
+      currentUser.is_permanently_blocked ||
+      !currentUser.ban_until
+    ) {
+      expiredCooldownKeyRef.current = null;
+      return;
+    }
+    const targetMs = new Date(currentUser.ban_until).getTime();
+    if (!Number.isFinite(targetMs)) return;
+
+    const tick = () => {
+      const now = Date.now();
+      setRestrictionNowMs(now);
+      if (now >= targetMs && expiredCooldownKeyRef.current !== currentUser.ban_until) {
+        expiredCooldownKeyRef.current = currentUser.ban_until ?? null;
+        void onCooldownExpired?.();
+      }
+    };
+
+    tick();
+    if (Date.now() >= targetMs) return;
+    const id = window.setInterval(tick, 1000);
+    return () => window.clearInterval(id);
+  }, [
+    currentUser.id,
+    currentUser.role,
+    currentUser.email,
+    currentUser.ban_until,
+    currentUser.is_permanently_blocked,
+    onCooldownExpired,
+  ]);
 
   // WhatsApp-style Long-Press Multi-Selection, Reaction Bar, Reply Quote & Lightbox states
   const [selectedMessageIds, setSelectedMessageIds] = useState<string[]>([]);
@@ -1023,6 +1203,8 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
   const [deletingAction, setDeletingAction] = useState<
     'everyone' | 'me' | null
   >(null);
+  const [deleteDownloadedMediaFromDevice, setDeleteDownloadedMediaFromDevice] =
+    useState(true);
   const [showClearChatDialog, setShowClearChatDialog] = useState(false);
   const [clearingChat, setClearingChat] = useState(false);
   const [activeLinkUrl, setActiveLinkUrl] = useState<string | null>(null);
@@ -1607,15 +1789,29 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
             mimeType: cachedEntry.blob.type || 'image/jpeg',
             category: 'photo',
           });
-          if (!res.ok) {
+          if (res.ok) {
+            recordDownloadedDeviceMedia(currentUser.id, {
+              messageId: msg.id,
+              fileName: res.fileName || cachedName,
+              cacheFileName: res.cacheFileName,
+              category: 'photo',
+              savedToPublic: res.savedToPublic,
+            });
+          } else {
             notifyUser(res.error || 'Could not save photo cleanly.');
           }
           return;
         }
+        const photoFileName = `family-deen-photo-${msg.id.slice(0, 8)}.jpg`;
         const handledByBar = await downloadImageWithBrandWatermark(
           effectiveMediaUrl,
-          `family-deen-photo-${msg.id.slice(0, 8)}.jpg`
+          photoFileName
         );
+        recordDownloadedDeviceMedia(currentUser.id, {
+          messageId: msg.id,
+          fileName: photoFileName,
+          category: 'photo',
+        });
         if (!handledByBar) {
           notifyUser('Photo saved.');
         }
@@ -1673,7 +1869,36 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
         mimeType: resolvedMime,
         category: isPdf ? 'pdf' : isVideo ? 'video' : 'audio',
       });
-      if (!res.ok) {
+      if (res.ok) {
+        recordDownloadedDeviceMedia(currentUser.id, {
+          messageId: msg.id,
+          fileName: res.fileName || fileName,
+          cacheFileName: res.cacheFileName,
+          category: isPdf ? 'pdf' : isVideo ? 'video' : 'audio',
+          savedToPublic: res.savedToPublic,
+        });
+        // Also retain manually downloaded video in local IndexedDB cache so it remains
+        // watchable inside chat even after 24-hour Supabase cloud auto-delete.
+        if (
+          isVideo &&
+          !cachedEntry?.blob &&
+          blob.size > 0 &&
+          blob.size <= MAX_CACHEABLE_VIDEO_BYTES
+        ) {
+          const cachedOk = await putCachedMedia(currentUser.id, {
+            messageId: msg.id,
+            peerId: peer.id,
+            kind: 'video',
+            blob,
+            mimeType: resolvedMime,
+            isWatermarked: false,
+            fileName: res.fileName || fileName,
+          });
+          if (cachedOk) {
+            void putRestoredMessages(currentUser.id, [msg]);
+          }
+        }
+      } else {
         notifyUser(
           res.error || 'Could not save media cleanly. Try again when online.'
         );
@@ -2156,6 +2381,15 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
             blockedVideoAttempted = true;
             continue;
           }
+          const measuredDuration = await readVideoDurationSecondsSafe(item.file);
+          if (
+            measuredDuration !== null &&
+            measuredDuration > MAX_CHAT_VIDEO_SECONDS + 0.75
+          ) {
+            throw new Error(
+              `Video must be ${MAX_CHAT_VIDEO_SECONDS} seconds or shorter. Please trim the clip between 8s and 30s before sending.`
+            );
+          }
           if (item.file.size > MAX_CHAT_VIDEO_BYTES) {
             throw new Error(
               'Video must be under 25 MB to protect family storage.'
@@ -2271,7 +2505,9 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
   };
 
   const handleStartVoiceRecording = async () => {
-    if (isRecordingVoice || uploadingVoice || sending) return;
+    if (isRecordingVoice || uploadingVoice || sending || isCurrentUserRestricted) {
+      return;
+    }
     setShowInputEmojiPicker(false);
     setMediaError(null);
 
@@ -2416,6 +2652,7 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
   };
 
   const sendCurrentDraft = async () => {
+    if (isCurrentUserRestricted) return;
     const text = draft.trim();
     if (
       (!text && !pendingPhoto && !pendingPdf) ||
@@ -2598,13 +2835,108 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
       peer.is_permanently_blocked ||
       (peer.ban_until && new Date(peer.ban_until).getTime() > Date.now())
   );
-  const isCurrentUserRestricted = Boolean(
-    !isProtectedSuperAdmin(currentUser) &&
-      (currentUser.is_blocked ||
-        currentUser.is_permanently_blocked ||
-        (currentUser.ban_until &&
-          new Date(currentUser.ban_until).getTime() > Date.now()))
+  const isCurrentUserImmune = isProtectedSuperAdmin(currentUser);
+  const isCurrentUserPermanentlyBanned = Boolean(
+    !isCurrentUserImmune && currentUser.is_permanently_blocked
   );
+  const liveCooldownInfo =
+    !isCurrentUserImmune && !isCurrentUserPermanentlyBanned
+      ? formatCooldownClockLabel(currentUser.ban_until, restrictionNowMs)
+      : null;
+  const didTimedCooldownJustExpire = Boolean(
+    !isCurrentUserImmune &&
+      !isCurrentUserPermanentlyBanned &&
+      currentUser.ban_until &&
+      !liveCooldownInfo
+  );
+  const isCurrentUserRestricted = Boolean(
+    !isCurrentUserImmune &&
+      (isCurrentUserPermanentlyBanned ||
+        Boolean(liveCooldownInfo) ||
+        (currentUser.is_blocked && !didTimedCooldownJustExpire))
+  );
+  const adminAppealReply = parseAppealReplyFromWarning(
+    currentUser.admin_warning_message
+  );
+
+  const handleSendInChatAppeal = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const cleaned = appealDraft
+      .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]+/g, ' ')
+      .trim()
+      .slice(0, 500);
+    if (!cleaned || sendingAppeal) return;
+    setSendingAppeal(true);
+    setAppealErrorMsg(null);
+    setAppealStatusMsg(null);
+    try {
+      if (onSubmitModerationAppeal) {
+        const res = await onSubmitModerationAppeal(cleaned);
+        if (res.ok) {
+          const sentAt = res.sentAt || new Date().toISOString();
+          setLastSentAppeal({ text: cleaned, sentAt });
+          setAppealDraft('');
+          setAppealStatusMsg(
+            'Aapki appeal / maafinama Super Admin ko bhej di gayi hai.'
+          );
+        } else {
+          setAppealErrorMsg(res.error || 'Appeal send nahi ho saki. Dobara try karein.');
+        }
+        return;
+      }
+
+      const nowIso = new Date().toISOString();
+      const baseRow = {
+        user_id: currentUser.id,
+        user_email: currentUser.email,
+        user_name: currentUser.full_name,
+        user_role: currentUser.role,
+        action_type: 'flagged' as const,
+        rule_triggered: APPEAL_RULE_LABEL,
+        flagged_content: cleaned,
+        was_blocked: true,
+        notes: isCurrentUserPermanentlyBanned
+          ? 'Permanent ban appeal submitted from chat lock card'
+          : 'Cooldown appeal submitted from chat lock card',
+        created_by: currentUser.id,
+      };
+      const { error } = await supabase.from('moderation_logs').insert({
+        ...baseRow,
+        strike_number: currentUser.moderation_flags_count || 0,
+        ban_status_snapshot: isCurrentUserPermanentlyBanned
+          ? 'Permanent Ban Appeal'
+          : liveCooldownInfo
+            ? `Cooldown Appeal (${liveCooldownInfo.label} left)`
+            : 'Restricted Account Appeal',
+      });
+      if (error && (error.code === '42703' || error.code === 'PGRST204')) {
+        const retry = await supabase.from('moderation_logs').insert(baseRow);
+        if (retry.error) {
+          setAppealErrorMsg(retry.error.message || 'Appeal save nahi ho saki.');
+          return;
+        }
+      } else if (error) {
+        setAppealErrorMsg(error.message || 'Appeal save nahi ho saki.');
+        return;
+      }
+      try {
+        window.localStorage.setItem(
+          `fdc_last_moderation_appeal_${currentUser.id}`,
+          JSON.stringify({ text: cleaned, sentAt: nowIso })
+        );
+      } catch {
+        // ignore storage quota errors
+      }
+      setLastSentAppeal({ text: cleaned, sentAt: nowIso });
+      setAppealDraft('');
+      setAppealStatusMsg(
+        'Aapki appeal / maafinama Super Admin ko bhej di gayi hai.'
+      );
+      onNotifyToast?.('Appeal sent to Super Admin.');
+    } finally {
+      setSendingAppeal(false);
+    }
+  };
   const isCallingDisabled =
     isPeerBlockedOrBanned ||
     isCurrentUserRestricted ||
@@ -2644,6 +2976,28 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
           !selectedMediaExpired))
   );
 
+  const deleteDialogMediaInfo = useMemo(() => {
+    let mediaCount = 0;
+    let downloadedCount = 0;
+    for (const m of deleteDialogMessages) {
+      if (isDeletedMessage(m) || isModerationRemovedContent(m.content)) {
+        continue;
+      }
+      const hasCached = Boolean(cachedMediaByMsgId[m.id]?.objectUrl);
+      const hasSavedFile = hasDownloadedDeviceMedia(currentUser.id, m.id);
+      const hasMedia = Boolean(
+        m.media_url || m.media_path || hasCached || hasSavedFile
+      );
+      if (hasMedia) mediaCount += 1;
+      if (hasCached || hasSavedFile) downloadedCount += 1;
+    }
+    return {
+      hasMedia: mediaCount > 0,
+      mediaCount,
+      downloadedCount,
+    };
+  }, [deleteDialogMessages, cachedMediaByMsgId, currentUser.id]);
+
   const handleConfirmDeleteChoice = async (mode: 'everyone' | 'me') => {
     if (
       deleteDialogMessages.length === 0 ||
@@ -2653,10 +3007,22 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
       return;
     }
     const targets = [...deleteDialogMessages];
+    const shouldDeleteLocalMedia = deleteDialogMediaInfo.hasMedia
+      ? deleteDownloadedMediaFromDevice
+      : false;
     setDeletingAction(mode);
     try {
       for (const target of targets) {
-        await onDeleteMessage(target, mode);
+        if (shouldDeleteLocalMedia) {
+          await deleteMessageDeviceMedia(
+            currentUser.id,
+            target.id,
+            target.media_url
+          );
+        }
+        await onDeleteMessage(target, mode, {
+          deleteLocalMedia: shouldDeleteLocalMedia,
+        });
         if (replyingTo?.id === target.id) {
           setReplyingTo(null);
         }
@@ -2780,6 +3146,7 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
                 onClick={() => {
                   const targets = [...selectedMessages];
                   clearSelection();
+                  setDeleteDownloadedMediaFromDevice(true);
                   setDeleteDialogMessages(targets);
                 }}
                 aria-label={
@@ -3055,13 +3422,14 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
             const isPdf = cachedEntry
               ? cachedEntry.kind === 'pdf'
               : isPdfDocumentMedia(msg);
-            const isVideo = !isAudio && !isPdf && isVideoMedia(msg);
+            const isVideo = cachedEntry
+              ? cachedEntry.kind === 'video'
+              : !isAudio && !isPdf && isVideoMedia(msg);
             const hasLocalCachedMedia = Boolean(cachedEntry?.objectUrl);
             const showMedia = Boolean(
               !isMsgDeleted &&
                 resolvedMediaUrl &&
-                !mediaExpired &&
-                (hasLocalCachedMedia || !mediaBroken)
+                (hasLocalCachedMedia || (!mediaExpired && !mediaBroken))
             );
             const isSelected = selectedMessageIds.includes(msg.id);
             const callHistory = !isMsgDeleted
@@ -3424,11 +3792,23 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
                         ) : (
                           <div className="space-y-1">
                             <video
+                              key={resolvedMediaUrl}
                               src={resolvedMediaUrl}
                               controls
                               playsInline
                               preload="metadata"
-                              onError={() => {
+                              onError={(e) => {
+                                const videoEl = e.currentTarget;
+                                if (
+                                  hasLocalCachedMedia &&
+                                  !mediaExpired &&
+                                  msg.media_url &&
+                                  videoEl.dataset.fallbackApplied !== '1'
+                                ) {
+                                  videoEl.dataset.fallbackApplied = '1';
+                                  videoEl.src = msg.media_url;
+                                  return;
+                                }
                                 setBrokenMediaIds((prev) => ({
                                   ...prev,
                                   [msg.id]: true,
@@ -3443,8 +3823,18 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
                                   : activeTheme.incomingTimestampClass
                               }`}
                             >
-                              <Clock className="w-3 h-3 shrink-0" />
-                              <span>Auto-deletes permanently after 24 hours</span>
+                              {hasLocalCachedMedia ? (
+                                <Check className="w-3 h-3 shrink-0" />
+                              ) : (
+                                <Clock className="w-3 h-3 shrink-0" />
+                              )}
+                              <span>
+                                {hasLocalCachedMedia
+                                  ? mediaExpired
+                                    ? 'Saved on device · Cloud copy expired (24h)'
+                                    : 'Saved on device · Cloud auto-deletes in 24h'
+                                  : 'Auto-deletes from cloud after 24 hours'}
+                              </span>
                             </p>
                           </div>
                         )
@@ -4383,6 +4773,152 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
                 </p>
               </div>
             </div>
+          ) : isCurrentUserRestricted ? (
+            /* Cooldown Live Countdown / Permanent Ban Lock Card + Appeal Box */
+            <div
+              role="status"
+              aria-live="polite"
+              className="w-full rounded-2xl border border-red-200 bg-white shadow-xs p-3.5 space-y-2.5"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2 min-w-0">
+                  <div
+                    className={`w-8 h-8 rounded-xl flex items-center justify-center shrink-0 ${
+                      isCurrentUserPermanentlyBanned
+                        ? 'bg-red-100 text-red-700'
+                        : 'bg-amber-100 text-amber-800'
+                    }`}
+                  >
+                    {isCurrentUserPermanentlyBanned ? (
+                      <Ban className="w-4 h-4" />
+                    ) : (
+                      <Clock className="w-4 h-4" />
+                    )}
+                  </div>
+                  <div className="min-w-0">
+                    <p className="text-xs sm:text-sm font-bold text-[#0F2419] truncate">
+                      {isCurrentUserPermanentlyBanned
+                        ? 'Permanent Ban Active (5/5 Strikes)'
+                        : liveCooldownInfo
+                          ? 'Chat Cooldown Active'
+                          : 'Account Temporarily Restricted'}
+                    </p>
+                    <p className="text-[11px] text-[#4A6355] truncate">
+                      {currentUser.block_reason ||
+                        (isCurrentUserPermanentlyBanned
+                          ? 'Only Super Admin can review and unblock your account.'
+                          : 'Aap abhi message ya media nahi bhej sakte.')}
+                    </p>
+                  </div>
+                </div>
+                {liveCooldownInfo ? (
+                  <div className="px-3 py-1.5 rounded-xl bg-red-50 border border-red-200 text-right shrink-0">
+                    <p className="text-[10px] font-semibold uppercase tracking-wide text-red-700 leading-none">
+                      Unlocks in
+                    </p>
+                    <p className="font-mono tabular-nums text-sm sm:text-base font-bold text-red-900 leading-tight mt-0.5">
+                      {liveCooldownInfo.label}
+                    </p>
+                  </div>
+                ) : (
+                  <span className="px-2.5 py-1 rounded-lg bg-red-50 border border-red-200 font-mono tabular-nums text-[11px] font-bold text-red-800 shrink-0">
+                    Strikes: {currentUser.moderation_flags_count || 0}/5
+                  </span>
+                )}
+              </div>
+
+              {liveCooldownInfo && (
+                <p className="text-[11px] text-[#4A6355]">
+                  Timer <span className="font-mono font-semibold">00:00:00</span>{' '}
+                  hote hi chat box apne aap unlock ho jayega · Strikes:{' '}
+                  <span className="font-mono font-semibold text-[#0F2419]">
+                    {currentUser.moderation_flags_count || 0}/5
+                  </span>
+                </p>
+              )}
+
+              {adminAppealReply && adminAppealReply.text && (
+                <div
+                  className={`rounded-xl border px-3 py-2 text-xs space-y-0.5 ${
+                    adminAppealReply.status === 'rejected'
+                      ? 'border-red-200 bg-red-50/70 text-red-900'
+                      : 'border-[#15803D]/30 bg-[#F2F6F3] text-[#14532D]'
+                  }`}
+                >
+                  <p className="font-semibold inline-flex items-center gap-1.5 text-[11px]">
+                    <MessageSquare className="w-3.5 h-3.5 shrink-0" />
+                    {adminAppealReply.status === 'rejected'
+                      ? 'Super Admin Decision (Appeal Declined)'
+                      : 'Super Admin Reply'}
+                  </p>
+                  <p className="leading-snug break-words">
+                    {adminAppealReply.text}
+                  </p>
+                  {currentUser.admin_warning_at && (
+                    <p className="text-[10px] opacity-75 font-mono">
+                      {new Date(currentUser.admin_warning_at).toLocaleString()}
+                    </p>
+                  )}
+                </div>
+              )}
+
+              {lastSentAppeal && (
+                <div className="rounded-xl border border-[#E2EBE4] bg-[#FAFBF9] px-3 py-1.5 text-[11px] text-[#4A6355] flex items-start justify-between gap-2">
+                  <div className="min-w-0">
+                    <span className="font-semibold text-[#14532D] inline-flex items-center gap-1">
+                      <Check className="w-3 h-3 text-[#15803D]" />
+                      Last Appeal Sent:
+                    </span>{' '}
+                    <span className="break-words">&ldquo;{lastSentAppeal.text}&rdquo;</span>
+                  </div>
+                  <span className="text-[10px] font-mono shrink-0">
+                    {new Date(lastSentAppeal.sentAt).toLocaleTimeString([], {
+                      hour: '2-digit',
+                      minute: '2-digit',
+                    })}
+                  </span>
+                </div>
+              )}
+
+              <form
+                onSubmit={handleSendInChatAppeal}
+                className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2"
+              >
+                <input
+                  type="text"
+                  maxLength={500}
+                  value={appealDraft}
+                  disabled={sendingAppeal}
+                  onChange={(e) => setAppealDraft(e.target.value)}
+                  placeholder="Apni safai ya maafi Super Admin ko likhein..."
+                  aria-label="Write your appeal or apology to Super Admin"
+                  className="flex-1 min-w-0 min-h-[40px] px-3 rounded-xl border border-[#E2EBE4] bg-[#FAFBF9] text-xs text-[#0F2419] focus:outline-none focus:border-[#15803D] focus:bg-white"
+                />
+                <button
+                  type="submit"
+                  disabled={sendingAppeal || !appealDraft.trim()}
+                  className="min-h-[40px] px-3.5 py-2 rounded-xl bg-[#15803D] hover:bg-[#14532D] text-white text-xs font-semibold inline-flex items-center justify-center gap-1.5 shrink-0 disabled:opacity-55"
+                >
+                  {sendingAppeal ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+                  ) : (
+                    <Send className="w-3.5 h-3.5 shrink-0" />
+                  )}
+                  {sendingAppeal ? 'Sending...' : 'Send Appeal'}
+                </button>
+              </form>
+
+              {appealStatusMsg && (
+                <p className="text-[11px] font-medium text-[#15803D]">
+                  {appealStatusMsg}
+                </p>
+              )}
+              {appealErrorMsg && (
+                <p className="text-[11px] font-medium text-red-700">
+                  {appealErrorMsg}
+                </p>
+              )}
+            </div>
           ) : isRecordingVoice ? (
             /* Active Voice Note Recording Bar */
             <div className="flex items-center gap-2 w-full max-w-full min-w-0">
@@ -4668,6 +5204,40 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
                 ? 'Delete message?'
                 : `Delete ${deleteDialogMessages.length} messages?`}
             </h3>
+
+            {deleteDialogMediaInfo.hasMedia && (
+              <label
+                htmlFor="delete-downloaded-media-checkbox"
+                className="flex items-start gap-2.5 rounded-xl border border-[#E2EBE4] bg-[#FAFBF9] px-3 py-2.5 cursor-pointer select-none hover:bg-[#F2F6F3] transition-colors"
+              >
+                <input
+                  id="delete-downloaded-media-checkbox"
+                  type="checkbox"
+                  checked={deleteDownloadedMediaFromDevice}
+                  disabled={deletingAction !== null}
+                  onChange={(e) =>
+                    setDeleteDownloadedMediaFromDevice(e.target.checked)
+                  }
+                  className="mt-0.5 h-4 w-4 rounded border-[#B7C9BC] text-[#15803D] accent-[#15803D] focus:ring-[#15803D] shrink-0"
+                />
+                <span className="min-w-0 space-y-0.5">
+                  <span className="block text-xs font-semibold text-[#0F2419] leading-snug">
+                    Also delete downloaded media from phone storage
+                  </span>
+                  <span className="block text-[11px] text-[#4A6355] leading-snug">
+                    {deleteDownloadedMediaFromDevice
+                      ? deleteDialogMediaInfo.downloadedCount > 0
+                        ? `Removes ${deleteDialogMediaInfo.downloadedCount} saved/cached media file${
+                            deleteDialogMediaInfo.downloadedCount === 1
+                              ? ''
+                              : 's'
+                          } from this device.`
+                        : 'Removes any cached or downloaded copy from this device.'
+                      : 'Keeps downloaded media copies safely on this device.'}
+                  </span>
+                </span>
+              </label>
+            )}
 
             <div className="flex flex-col items-end gap-1">
               {deleteDialogMessages.every(

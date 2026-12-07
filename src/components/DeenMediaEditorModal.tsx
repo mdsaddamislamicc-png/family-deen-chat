@@ -109,7 +109,8 @@ interface MediaDraftItem {
 }
 
 const MAX_VIDEO_TRIM_SECONDS = 30;
-const MIN_VIDEO_TRIM_SECONDS = 1;
+const MIN_VIDEO_TRIM_SECONDS = 8;
+const VIDEO_TRIM_DURATION_PRESETS = [8, 15, 20, 30] as const;
 const DEFAULT_CROP: NormalizedRect = { x: 0, y: 0, w: 1, h: 1 };
 
 const DEFAULT_EDITS: EditorSnapshot = {
@@ -321,7 +322,10 @@ async function exportVideoSegment720p(
       Number.isFinite(video.duration) && video.duration > 0
         ? video.duration
         : item.videoDuration;
-    const minClip = Math.min(MIN_VIDEO_TRIM_SECONDS, totalDuration || 1);
+    const minClip =
+      totalDuration > 0
+        ? Math.min(MIN_VIDEO_TRIM_SECONDS, totalDuration)
+        : 1;
     const start = clamp(
       item.trimStart,
       0,
@@ -335,7 +339,10 @@ async function exportVideoSegment720p(
             Math.min(totalDuration, start + MAX_VIDEO_TRIM_SECONDS)
           )
         : MAX_VIDEO_TRIM_SECONDS;
-    const clipDuration = Math.max(0.5, end - start);
+    const clipDuration = Math.min(
+      MAX_VIDEO_TRIM_SECONDS,
+      Math.max(0.5, end - start)
+    );
 
     // Wait for first decoded frame at trimStart before recording
     if (Math.abs(video.currentTime - start) > 0.04) {
@@ -2160,8 +2167,22 @@ export const DeenMediaEditorModal: React.FC<DeenMediaEditorModalProps> = ({
             )}
           </div>
         ) : (
-          <div className="relative w-full max-w-lg max-h-full flex flex-col items-center justify-center rounded-2xl overflow-hidden bg-black/45 border border-[#E6C675]/25 p-2.5 gap-2.5">
-            <div className="relative w-full flex items-center justify-center bg-black rounded-xl overflow-hidden">
+          <div className="relative w-full max-w-lg max-h-full overflow-y-auto flex flex-col items-center rounded-2xl bg-black/45 border border-[#E6C675]/25 p-2.5 gap-2">
+            {activeItem.videoDuration > MAX_VIDEO_TRIM_SECONDS && (
+              <div className="w-full rounded-xl bg-[#E6C675]/15 border border-[#E6C675]/40 px-3 py-1.5 flex items-center justify-between gap-2 text-[11px] text-[#F7E7B7]">
+                <span className="inline-flex items-center gap-1.5 font-semibold min-w-0">
+                  <Scissors className="w-3.5 h-3.5 text-[#E6C675] shrink-0" />
+                  <span className="truncate">
+                    Video is {formatTrimTime(activeItem.videoDuration)} · Trim to 8s–30s clip
+                  </span>
+                </span>
+                <span className="shrink-0 font-mono text-[10px] text-[#E6C675]">
+                  MAX 30s
+                </span>
+              </div>
+            )}
+
+            <div className="relative w-full flex items-center justify-center bg-black rounded-xl overflow-hidden shrink-0">
               <video
                 ref={previewVideoRef}
                 key={activeItem.objectUrl}
@@ -2174,18 +2195,21 @@ export const DeenMediaEditorModal: React.FC<DeenMediaEditorModalProps> = ({
                     Number.isFinite(v.duration) && v.duration > 0
                       ? v.duration
                       : 0;
-                  const defaultEnd =
+                  const minSpan =
+                    dur > 0 ? Math.min(MIN_VIDEO_TRIM_SECONDS, dur) : 0;
+                  const maxSpan =
                     dur > 0
-                      ? Math.min(dur, MAX_VIDEO_TRIM_SECONDS)
+                      ? Math.min(MAX_VIDEO_TRIM_SECONDS, dur)
                       : MAX_VIDEO_TRIM_SECONDS;
+                  const defaultEnd = maxSpan;
                   const alreadyInitialized = activeItem.videoDuration > 0;
                   const preservedStart = alreadyInitialized
-                    ? clamp(activeItem.trimStart, 0, Math.max(0, dur - 0.5))
+                    ? clamp(activeItem.trimStart, 0, Math.max(0, dur - minSpan))
                     : 0;
                   const preservedEnd = alreadyInitialized
                     ? clamp(
                         activeItem.trimEnd,
-                        Math.min(dur, preservedStart + 0.5),
+                        Math.min(dur, preservedStart + minSpan),
                         Math.min(dur, preservedStart + MAX_VIDEO_TRIM_SECONDS)
                       )
                     : defaultEnd;
@@ -2215,10 +2239,15 @@ export const DeenMediaEditorModal: React.FC<DeenMediaEditorModalProps> = ({
                         ? v.duration
                         : 0;
                   if (dur <= 0) return;
-                  const start = clamp(activeItem.trimStart, 0, dur);
+                  const minSpan = Math.min(MIN_VIDEO_TRIM_SECONDS, dur);
+                  const start = clamp(
+                    activeItem.trimStart,
+                    0,
+                    Math.max(0, dur - minSpan)
+                  );
                   const end = clamp(
                     activeItem.trimEnd,
-                    Math.min(dur, start + 0.5),
+                    Math.min(dur, start + minSpan),
                     Math.min(dur, start + MAX_VIDEO_TRIM_SECONDS)
                   );
                   if (v.currentTime >= end - 0.04 || v.currentTime < start - 0.15) {
@@ -2239,12 +2268,12 @@ export const DeenMediaEditorModal: React.FC<DeenMediaEditorModalProps> = ({
                   setVideoCurrentTime(activeItem.trimStart);
                   void v.play().catch(() => undefined);
                 }}
-                className="max-h-[40vh] w-full rounded-xl bg-black object-contain"
+                className="max-h-[34vh] w-full rounded-xl bg-black object-contain"
               />
             </div>
 
-            {/* WhatsApp-Style 30-Second Max Video Trimmer */}
-            <div className="w-full rounded-xl bg-[#081E15]/95 border border-[#E6C675]/25 px-3 py-2.5 space-y-2">
+            {/* Strict 30-Second Max Video Trimmer (8s–30s Range Selector) */}
+            <div className="w-full rounded-xl bg-[#081E15]/95 border border-[#E6C675]/25 px-3 py-2.5 space-y-2.5 shrink-0">
               <div className="flex items-center justify-between gap-2 flex-wrap">
                 <div className="flex items-center gap-2 min-w-0">
                   <button
@@ -2280,7 +2309,10 @@ export const DeenMediaEditorModal: React.FC<DeenMediaEditorModalProps> = ({
                     {activeItem.videoDuration > 0
                       ? `${formatTrimTime(
                           Math.round(
-                            Math.max(0, activeItem.trimEnd - activeItem.trimStart)
+                            Math.min(
+                              MAX_VIDEO_TRIM_SECONDS,
+                              Math.max(0, activeItem.trimEnd - activeItem.trimStart)
+                            )
                           )
                         )} / 0:30 max`
                       : 'Loading...'}
@@ -2300,8 +2332,12 @@ export const DeenMediaEditorModal: React.FC<DeenMediaEditorModalProps> = ({
                       Total {formatTrimTime(activeItem.videoDuration)}
                     </span>
                   )}
-                  {activeItem.videoDuration > MAX_VIDEO_TRIM_SECONDS &&
-                    activeItem.trimStart > 0.25 && (
+                  {activeItem.videoDuration > MIN_VIDEO_TRIM_SECONDS &&
+                    (activeItem.trimStart > 0.25 ||
+                      Math.abs(
+                        activeItem.trimEnd -
+                          Math.min(activeItem.videoDuration, MAX_VIDEO_TRIM_SECONDS)
+                      ) > 0.25) && (
                       <button
                         type="button"
                         disabled={sending}
@@ -2332,91 +2368,95 @@ export const DeenMediaEditorModal: React.FC<DeenMediaEditorModalProps> = ({
 
               {activeItem.videoDuration > 0 && (() => {
                 const dur = activeItem.videoDuration;
+                const minSpan = Math.min(MIN_VIDEO_TRIM_SECONDS, dur);
+                const maxSpan = Math.min(MAX_VIDEO_TRIM_SECONDS, dur);
+                const currentClipSec = clamp(
+                  activeItem.trimEnd - activeItem.trimStart,
+                  minSpan,
+                  maxSpan
+                );
                 const leftPct = clamp((activeItem.trimStart / dur) * 100, 0, 100);
                 const rightPct = clamp((activeItem.trimEnd / dur) * 100, leftPct, 100);
                 const widthPct = Math.max(2, rightPct - leftPct);
                 const playheadPct = clamp((videoCurrentTime / dur) * 100, leftPct, rightPct);
 
+                const applyTrimBounds = (
+                  nextStart: number,
+                  nextEnd: number,
+                  previewSeekTo?: number
+                ) => {
+                  const clampedStart = clamp(
+                    nextStart,
+                    0,
+                    Math.max(0, dur - minSpan)
+                  );
+                  const clampedEnd = clamp(
+                    nextEnd,
+                    Math.min(dur, clampedStart + minSpan),
+                    Math.min(dur, clampedStart + maxSpan)
+                  );
+                  setItems((prev) =>
+                    prev.map((it) =>
+                      it.id === activeItem.id
+                        ? { ...it, trimStart: clampedStart, trimEnd: clampedEnd }
+                        : it
+                    )
+                  );
+                  const seekTarget = previewSeekTo ?? clampedStart;
+                  if (previewVideoRef.current) {
+                    previewVideoRef.current.currentTime = seekTarget;
+                  }
+                  setVideoCurrentTime(seekTarget);
+                };
+
+                const applyClipLength = (targetSec: number) => {
+                  const len = clamp(targetSec, minSpan, maxSpan);
+                  let nextStart = activeItem.trimStart;
+                  let nextEnd = nextStart + len;
+                  if (nextEnd > dur) {
+                    nextEnd = dur;
+                    nextStart = Math.max(0, dur - len);
+                  }
+                  applyTrimBounds(nextStart, nextEnd, nextStart);
+                };
+
                 return (
-                  <div
-                    ref={trimTrackRef}
-                    className="relative h-12 w-full rounded-xl bg-[#061811] border border-[#E6C675]/25 overflow-hidden select-none touch-none"
-                  >
-                    {/* Subtle filmstrip tick marks */}
-                    <div className="pointer-events-none absolute inset-0 flex items-stretch justify-between px-1.5 opacity-30">
-                      {Array.from({ length: 24 }).map((_, i) => (
-                        <span
-                          key={i}
-                          className="w-px h-full bg-gradient-to-b from-transparent via-[#E6C675]/45 to-transparent"
-                        />
-                      ))}
-                    </div>
-
-                    {/* Dimmed Unselected Left & Right Regions */}
+                  <div className="space-y-2.5">
                     <div
-                      style={{ width: `${leftPct}%` }}
-                      className="pointer-events-none absolute inset-y-0 left-0 bg-black/65"
-                    />
-                    <div
-                      style={{ width: `${Math.max(0, 100 - rightPct)}%` }}
-                      className="pointer-events-none absolute inset-y-0 right-0 bg-black/65"
-                    />
-
-                    {/* Selected 30s-Max Draggable Window */}
-                    <div
-                      style={{
-                        left: `${leftPct}%`,
-                        width: `${widthPct}%`,
-                      }}
-                      onPointerDown={(e) => {
-                        if (sending) return;
-                        e.preventDefault();
-                        trimDragRef.current = {
-                          mode: 'window',
-                          itemId: activeItem.id,
-                          startClientX: e.clientX,
-                          origStart: activeItem.trimStart,
-                          origEnd: activeItem.trimEnd,
-                          duration: dur,
-                        };
-                      }}
-                      title="Drag to slide clip window"
-                      className="absolute inset-y-0 border-y-[3px] border-[#E6C675] bg-[#E6C675]/12 cursor-grab active:cursor-grabbing touch-none"
+                      ref={trimTrackRef}
+                      className="relative h-12 w-full rounded-xl bg-[#061811] border border-[#E6C675]/25 overflow-hidden select-none touch-none"
                     >
-                      {/* Left Trim Handle */}
-                      <button
-                        type="button"
-                        disabled={sending}
-                        aria-label="Adjust trim start"
-                        onPointerDown={(e) => {
-                          if (sending) return;
-                          e.stopPropagation();
-                          e.preventDefault();
-                          trimDragRef.current = {
-                            mode: 'start',
-                            itemId: activeItem.id,
-                            startClientX: e.clientX,
-                            origStart: activeItem.trimStart,
-                            origEnd: activeItem.trimEnd,
-                            duration: dur,
-                          };
-                        }}
-                        className="absolute inset-y-0 -left-1.5 w-5 rounded-l-lg bg-[#E6C675] text-[#081E15] flex items-center justify-center shadow-md cursor-ew-resize touch-none"
-                      >
-                        <span className="w-0.5 h-5 rounded-full bg-[#081E15]/80" />
-                      </button>
+                      {/* Subtle filmstrip tick marks */}
+                      <div className="pointer-events-none absolute inset-0 flex items-stretch justify-between px-1.5 opacity-30">
+                        {Array.from({ length: 24 }).map((_, i) => (
+                          <span
+                            key={i}
+                            className="w-px h-full bg-gradient-to-b from-transparent via-[#E6C675]/45 to-transparent"
+                          />
+                        ))}
+                      </div>
 
-                      {/* Right Trim Handle */}
-                      <button
-                        type="button"
-                        disabled={sending}
-                        aria-label="Adjust trim end"
+                      {/* Dimmed Unselected Left & Right Regions */}
+                      <div
+                        style={{ width: `${leftPct}%` }}
+                        className="pointer-events-none absolute inset-y-0 left-0 bg-black/65"
+                      />
+                      <div
+                        style={{ width: `${Math.max(0, 100 - rightPct)}%` }}
+                        className="pointer-events-none absolute inset-y-0 right-0 bg-black/65"
+                      />
+
+                      {/* Selected 8s–30s Draggable Window */}
+                      <div
+                        style={{
+                          left: `${leftPct}%`,
+                          width: `${widthPct}%`,
+                        }}
                         onPointerDown={(e) => {
                           if (sending) return;
-                          e.stopPropagation();
                           e.preventDefault();
                           trimDragRef.current = {
-                            mode: 'end',
+                            mode: 'window',
                             itemId: activeItem.id,
                             startClientX: e.clientX,
                             origStart: activeItem.trimStart,
@@ -2424,27 +2464,198 @@ export const DeenMediaEditorModal: React.FC<DeenMediaEditorModalProps> = ({
                             duration: dur,
                           };
                         }}
-                        className="absolute inset-y-0 -right-1.5 w-5 rounded-r-lg bg-[#E6C675] text-[#081E15] flex items-center justify-center shadow-md cursor-ew-resize touch-none"
+                        title="Drag to slide clip window"
+                        className="absolute inset-y-0 border-y-[3px] border-[#E6C675] bg-[#E6C675]/12 cursor-grab active:cursor-grabbing touch-none"
                       >
-                        <span className="w-0.5 h-5 rounded-full bg-[#081E15]/80" />
-                      </button>
+                        {/* Left Trim Handle */}
+                        <button
+                          type="button"
+                          disabled={sending}
+                          aria-label="Adjust trim start"
+                          onPointerDown={(e) => {
+                            if (sending) return;
+                            e.stopPropagation();
+                            e.preventDefault();
+                            trimDragRef.current = {
+                              mode: 'start',
+                              itemId: activeItem.id,
+                              startClientX: e.clientX,
+                              origStart: activeItem.trimStart,
+                              origEnd: activeItem.trimEnd,
+                              duration: dur,
+                            };
+                          }}
+                          className="absolute inset-y-0 -left-1.5 w-5 rounded-l-lg bg-[#E6C675] text-[#081E15] flex items-center justify-center shadow-md cursor-ew-resize touch-none"
+                        >
+                          <span className="w-0.5 h-5 rounded-full bg-[#081E15]/80" />
+                        </button>
+
+                        {/* Right Trim Handle */}
+                        <button
+                          type="button"
+                          disabled={sending}
+                          aria-label="Adjust trim end"
+                          onPointerDown={(e) => {
+                            if (sending) return;
+                            e.stopPropagation();
+                            e.preventDefault();
+                            trimDragRef.current = {
+                              mode: 'end',
+                              itemId: activeItem.id,
+                              startClientX: e.clientX,
+                              origStart: activeItem.trimStart,
+                              origEnd: activeItem.trimEnd,
+                              duration: dur,
+                            };
+                          }}
+                          className="absolute inset-y-0 -right-1.5 w-5 rounded-r-lg bg-[#E6C675] text-[#081E15] flex items-center justify-center shadow-md cursor-ew-resize touch-none"
+                        >
+                          <span className="w-0.5 h-5 rounded-full bg-[#081E15]/80" />
+                        </button>
+                      </div>
+
+                      {/* Live Playhead */}
+                      <div
+                        style={{ left: `${playheadPct}%` }}
+                        className="pointer-events-none absolute inset-y-0.5 w-0.5 -ml-[1px] bg-white shadow-[0_0_6px_rgba(255,255,255,0.9)]"
+                      />
                     </div>
 
-                    {/* Live Playhead */}
-                    <div
-                      style={{ left: `${playheadPct}%` }}
-                      className="pointer-events-none absolute inset-y-0.5 w-0.5 -ml-[1px] bg-white shadow-[0_0_6px_rgba(255,255,255,0.9)]"
-                    />
+                    {/* Precision Start / End Sliders + 8s–30s Clip Duration Selector */}
+                    {dur > MIN_VIDEO_TRIM_SECONDS + 0.25 && (
+                      <div className="space-y-2 rounded-lg bg-[#061811]/90 border border-[#E6C675]/15 px-2.5 py-2">
+                        <div className="flex items-center justify-between gap-2 flex-wrap">
+                          <span className="text-[10px] font-semibold uppercase tracking-wide text-[#B7D7C8]">
+                            Clip Length ({Math.round(minSpan)}s–{Math.round(maxSpan)}s):{' '}
+                            <span className="text-[#E6C675] font-mono">
+                              {Math.round(currentClipSec)}s
+                            </span>
+                          </span>
+                          <div className="flex items-center gap-1">
+                            {VIDEO_TRIM_DURATION_PRESETS.filter(
+                              (preset) => preset <= maxSpan + 0.2
+                            ).map((preset) => {
+                              const isActivePreset =
+                                Math.abs(currentClipSec - preset) <= 0.5;
+                              return (
+                                <button
+                                  key={preset}
+                                  type="button"
+                                  disabled={sending}
+                                  onClick={() => applyClipLength(preset)}
+                                  className={`px-2 py-0.5 rounded text-[10px] font-bold font-mono transition-colors ${
+                                    isActivePreset
+                                      ? 'bg-[#E6C675] text-[#081E15]'
+                                      : 'bg-[#0E3224] text-[#B7D7C8] border border-[#E6C675]/25 hover:border-[#E6C675]/60'
+                                  }`}
+                                >
+                                  {preset}s
+                                </button>
+                              );
+                            })}
+                          </div>
+                        </div>
+
+                        {maxSpan > minSpan + 0.2 && (
+                          <input
+                            type="range"
+                            aria-label="Clip duration in seconds (8s to 30s)"
+                            min={minSpan}
+                            max={maxSpan}
+                            step={1}
+                            disabled={sending}
+                            value={clamp(Math.round(currentClipSec), minSpan, maxSpan)}
+                            onChange={(e) =>
+                              applyClipLength(Number(e.target.value))
+                            }
+                            className="w-full h-1.5 accent-[#E6C675] cursor-pointer"
+                          />
+                        )}
+
+                        <div className="grid grid-cols-2 gap-2.5 pt-0.5">
+                          <label className="space-y-0.5">
+                            <span className="flex items-center justify-between text-[10px] text-[#8FB5A3]">
+                              <span>Start</span>
+                              <span className="font-mono text-[#E6C675] tabular-nums">
+                                {formatTrimTime(activeItem.trimStart)}
+                              </span>
+                            </span>
+                            <input
+                              type="range"
+                              aria-label="Trim start time"
+                              min={0}
+                              max={Math.max(0, dur - minSpan)}
+                              step={0.5}
+                              disabled={sending}
+                              value={clamp(
+                                activeItem.trimStart,
+                                0,
+                                Math.max(0, dur - minSpan)
+                              )}
+                              onChange={(e) => {
+                                const nextStart = Number(e.target.value);
+                                // Keep clip length strictly within [minSpan, maxSpan]
+                                let nextEnd = activeItem.trimEnd;
+                                if (nextEnd - nextStart > maxSpan) {
+                                  nextEnd = nextStart + maxSpan;
+                                } else if (nextEnd - nextStart < minSpan) {
+                                  nextEnd = Math.min(dur, nextStart + minSpan);
+                                }
+                                applyTrimBounds(nextStart, nextEnd, nextStart);
+                              }}
+                              className="w-full h-1.5 accent-[#E6C675] cursor-pointer"
+                            />
+                          </label>
+
+                          <label className="space-y-0.5">
+                            <span className="flex items-center justify-between text-[10px] text-[#8FB5A3]">
+                              <span>End</span>
+                              <span className="font-mono text-[#E6C675] tabular-nums">
+                                {formatTrimTime(activeItem.trimEnd)}
+                              </span>
+                            </span>
+                            <input
+                              type="range"
+                              aria-label="Trim end time"
+                              min={minSpan}
+                              max={dur}
+                              step={0.5}
+                              disabled={sending}
+                              value={clamp(activeItem.trimEnd, minSpan, dur)}
+                              onChange={(e) => {
+                                const nextEnd = Number(e.target.value);
+                                // Keep clip length strictly within [minSpan, maxSpan]
+                                let nextStart = activeItem.trimStart;
+                                if (nextEnd - nextStart > maxSpan) {
+                                  nextStart = Math.max(0, nextEnd - maxSpan);
+                                } else if (nextEnd - nextStart < minSpan) {
+                                  nextStart = Math.max(0, nextEnd - minSpan);
+                                }
+                                applyTrimBounds(
+                                  nextStart,
+                                  nextEnd,
+                                  Math.max(nextStart, nextEnd - 0.25)
+                                );
+                              }}
+                              className="w-full h-1.5 accent-[#E6C675] cursor-pointer"
+                            />
+                          </label>
+                        </div>
+                      </div>
+                    )}
                   </div>
                 );
               })()}
 
               <div className="flex items-center justify-between gap-2 text-[11px] text-[#8FB5A3]">
                 <span className="truncate">
-                  {activeItem.originalFile.name} · Auto-compressed 720p
+                  {activeItem.originalFile.name} · 720p · 24h cloud auto-cleanup
                 </span>
                 <span className="shrink-0 text-[#B7D7C8]">
-                  Drag edges or slide (max 30s)
+                  {activeItem.videoDuration > 0 &&
+                  activeItem.videoDuration < MIN_VIDEO_TRIM_SECONDS
+                    ? `${Math.ceil(activeItem.videoDuration)}s clip (max 30s)`
+                    : '8s–30s range (max 30s)'}
                 </span>
               </div>
 
