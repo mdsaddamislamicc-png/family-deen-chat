@@ -7,14 +7,15 @@
 // so both web sessions and native Capacitor Android APK calls stay protected while
 // keeping GEMINI_API_KEY strictly on the server (never inside the APK bundle).
 
-const EXPLICIT_CONFIDENCE_THRESHOLD = 0.82;
+const EXPLICIT_CONFIDENCE_THRESHOLD = 0.85;
 const PER_MODEL_TIMEOUT_MS = 10_000;
 const MAX_BASE64_BYTES = 4 * 1024 * 1024;
 const MAX_REMOTE_IMAGE_BYTES = 4 * 1024 * 1024;
 
 const CANDIDATE_MODELS = [
-  'gemini-2.5-flash',
-  'gemini-2.5-flash-lite',
+  'gemini-4-hydrogen',
+  'gemini-3.1-flash-lite',
+  'gemini-3.5-flash-lite',
 ] as const;
 
 const OCR_EXPLICIT_PATTERNS: Array<{
@@ -417,7 +418,7 @@ Deno.serve(async (req: Request): Promise<Response> => {
     if (!data) {
       if (quotaHit) {
         return jsonResponse(req, 200, {
-          safe: false,
+          safe: true,
           verifiedSafe: false,
           flagged: false,
           quotaSkipped: true,
@@ -425,7 +426,7 @@ Deno.serve(async (req: Request): Promise<Response> => {
           threshold: EXPLICIT_CONFIDENCE_THRESHOLD,
           category: 'quota_skipped',
           blockedBySafetyFilter: false,
-          reasoning: 'Gemini Vision quota temporarily reached. Scan pending.',
+          reasoning: 'Gemini Vision quota temporarily reached; photo kept visible (fail-open).',
         });
       }
       if (/SAFETY|PROHIBITED_CONTENT|IMAGE_SAFETY|blocked due to safety/i.test(lastError)) {

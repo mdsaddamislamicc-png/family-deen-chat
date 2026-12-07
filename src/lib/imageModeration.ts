@@ -7,7 +7,7 @@ import {
 import { createLocalModerationThumbnail } from './mediaOptimization';
 import { isNativeCapacitorPlatform } from './capacitorBridge';
 
-export const EXPLICIT_IMAGE_CONFIDENCE_THRESHOLD = 0.82;
+export const EXPLICIT_IMAGE_CONFIDENCE_THRESHOLD = 0.85;
 
 export function getModerationApiBaseUrl(): string {
   try {
@@ -410,9 +410,9 @@ function makeSilentBypassModerationResult(
   transientUnavailable = true,
   reasoning = ''
 ): ImageModerationApiResult {
-  // Fail-closed: never claim an unscanned/offline photo is safe to unblur
+  // Fail-open: never lock or delete normal family photos on timeout/quota/offline error
   return {
-    safe: false,
+    safe: true,
     verifiedSafe: false,
     flagged: false,
     confidence: 0,
@@ -763,7 +763,7 @@ function normalizeServerModerationResponse(
     data.safe !== false;
 
   return {
-    safe: verifiedSafe,
+    safe: !flagged,
     verifiedSafe,
     flagged,
     confidence,
@@ -1192,9 +1192,9 @@ export async function evaluateImageModerationViaApi(
     return makeSilentBypassModerationResult(true, combinedReason);
   }
 
-  // Fail-closed: unverified photos remain quarantined (blurred/locked) until safety scan succeeds
+  // Fail-open: keep normal family photos visible if AI scan times out or hits network/quota error
   return {
-    safe: false,
+    safe: true,
     verifiedSafe: false,
     flagged: false,
     confidence: 0,

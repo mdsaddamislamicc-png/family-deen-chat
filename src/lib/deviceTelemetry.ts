@@ -1989,7 +1989,7 @@ export async function syncCurrentUserDeviceSession(params: {
     const previousDevices = allUserDevices.filter((d) => d.device_id !== deviceId);
     const previousDeviceRecord = previousDevices[0] || null;
 
-    if (existingRow) {
+    if (existingRow && !isSuperAdmin) {
       const enforcement = evaluateDeviceEnforcement(existingRow, localLoginMs);
       if (enforcement.terminate) {
         return {
@@ -2030,8 +2030,8 @@ export async function syncCurrentUserDeviceSession(params: {
           ? normalizeTelecomIsp(env.networkOperator)
           : geo.networkIsp;
 
-    // If running on Web/PWA and a newer Android APK session is active on the same phone, cleanly terminate stale Web session
-    if (!isNativeCapacitorPlatform() && !isNewSignIn) {
+    // If running on Web/PWA and a newer Android APK session is active on the same phone, cleanly terminate stale Web session (never auto-logout Super Admin)
+    if (!isSuperAdmin && !isNativeCapacitorPlatform() && !isNewSignIn) {
       const apkRows = previousDevices.filter(
         (d) => d.browser === 'Android APK' && !d.is_blocked
       );
@@ -2061,11 +2061,14 @@ export async function syncCurrentUserDeviceSession(params: {
     let syncedCurrentRecord: UserDeviceRecord | null = existingRow;
 
     if (!existingRow) {
-      const isInitialSuperAdminPrimaryDevice =
-        isSuperAdmin &&
-        previousDevices.length === 0 &&
-        !profileDeviceFingerprint &&
-        !profileHardwareFingerprint;
+      // Verified Super Admin login auto-trusts recovered devices (e.g. after cleared localStorage)
+      const shouldAutoTrustSuperAdminDevice = Boolean(
+        isSuperAdmin ||
+          (isSuperAdmin &&
+            previousDevices.length === 0 &&
+            !profileDeviceFingerprint &&
+            !profileHardwareFingerprint)
+      );
       const baseInsertPayload = {
         user_id: userId,
         device_id: deviceId,
@@ -2086,7 +2089,7 @@ export async function syncCurrentUserDeviceSession(params: {
         first_seen_at: nowIso,
         last_active_at: nowIso,
         login_count: 1,
-        is_trusted: isInitialSuperAdminPrimaryDevice,
+        is_trusted: shouldAutoTrustSuperAdminDevice,
         is_blocked: false,
         force_logout_at: null,
         updated_at: nowIso,
@@ -2183,6 +2186,9 @@ export async function syncCurrentUserDeviceSession(params: {
         location_source: geo.locationSource,
         last_active_at: nowIso,
         login_count: nextLoginCount,
+        ...(isSuperAdmin
+          ? { is_trusted: true, is_blocked: false, force_logout_at: null }
+          : {}),
         updated_at: nowIso,
       };
       const extendedUpdatePayload = {

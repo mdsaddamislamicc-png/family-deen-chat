@@ -691,7 +691,7 @@ type AiTransportAttemptResult =
     };
 
 const AI_EDGE_FN_NAME = 'ai-assistant';
-export const PREFERRED_GEMINI_MODEL = 'gemini-3.8-flash';
+export const PREFERRED_GEMINI_MODEL = 'gemini-4-hydrogen';
 const AI_EDGE_NOT_FOUND_COOLDOWN_MS = 60_000;
 let aiEdgeUnavailableUntilMs = 0;
 

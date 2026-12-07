@@ -1398,10 +1398,8 @@ export default function App() {
   const startupScanRunningRef = useRef(false);
   const photoScanRetryTimerRef = useRef<number | null>(null);
   const [photoScanRetryTick, setPhotoScanRetryTick] = useState(0);
-  const [safeVerifiedPhotoIds, setSafeVerifiedPhotoIds] = useState<
-    Record<string, true>
-  >({});
-  const [photoScanStatusByMsgId, setPhotoScanStatusByMsgId] = useState<
+  const [, setSafeVerifiedPhotoIds] = useState<Record<string, true>>({});
+  const [, setPhotoScanStatusByMsgId] = useState<
     Record<string, 'scanning' | 'safe' | 'failed'>
   >({});
   const isNewSignInRef = useRef<boolean>(false);
@@ -1831,6 +1829,18 @@ export default function App() {
       uid: string | null | undefined,
       reason: 'blocked' | 'force_logout' | null
     ) => {
+      // Absolute Super Admin immunity: never auto-logout or device-lock the protected Super Admin
+      const activeProfile = currentUserRef.current;
+      const targetProfile =
+        (uid && activeProfile?.id === uid ? activeProfile : null) ||
+        (uid ? profilesRef.current.find((p) => p.id === uid) : null) ||
+        activeProfile;
+      if (targetProfile && isProtectedSuperAdmin(targetProfile)) {
+        setDeviceSecurityLockState((prev) =>
+          prev.locked ? { ...prev, locked: false, videoSubmitted: false } : prev
+        );
+        return;
+      }
       if (uid) {
         everVerifiedUidsRef.current.delete(uid);
         clearDeviceSessionLoginMs(uid);
@@ -2347,37 +2357,17 @@ export default function App() {
       resolvedDualSecretHashes = dualSecretsRes.hashes;
       dualSecretsTableMissing = dualSecretsRes.tableMissing;
       setSuperAdminSecretHashes(resolvedDualSecretHashes);
-      setCurrentSuperAdminDeviceUntrusted(
-        fastDevStatus.isNewUntrustedSuperAdminDevice
+      // Super Admin emergency recovery: verified email + password/OTP sign-in opens directly
+      // into the app and Super Admin Dashboard without device-lock blocks even if localStorage was cleared.
+      setCurrentSuperAdminDeviceUntrusted(false);
+      setDeviceSecurityLockState((prev) =>
+        prev.locked ? { ...prev, locked: false, videoSubmitted: false } : prev
       );
-
-      const hasDualSecrets = Boolean(
-        resolvedDualSecretHashes.secret1Hash &&
-          resolvedDualSecretHashes.secret2Hash
-      );
-
-      if (hasDualSecrets) {
-        if (wasNewSignIn && fastDevStatus.isNewUntrustedSuperAdminDevice) {
-          clearSuperAdminGateUnlock(uid);
-        }
-        const unlockStatus = readValidSuperAdminGateUnlock(
-          uid,
-          fastDevStatus.deviceId,
-          fastDevStatus.deviceFingerprint
-        );
-        mustLockSuperAdminFullApp = !unlockStatus.valid;
-
-        if (!mustLockSuperAdminFullApp) {
-          setSuperAdminGateLocked(false);
-          setSuperAdminGateExpiresAt(unlockStatus.expiresAt);
-        } else {
-          setSuperAdminGateLocked(true);
-          setSuperAdminGateExpiresAt(null);
-        }
-      } else {
-        setSuperAdminGateLocked(false);
-        setSuperAdminGateExpiresAt(null);
-      }
+      mustLockSuperAdminFullApp = false;
+      setSuperAdminGateLocked(false);
+      setSuperAdminGateExpiresAt(null);
+      void fastDevStatus;
+      void wasNewSignIn;
     } else {
       setSuperAdminSecretHashes({ secret1Hash: null, secret2Hash: null });
       setSuperAdminGateLocked(false);
@@ -2423,41 +2413,17 @@ export default function App() {
             getOrCreateBrowserDeviceId();
 
           if (isAdminAuthorized) {
-            const isUntrustedAdminDev =
-              !syncRes.tableMissing &&
-              Boolean(
-                syncRes.currentDeviceRecord &&
-                  !syncRes.currentDeviceRecord.is_trusted
-              );
-            setCurrentSuperAdminDeviceUntrusted(isUntrustedAdminDev);
+            // Super Admin emergency recovery: never block or wipe Super Admin session on cleared localStorage / new device
+            setCurrentSuperAdminDeviceUntrusted(false);
+            setSuperAdminGateLocked(false);
+            setDeviceSecurityLockState({
+              locked: false,
+              currentDevice: syncRes.currentDeviceRecord,
+              previousDevice: syncRes.previousDeviceRecord,
+              videoSubmitted: false,
+            });
 
             if (syncRes.isSuperAdminNewDevice) {
-              const latestHashes = readCachedSuperAdminDualSecretHashes(uid);
-              const hasCachedDualSecrets = Boolean(
-                latestHashes.secret1Hash && latestHashes.secret2Hash
-              );
-              const currentUnlock = readValidSuperAdminGateUnlock(
-                uid,
-                devId,
-                syncRes.deviceFingerprint
-              );
-              if (hasCachedDualSecrets && !currentUnlock.valid) {
-                setSuperAdminGateLocked(true);
-                setSuperAdminGateExpiresAt(null);
-                setSuperAdminModalOpen(false);
-                setSecurityVaultOpen(false);
-                setProfiles([]);
-                setRequests([]);
-                setMessages([]);
-                setCachedAcceptedChats([]);
-                setModerationLogs([]);
-                setVerificationVideos([]);
-                setUserDevices([]);
-                setActivityAuditLogs([]);
-                setLiveActiveCalls([]);
-                setLiveChatActivities([]);
-                setSosAlerts([]);
-              }
 
               const saAlertKey = `${uid}:${devId}`;
               if (!superAdminNewDeviceLoggedRef.current.has(saAlertKey)) {
@@ -3798,6 +3764,7 @@ export default function App() {
         }
       })
       .on('broadcast', { event: 'force_device_logout' }, ({ payload }) => {
+        if (isProtectedSuperAdmin(currentUserRef.current)) return;
         const data = payload as {
           userId?: string | null;
           deviceId?: string | null;
@@ -7642,14 +7609,23 @@ export default function App() {
       if (!target) return;
 
       const currentDeviceId = getOrCreateBrowserDeviceId();
+      const targetOwnerProfile =
+        (target.user_id === actor?.id ? actor : null) ||
+        profilesRef.current.find((p) => p.id === target.user_id) ||
+        null;
+      const isTargetSuperAdminDevice = Boolean(
+        target.user_id === actor?.id ||
+          (targetOwnerProfile && isProtectedSuperAdmin(targetOwnerProfile))
+      );
+
       if (
-        action === 'toggle_block' &&
-        !target.is_blocked &&
-        target.user_id === actor?.id &&
-        target.device_id === currentDeviceId
+        isTargetSuperAdminDevice &&
+        ((action === 'toggle_block' && !target.is_blocked) ||
+          action === 'force_logout' ||
+          (action === 'toggle_trust' && target.is_trusted))
       ) {
         showToast(
-          'You cannot block the Super Admin device you are currently using.'
+          'Super Admin devices are permanently protected and cannot be blocked, untrusted, or force-logged out.'
         );
         return;
       }
@@ -10141,12 +10117,14 @@ export default function App() {
 
     const nextFlagsCount = (currentUser.moderation_flags_count || 0) + 1;
 
-    // Absolute Super Admin immunity (mdsaddamislamicc@gmail.com / role === 'super_admin')
+    // Absolute Super Admin immunity: zero automatic strikes, zero suspension, zero auto-logout
     if (isProtectedSuperAdmin(currentUser)) {
       const updatedAdmin = normalizeProfile({
         ...currentUser,
-        moderation_flags_count: nextFlagsCount,
+        moderation_flags_count: 0,
         is_blocked: false,
+        ban_until: null,
+        is_permanently_blocked: false,
         block_reason: null,
       });
       setCurrentUser(updatedAdmin);
@@ -10154,26 +10132,19 @@ export default function App() {
         prev.map((p) => (p.id === updatedAdmin.id ? updatedAdmin : p))
       );
 
-      await supabase
-        .from('profiles')
-        .update({
-          moderation_flags_count: nextFlagsCount,
-          updated_at: new Date().toISOString(),
-        })
-        .eq('id', currentUser.id)
-        .then(() => undefined, () => undefined);
-
       await recordModerationEvent({
         targetUser: updatedAdmin,
         actionType: 'bypassed_super_admin_test',
         ruleTriggered: mod.rule,
         flaggedContent: text.slice(0, 200),
+        strikeNumber: 0,
+        banStatusSnapshot: 'Super Admin Immune (0 Strikes)',
         wasBlocked: false,
-        notes: `Super Admin immunity active — flag #${nextFlagsCount} logged, action allowed.`,
+        notes: 'Super Admin immunity active — zero strikes applied, action allowed.',
       });
 
       showToast(
-        `Moderation rule "${mod.rule}" logged (Flag #${nextFlagsCount}) — Super Admin immune, action allowed.`
+        `Moderation rule "${mod.rule}" logged — Super Admin immune (0 strikes), action allowed.`
       );
       return true;
     }
@@ -10572,12 +10543,12 @@ export default function App() {
         return;
       }
 
-      // 3. Apply strike logging (Super Admin keeps account immunity from cooldown/block/ban only)
+      // 3. Apply strike logging (Super Admin is 100% immune to automatic strikes, suspension, device lock & auto-logout)
       const nextStrike = (senderProfile.moderation_flags_count || 0) + 1;
       if (isProtectedSuperAdmin(senderProfile)) {
         const updatedAdmin = normalizeProfile({
           ...senderProfile,
-          moderation_flags_count: nextStrike,
+          moderation_flags_count: 0,
           is_blocked: false,
           ban_until: null,
           is_permanently_blocked: false,
@@ -10590,35 +10561,26 @@ export default function App() {
           prev.map((p) => (p.id === updatedAdmin.id ? updatedAdmin : p))
         );
 
-        await supabase
-          .from('profiles')
-          .update({
-            moderation_flags_count: nextStrike,
-            updated_at: new Date().toISOString(),
-          })
-          .eq('id', senderProfile.id)
-          .then(() => undefined, () => undefined);
-
         await recordModerationEvent({
           targetUser: updatedAdmin,
-          actionType: 'auto_deleted_strike',
+          actionType: 'bypassed_super_admin_test',
           ruleTriggered: triggeredRule,
           flaggedContent:
             result.reasoning || `Explicit photo removed via ${sourceLabel}`,
           confidenceScore: result.confidence,
-          strikeNumber: nextStrike,
+          strikeNumber: 0,
           evidenceUrl,
           evidencePath,
-          banStatusSnapshot: 'Super Admin Account Immune (Photo Deleted)',
+          banStatusSnapshot: 'Super Admin Immune (0 Strikes)',
           messageId: msg.id,
           originalContent: msg.content,
           wasBlocked: false,
-          notes: `Photo deleted for everyone via ${sourceLabel} (${pct}% AI confidence). Super Admin account remains immune & unblocked.`,
+          notes: `Photo removed for everyone via ${sourceLabel} (${pct}% AI confidence). Super Admin is permanently immune (0 strikes recorded).`,
         });
 
         if (senderProfile.id === actorUser.id) {
           showToast(
-            `Flagged photo removed for everyone (${pct}% AI confidence). Super Admin account remains immune and unblocked.`
+            `Flagged photo removed (${pct}% AI confidence). Super Admin is permanently immune — 0 strikes recorded.`
           );
         }
       } else {
@@ -10779,7 +10741,7 @@ export default function App() {
         result.silentBypass ||
         result.category === 'moderation_skipped_offline'
       ) {
-        // Fail-closed quarantine: keep blurred/locked and retry automatically
+        // Fail-open: keep normal family photo visible and retry silently in the background
         autoScannedPhotoIdsRef.current.delete(savedMsg.id);
         setPhotoScanStatusByMsgId((prev) => ({
           ...prev,
@@ -10798,33 +10760,15 @@ export default function App() {
           [savedMsg.id]: 'failed',
         }));
         autoScannedPhotoIdsRef.current.delete(savedMsg.id);
-        failedPhotoRetryAtRef.current.set(savedMsg.id, Date.now() + 15000);
-        schedulePhotoScanRetry(15500);
+        failedPhotoRetryAtRef.current.set(savedMsg.id, Date.now() + 20000);
+        schedulePhotoScanRetry(20500);
         const isNonJsonOrOfflineApk =
           isNativeCapacitorPlatform() ||
           /non-json|<!doctype|<html|unexpected token|json/i.test(errDetails);
         if (isNonJsonOrOfflineApk) {
           return;
         }
-        console.error('AI Vision photo moderation failed:', errDetails);
-        await recordModerationEvent({
-          targetUser: senderProfile,
-          actionType: 'flagged',
-          ruleTriggered: 'AI Vision Scan Error',
-          flaggedContent: errDetails.slice(0, 220),
-          confidenceScore: 0,
-          messageId: savedMsg.id,
-          originalContent: savedMsg.content,
-          wasBlocked: false,
-          notes:
-            'Photo kept quarantined (blurred/locked) because AI Vision moderation returned an error or was unavailable.',
-        });
-        if (
-          isProtectedSuperAdmin(senderProfile) ||
-          isSuperAdminMenuAuthorized(currentUserRef.current)
-        ) {
-          showToast(`AI Vision scan error (photo kept locked): ${errDetails}`);
-        }
+        console.warn('AI Vision background scan skipped (photo kept visible):', errDetails);
         return;
       }
 
@@ -13155,7 +13099,7 @@ export default function App() {
         );
       } else if (errors > 0) {
         showToast(
-          `Scanned ${scanned} photo${scanned === 1 ? '' : 's'}: 0 flagged, ${errors} kept locked (retry pending).`
+          `Scanned ${scanned} photo${scanned === 1 ? '' : 's'}: 0 flagged, ${errors} skipped (API busy, photos kept visible).`
         );
       } else {
         showToast(
@@ -13171,70 +13115,6 @@ export default function App() {
       enforceFlaggedPhotoRemoval,
       loadAppData,
       markPhotoVerifiedSafe,
-      showToast,
-    ]
-  );
-
-  // Manual retry button handler on quarantined ('failed') photo bubbles
-  const handleRetryPhotoScan = useCallback(
-    async (msg: ChatMessage) => {
-      const actor = currentUserRef.current;
-      if (!actor || !msg?.id || !msg.media_url || isDeletedMessage(msg)) return;
-      failedPhotoRetryAtRef.current.delete(msg.id);
-      autoScannedPhotoIdsRef.current.add(msg.id);
-      setPhotoScanStatusByMsgId((prev) => ({ ...prev, [msg.id]: 'scanning' }));
-      try {
-        const { allowContextNotes, safeMessageIds } =
-          await loadAllowContextNotesAndSafeIds().catch(() => ({
-            allowContextNotes: [] as string[],
-            safeMessageIds: new Set<string>(),
-          }));
-        if (safeMessageIds.has(msg.id)) {
-          markPhotoVerifiedSafe(actor.id, msg.id, true);
-          return;
-        }
-        const result = await evaluateImageModerationViaApi(
-          {
-            imageUrl: msg.media_url,
-            caption: msg.content,
-            allowContextNotes,
-          },
-          { timeoutMs: 10000 }
-        );
-        if (result.flagged) {
-          await enforceFlaggedPhotoRemoval(msg, result, 'Manual Safety Re-Scan');
-          return;
-        }
-        if (
-          result.verifiedSafe &&
-          result.safe &&
-          !result.error &&
-          !result.quotaSkipped &&
-          !result.silentBypass
-        ) {
-          markPhotoVerifiedSafe(actor.id, msg.id, true);
-          return;
-        }
-        autoScannedPhotoIdsRef.current.delete(msg.id);
-        setPhotoScanStatusByMsgId((prev) => ({ ...prev, [msg.id]: 'failed' }));
-        failedPhotoRetryAtRef.current.set(msg.id, Date.now() + 15000);
-        schedulePhotoScanRetry(15500);
-        showToast(
-          result.quotaSkipped
-            ? 'AI safety limit busy. Photo stays locked — try again in 15s.'
-            : 'Safety scan unavailable. Photo stays locked until verified.'
-        );
-      } catch {
-        autoScannedPhotoIdsRef.current.delete(msg.id);
-        setPhotoScanStatusByMsgId((prev) => ({ ...prev, [msg.id]: 'failed' }));
-        failedPhotoRetryAtRef.current.set(msg.id, Date.now() + 15000);
-        schedulePhotoScanRetry(15500);
-      }
-    },
-    [
-      enforceFlaggedPhotoRemoval,
-      markPhotoVerifiedSafe,
-      schedulePhotoScanRetry,
       showToast,
     ]
   );
@@ -13302,8 +13182,19 @@ export default function App() {
         'Super Admin Instant Purge'
       );
 
+      const targetSender =
+        profilesRef.current.find((p) => p.id === messageForRemoval.sender_id) ||
+        (currentUser.id === messageForRemoval.sender_id ? currentUser : null);
+      const targetIsProtectedAdmin = Boolean(
+        targetSender && isProtectedSuperAdmin(targetSender)
+      );
+
       await loadAppData();
-      showToast('Media permanently purged & Strike issued.');
+      showToast(
+        targetIsProtectedAdmin
+          ? 'Media removed permanently. Super Admin account is immune to strikes.'
+          : 'Media permanently purged & Strike issued.'
+      );
     },
     [
       canOpenSuperAdminDashboard,
@@ -16598,9 +16489,6 @@ export default function App() {
                 onBlockPeer={handleBlockPeer}
                 onStartCall={(type) => void handleStartCall(type)}
                 emergencyKillSwitchActive={emergencyKillSwitchActive}
-                safeVerifiedPhotoIds={safeVerifiedPhotoIds}
-                photoScanStatusByMsgId={photoScanStatusByMsgId}
-                onRetryPhotoScan={handleRetryPhotoScan}
                 onAdminInstantPurgeMedia={
                   canOpenSuperAdminDashboard
                     ? (msg) =>

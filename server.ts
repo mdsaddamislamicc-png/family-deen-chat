@@ -18,7 +18,7 @@ import { getMessaging } from 'firebase-admin/messaging';
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-const EXPLICIT_CONFIDENCE_THRESHOLD = 0.82;
+const EXPLICIT_CONFIDENCE_THRESHOLD = 0.85;
 // Gemini API enforces a minimum server-side RPC deadline of 10s (10_000 ms).
 const PER_MODEL_MODERATION_TIMEOUT_MS = 12_000;
 
@@ -781,7 +781,7 @@ ${JSON.stringify(texts)}`,
             },
           ],
           config: {
-            temperature: 0.1,
+            ...(model.startsWith('gemini-4-') ? {} : { temperature: 0.1 }),
             responseMimeType: 'application/json',
             responseSchema: {
               type: Type.OBJECT,
@@ -2545,8 +2545,9 @@ ${JSON.stringify(texts)}`,
   });
 
 const PREFERRED_FLASH_MODERATION_MODELS = [
-  'gemini-2.5-flash',
-  'gemini-2.5-flash-lite',
+  'gemini-4-hydrogen',
+  'gemini-3.1-flash-lite',
+  'gemini-3.5-flash-lite',
 ];
 
 const MODEL_CACHE_TTL_MS = 10 * 60 * 1000;
@@ -2565,7 +2566,7 @@ function isDeprecatedOrNonVisionFlashModel(modelId: string): boolean {
   if (permanentlyUnavailableModels.has(lower)) return true;
   if (!lower.includes('gemini')) return true;
   if (!lower.includes('flash') && !lower.includes('hydrogen')) return true;
-  return /gemini-1\.|gemini-2\.0|tts|image|live|transcribe|embedding|audio|robotics|computer-use|deep-research|customtools/.test(
+  return /gemini-1\.|gemini-2\.0|gemini-2\.5|tts|image|live|transcribe|embedding|audio|robotics|computer-use|deep-research|customtools/.test(
     lower
   );
 }
@@ -2784,7 +2785,7 @@ function isRetryableModelFallbackError(err: unknown): boolean {
       }
       if (candidateModels.length === 0) {
         res.json({
-          safe: false,
+          safe: true,
           verifiedSafe: false,
           flagged: false,
           quotaSkipped: true,
@@ -2793,7 +2794,7 @@ function isRetryableModelFallbackError(err: unknown): boolean {
           category: 'quota_skipped',
           blockedBySafetyFilter: false,
           reasoning:
-            'Daily free-tier Gemini Vision quota reached; photo stays quarantined until safety scan completes.',
+            'Daily free-tier Gemini Vision quota reached; photo kept visible (fail-open).',
         });
         return;
       }
@@ -2897,62 +2898,82 @@ function isRetryableModelFallbackError(err: unknown): boolean {
         },
       };
 
-      let response: Awaited<ReturnType<typeof ai.models.generateContent>> | null =
-        null;
+      type ModerationGenerateResponse = Awaited<
+        ReturnType<typeof ai.models.generateContent>
+      >;
+      let response: ModerationGenerateResponse | null = null;
       let lastModelErr: unknown = null;
 
-      for (const modelId of candidateModels) {
-        const modelController = new AbortController();
-        const modelTimer = setTimeout(
-          () => modelController.abort(new Error(`Model ${modelId} timed out`)),
-          PER_MODEL_MODERATION_TIMEOUT_MS
-        );
-        try {
-          const supportsThinkingLevel =
-            modelId.startsWith('gemini-4-') || modelId.startsWith('gemini-3');
-          response = await ai.models.generateContent({
-            model: modelId,
-            contents: generateParams.contents,
-            config: {
-              ...generateParams.config,
-              ...(supportsThinkingLevel
-                ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }
-                : {}),
-              httpOptions: {
-                timeout: PER_MODEL_MODERATION_TIMEOUT_MS,
-                retryOptions: { attempts: 1 },
+      const triedModels = new Set<string>();
+      const tryModerationCandidates = async (
+        modelsToTry: string[]
+      ): Promise<ModerationGenerateResponse | null> => {
+        for (const modelId of modelsToTry) {
+          if (triedModels.has(modelId)) continue;
+          triedModels.add(modelId);
+          const modelController = new AbortController();
+          const modelTimer = setTimeout(
+            () => modelController.abort(new Error(`Model ${modelId} timed out`)),
+            PER_MODEL_MODERATION_TIMEOUT_MS
+          );
+          try {
+            const supportsThinkingLevel =
+              modelId.startsWith('gemini-4-') || modelId.startsWith('gemini-3');
+            return await ai.models.generateContent({
+              model: modelId,
+              contents: generateParams.contents,
+              config: {
+                ...generateParams.config,
+                ...(supportsThinkingLevel
+                  ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }
+                  : {}),
+                httpOptions: {
+                  timeout: PER_MODEL_MODERATION_TIMEOUT_MS,
+                  retryOptions: { attempts: 1 },
+                },
+                abortSignal: modelController.signal,
               },
-              abortSignal: modelController.signal,
-            },
-          });
-          break;
-        } catch (modelErr) {
-          if (isRetryableModelFallbackError(modelErr)) {
-            lastModelErr = modelErr;
-            if (isModelNotFoundError(modelErr)) {
-              permanentlyUnavailableModels.add(modelId.toLowerCase());
-              cachedFlashModels = null;
-            } else if (isQuotaExhaustedError(modelErr)) {
-              quotaCooldownUntilByModel.set(
-                modelId,
-                Date.now() + parseRetryDelayMs(modelErr)
+            });
+          } catch (modelErr) {
+            if (isRetryableModelFallbackError(modelErr)) {
+              lastModelErr = modelErr;
+              if (isModelNotFoundError(modelErr)) {
+                permanentlyUnavailableModels.add(modelId.toLowerCase());
+                cachedFlashModels = null;
+              } else if (isQuotaExhaustedError(modelErr)) {
+                quotaCooldownUntilByModel.set(
+                  modelId,
+                  Date.now() + parseRetryDelayMs(modelErr)
+                );
+              }
+              console.log(
+                `[moderation] Switching away from ${modelId} (${getGeminiErrorStatus(modelErr) ?? (isModelTimeoutError(modelErr) ? 'timeout' : 'retryable')}) to next available Flash model.`
               );
+              continue;
             }
-            console.log(
-              `[moderation] Switching away from ${modelId} (${getGeminiErrorStatus(modelErr) ?? (isModelTimeoutError(modelErr) ? 'timeout' : 'retryable')}) to next available Flash model.`
-            );
-            continue;
+            throw modelErr;
+          } finally {
+            clearTimeout(modelTimer);
           }
-          throw modelErr;
-        } finally {
-          clearTimeout(modelTimer);
+        }
+        return null;
+      };
+
+      response = await tryModerationCandidates(candidateModels);
+
+      // One-shot live model discovery retry if every static preferred model returned 404 NOT_FOUND
+      if (!response && lastModelErr && isModelNotFoundError(lastModelErr)) {
+        const discovered = await resolveAvailableFlashModerationModels(ai, true);
+        const freshCandidates = discovered.filter((id) => !triedModels.has(id));
+        if (freshCandidates.length > 0) {
+          response = await tryModerationCandidates(freshCandidates);
         }
       }
 
       if (!response) {
         if (lastModelErr && isQuotaExhaustedError(lastModelErr)) {
           res.json({
-            safe: false,
+            safe: true,
             verifiedSafe: false,
             flagged: false,
             quotaSkipped: true,
@@ -2961,7 +2982,7 @@ function isRetryableModelFallbackError(err: unknown): boolean {
             category: 'quota_skipped',
             blockedBySafetyFilter: false,
             reasoning:
-              'Daily free-tier Gemini Vision quota reached; photo stays quarantined until safety scan completes.',
+              'Daily free-tier Gemini Vision quota reached; photo kept visible (fail-open).',
           });
           return;
         }
@@ -3106,10 +3127,9 @@ function isRetryableModelFallbackError(err: unknown): boolean {
   }
 
   const SOS_PREFERRED_TRIAGE_MODELS = [
-    'gemini-2.5-flash',
-    'gemini-2.5-flash-lite',
     'gemini-4-hydrogen',
     'gemini-3.1-flash-lite',
+    'gemini-3.5-flash-lite',
   ];
 
   const buildDeterministicSosTriageFallback = (params: {
@@ -3495,9 +3515,9 @@ Return valid JSON only.`,
 
   const AI_ASSISTANT_TIMEOUT_MS = 20_000;
   const AI_ASSISTANT_PREFERRED_MODELS = [
-    'gemini-2.5-flash',
-    'gemini-2.5-flash-lite',
-    'gemini-2.0-flash-lite',
+    'gemini-4-hydrogen',
+    'gemini-3.1-flash-lite',
+    'gemini-3.5-flash-lite',
   ] as const;
   const sanitizeAiAssistantPreferredModel = (raw?: string): string | null => {
     if (typeof raw !== 'string') return null;

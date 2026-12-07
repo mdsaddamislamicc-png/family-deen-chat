@@ -14,11 +14,11 @@ const MAX_TRANSLATE_LENGTH = 4_000;
 
 const ALLOWED_SCAN_MIMES = new Set(['image/jpeg', 'image/png', 'image/webp']);
 
-const DEFAULT_PRIMARY_MODEL = 'gemini-2.5-flash';
+const DEFAULT_PRIMARY_MODEL = 'gemini-4-hydrogen';
 
 const FALLBACK_CANDIDATE_MODELS = [
-  'gemini-2.5-flash-lite',
-  'gemini-2.0-flash-lite',
+  'gemini-3.1-flash-lite',
+  'gemini-3.5-flash-lite',
 ] as const;
 
 const QUOTA_LIMIT_HINGLISH_MESSAGE =
@@ -97,13 +97,14 @@ interface AiAssistantRequestBody {
   decodedQrTexts?: string[];
 }
 
-const MODERATION_EXPLICIT_CONFIDENCE_THRESHOLD = 0.82;
+const MODERATION_EXPLICIT_CONFIDENCE_THRESHOLD = 0.85;
 const MODERATION_PER_MODEL_TIMEOUT_MS = 10_000;
 const MODERATION_MAX_BASE64_BYTES = 4 * 1024 * 1024;
 const MODERATION_MAX_REMOTE_IMAGE_BYTES = 4 * 1024 * 1024;
 const MODERATION_VISION_MODELS = [
-  'gemini-2.5-flash',
-  'gemini-2.5-flash-lite',
+  'gemini-4-hydrogen',
+  'gemini-3.1-flash-lite',
+  'gemini-3.5-flash-lite',
 ] as const;
 
 const MODERATION_OCR_EXPLICIT_PATTERNS: Array<{
@@ -395,9 +396,9 @@ async function handleModerateImageAction(
 
   if (!data) {
     if (quotaHit) {
-      // Fail-closed: never report an unscanned photo as safe
+      // Fail-open: never lock or delete normal family photos when free-tier quota is reached
       return jsonResponse(req, 200, {
-        safe: false,
+        safe: true,
         verifiedSafe: false,
         flagged: false,
         quotaSkipped: true,
@@ -405,7 +406,7 @@ async function handleModerateImageAction(
         threshold: MODERATION_EXPLICIT_CONFIDENCE_THRESHOLD,
         category: 'quota_skipped',
         blockedBySafetyFilter: false,
-        reasoning: 'Gemini Vision quota temporarily reached. Scan pending.',
+        reasoning: 'Gemini Vision quota temporarily reached; photo kept visible (fail-open).',
       });
     }
     if (

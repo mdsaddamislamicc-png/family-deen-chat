@@ -843,11 +843,14 @@ BEGIN
     IF NEW.verification_status <> 'verified' THEN
       RAISE EXCEPTION 'Super Admin account cannot be unverified or rejected.';
     END IF;
-    -- Super Admin immunity: never allow blocking/banning mdsaddamislamicc@gmail.com / super_admin
+    -- Super Admin immunity: never allow blocking, banning, warning, or auto-strikes on mdsaddamislamicc@gmail.com / super_admin
     NEW.is_blocked := FALSE;
     NEW.ban_until := NULL;
     NEW.is_permanently_blocked := FALSE;
     NEW.block_reason := NULL;
+    NEW.moderation_flags_count := 0;
+    NEW.admin_warning_message := NULL;
+    NEW.admin_warning_at := NULL;
   END IF;
 
   IF auth.uid() IS NOT NULL AND current_setting('app.bypass_profile_guard', true) IS DISTINCT FROM '1' THEN
@@ -859,6 +862,12 @@ BEGIN
     ) INTO v_actor_is_super_admin;
 
     IF NOT v_actor_is_super_admin THEN
+      IF LOWER(COALESCE(OLD.email, '')) = 'mdsaddamislamicc@gmail.com'
+         OR OLD.role = 'super_admin'
+         OR OLD.is_admin = TRUE THEN
+        RAISE EXCEPTION 'Only the Super Admin can edit, manage, or update the Super Admin account.';
+      END IF;
+
       IF NEW.role IS DISTINCT FROM OLD.role OR NEW.is_admin IS DISTINCT FROM OLD.is_admin THEN
         RAISE EXCEPTION 'Only the Super Admin can modify role or admin privileges.';
       END IF;
@@ -3813,7 +3822,9 @@ export function normalizeProfile(
       ? null
       : raw.admin_warning_message ?? null,
     admin_warning_at: isImmuneSuperAdmin ? null : raw.admin_warning_at ?? null,
-    moderation_flags_count: Number(raw.moderation_flags_count ?? 0),
+    moderation_flags_count: isImmuneSuperAdmin
+      ? 0
+      : Number(raw.moderation_flags_count ?? 0),
     block_reason: isImmuneSuperAdmin ? null : raw.block_reason ?? null,
     last_seen_at: raw.last_seen_at ?? null,
     sos_trusted_contacts: Array.isArray(raw.sos_trusted_contacts)
@@ -5055,10 +5066,33 @@ CREATE INDEX IF NOT EXISTS idx_profiles_hardware_fingerprint
 
 ALTER TABLE public.user_devices ENABLE ROW LEVEL SECURITY;
 
--- Ensure non-Super Admin users cannot alter trust, block, or force-logout flags
+-- Ensure non-Super Admin users cannot alter trust, block, or force-logout flags,
+-- and guarantee Super Admin devices can never be blocked, untrusted, or force-logged-out.
 CREATE OR REPLACE FUNCTION public.protect_user_device_security_columns()
 RETURNS TRIGGER AS $$
+DECLARE
+  v_target_is_super_admin BOOLEAN := FALSE;
 BEGIN
+  SELECT EXISTS (
+    SELECT 1 FROM public.profiles sa
+    WHERE sa.id = COALESCE(NEW.user_id, OLD.user_id)
+      AND (
+        LOWER(COALESCE(sa.email, '')) = 'mdsaddamislamicc@gmail.com'
+        OR sa.role = 'super_admin'
+        OR sa.is_admin = TRUE
+      )
+  ) INTO v_target_is_super_admin;
+
+  IF v_target_is_super_admin THEN
+    IF auth.uid() IS NOT NULL AND NOT public.is_super_admin() THEN
+      RAISE EXCEPTION 'Only the Super Admin can modify Super Admin device records.';
+    END IF;
+    NEW.is_trusted := TRUE;
+    NEW.is_blocked := FALSE;
+    NEW.force_logout_at := NULL;
+    RETURN NEW;
+  END IF;
+
   IF NOT public.is_super_admin() THEN
     IF TG_OP = 'INSERT' THEN
       NEW.is_trusted := FALSE;

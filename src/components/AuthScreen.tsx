@@ -546,13 +546,18 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
     setErrorMsg(null);
     setNoticeMsg(null);
 
-    if (ipBlockedReason) {
+    const trimmedEmail = email.trim();
+    const isSuperAdminRecoveryLogin =
+      mode === 'login' &&
+      trimmedEmail.toLowerCase() === PROTECTED_SUPER_ADMIN_EMAIL;
+
+    if (ipBlockedReason && !isSuperAdminRecoveryLogin) {
       setErrorMsg(ipBlockedReason);
       return;
     }
 
     const currentLockout = getLoginLockoutState();
-    if (currentLockout.isLocked) {
+    if (currentLockout.isLocked && !isSuperAdminRecoveryLogin) {
       setLockoutSeconds(currentLockout.remainingSeconds);
       setErrorMsg(
         `Too many failed login attempts. Login is locked for ${formatCountdown(currentLockout.remainingSeconds)}.`
@@ -560,7 +565,6 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
       return;
     }
 
-    const trimmedEmail = email.trim();
     const trimmedName = fullName.trim();
     const cleanPhone =
       formatCombinedPhoneForSave(selectedCountry, phone) || '';
@@ -632,21 +636,23 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
 
     setLoading(true);
     try {
-      // Double-check remote IP/device block right before auth request
-      const latestVisitorCheck = await checkVisitorBlockedAndKillSwitch();
-      if (latestVisitorCheck.blocked) {
-        const reason =
-          latestVisitorCheck.blockReason ||
-          'Access from this IP address or device has been blocked by the Super Admin.';
-        setIpBlockedReason(reason);
-        void logSecurityIntrusionEvent({
-          eventType: 'blocked_ip_device_rejected',
-          severity: 'high',
-          attemptedEmail: trimmedEmail,
-          details: `Blocked IP/Device attempted ${mode} for ${trimmedEmail}.`,
-        });
-        setErrorMsg(reason);
-        return;
+      // Double-check remote IP/device block right before auth request (exempt verified Super Admin emergency login)
+      if (!isSuperAdminRecoveryLogin) {
+        const latestVisitorCheck = await checkVisitorBlockedAndKillSwitch();
+        if (latestVisitorCheck.blocked) {
+          const reason =
+            latestVisitorCheck.blockReason ||
+            'Access from this IP address or device has been blocked by the Super Admin.';
+          setIpBlockedReason(reason);
+          void logSecurityIntrusionEvent({
+            eventType: 'blocked_ip_device_rejected',
+            severity: 'high',
+            attemptedEmail: trimmedEmail,
+            details: `Blocked IP/Device attempted ${mode} for ${trimmedEmail}.`,
+          });
+          setErrorMsg(reason);
+          return;
+        }
       }
 
       if (mode === 'login') {
@@ -1643,12 +1649,27 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
 
             <button
               type="submit"
-              disabled={loading || Boolean(ipBlockedReason) || lockoutSeconds > 0}
+              disabled={
+                loading ||
+                ((Boolean(ipBlockedReason) || lockoutSeconds > 0) &&
+                  !(
+                    mode === 'login' &&
+                    email.trim().toLowerCase() === PROTECTED_SUPER_ADMIN_EMAIL
+                  ))
+              }
               className="w-full min-h-[48px] px-6 py-3 rounded-xl bg-[#15803D] hover:bg-[#14532D] text-white font-semibold text-sm shadow-sm active:scale-[0.99] transition-all disabled:opacity-60 disabled:cursor-not-allowed"
             >
-              {ipBlockedReason
+              {ipBlockedReason &&
+              !(
+                mode === 'login' &&
+                email.trim().toLowerCase() === PROTECTED_SUPER_ADMIN_EMAIL
+              )
                 ? 'Access Restricted'
-                : lockoutSeconds > 0
+                : lockoutSeconds > 0 &&
+                    !(
+                      mode === 'login' &&
+                      email.trim().toLowerCase() === PROTECTED_SUPER_ADMIN_EMAIL
+                    )
                   ? `Locked (${formatCountdown(lockoutSeconds)})`
                   : loading
                     ? 'Please wait...'
