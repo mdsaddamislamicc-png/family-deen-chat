@@ -127,15 +127,19 @@ import {
 } from '../lib/webrtcCall';
 import {
   DEFAULT_SAFE_FEEDBACK_NOTE,
+  DEFAULT_VIOLATION_TRAINING_NOTE,
   extractMessageIdFromEvidencePath,
   formatBanCooldownRemaining,
+  readConfirmedViolationLogsMap,
+  readFlaggedEvidenceThumbnail,
   readLocalModerationLogMeta,
   readReviewedSafeLogsMap,
+  resolveAdminModerationEvidenceUrl,
+  saveViolationTrainingNote,
 } from '../lib/imageModeration';
 import {
   BroadcastMediaInput,
   formatMemberRelationAndTitle,
-  getSignedModerationEvidenceUrl,
 } from '../lib/profileUtils';
 import {
   compressImageForUpload,
@@ -433,6 +437,18 @@ export const SuperAdminDashboardModal: React.FC<
   const [thumbnailUrls, setThumbnailUrls] = useState<
     Record<string, string | null>
   >({});
+  const [violationFeedbackDrafts, setViolationFeedbackDrafts] = useState<
+    Record<string, string>
+  >({});
+  const [confirmingViolationLogId, setConfirmingViolationLogId] = useState<
+    string | null
+  >(null);
+  const [confirmedViolationTick, setConfirmedViolationTick] = useState(0);
+  const [inspectedThumbLogIds, setInspectedThumbLogIds] = useState<
+    Record<string, boolean>
+  >({});
+  const [violationSavedNoticeByLogId, setViolationSavedNoticeByLogId] =
+    useState<Record<string, string>>({});
   const [savingDiagnosticsSetting, setSavingDiagnosticsSetting] =
     useState(false);
   const [diagnosticsSettingNotice, setDiagnosticsSettingNotice] = useState<
@@ -1579,32 +1595,59 @@ export const SuperAdminDashboardModal: React.FC<
     [moderationLogs, markingSafeLogId, isOpen]
   );
 
+  const confirmedViolationMap = useMemo(
+    () => readConfirmedViolationLogsMap(),
+    [moderationLogs, confirmingViolationLogId, confirmedViolationTick, isOpen]
+  );
+
   // Auto-load compact archived thumbnails for AI Vision flagged photo logs (Super Admin ONLY)
   useEffect(() => {
     if (!isOpen || !isSuperAdminMode || activeTab !== 'logs') return;
     let cancelled = false;
-    const logsWithEvidence = moderationLogs.filter(
-      (log) =>
-        (log.evidence_path || log.evidence_url) &&
-        !thumbnailFetchedIdsRef.current.has(log.id)
-    );
-    if (logsWithEvidence.length === 0) return;
+    const candidateLogs = moderationLogs.filter((log) => {
+      if (thumbnailFetchedIdsRef.current.has(log.id)) return false;
+      const isPhotoOrVisionLog = Boolean(
+        log.evidence_path ||
+          log.evidence_url ||
+          typeof log.confidence_score === 'number' ||
+          log.action_type === 'auto_deleted_strike' ||
+          log.action_type === 'auto_temp_ban_24h' ||
+          log.action_type === 'auto_temp_ban_7d' ||
+          log.action_type === 'auto_permanent_block' ||
+          log.action_type === 'bypassed_super_admin_test' ||
+          log.rule_triggered?.toLowerCase().includes('ai vision')
+      );
+      return isPhotoOrVisionLog;
+    });
+    if (candidateLogs.length === 0) return;
 
     void (async () => {
-      for (const log of logsWithEvidence.slice(0, 15)) {
+      for (const log of candidateLogs.slice(0, 20)) {
         if (cancelled) break;
         thumbnailFetchedIdsRef.current.add(log.id);
-        let resolved: string | null = null;
-        if (log.evidence_path) {
-          resolved = await getSignedModerationEvidenceUrl(
-            log.evidence_path
-          ).catch(() => null);
+        const linkedMsgId =
+          readLocalModerationLogMeta(log.id)?.messageId ||
+          extractMessageIdFromEvidencePath(log.evidence_path);
+        const instantThumb = readFlaggedEvidenceThumbnail(log.id, linkedMsgId);
+        if (instantThumb?.dataUrl && !cancelled) {
+          setThumbnailUrls((prev) =>
+            prev[log.id] ? prev : { ...prev, [log.id]: instantThumb.dataUrl ?? null }
+          );
         }
-        if (!resolved && log.evidence_url) {
-          resolved = log.evidence_url;
-        }
+        const resolved = await resolveAdminModerationEvidenceUrl({
+          id: log.id,
+          user_id: log.user_id,
+          created_by: log.created_by,
+          message_id: linkedMsgId,
+          evidence_path: log.evidence_path,
+          evidence_url: log.evidence_url,
+          created_at: log.created_at,
+        }).catch(() => instantThumb?.dataUrl ?? null);
         if (!cancelled) {
-          setThumbnailUrls((prev) => ({ ...prev, [log.id]: resolved }));
+          setThumbnailUrls((prev) => ({
+            ...prev,
+            [log.id]: resolved ?? instantThumb?.dataUrl ?? null,
+          }));
         }
       }
     })();
@@ -1612,7 +1655,7 @@ export const SuperAdminDashboardModal: React.FC<
     return () => {
       cancelled = true;
     };
-  }, [isOpen, authorized, activeTab, moderationLogs]);
+  }, [isOpen, authorized, isSuperAdminMode, activeTab, moderationLogs]);
 
   const helperAdminCount = useMemo(
     () =>
@@ -2428,17 +2471,31 @@ export const SuperAdminDashboardModal: React.FC<
 
     setLoadingEvidenceId(log.id);
     try {
-      let resolvedUrl: string | null = null;
-      if (log.evidence_path) {
-        resolvedUrl = await getSignedModerationEvidenceUrl(log.evidence_path);
-      }
-      if (!resolvedUrl && log.evidence_url) {
-        resolvedUrl = log.evidence_url;
-      }
+      const linkedMsgId =
+        readLocalModerationLogMeta(log.id)?.messageId ||
+        extractMessageIdFromEvidencePath(log.evidence_path);
+      const resolvedUrl =
+        (await resolveAdminModerationEvidenceUrl({
+          id: log.id,
+          user_id: log.user_id,
+          created_by: log.created_by,
+          message_id: linkedMsgId,
+          evidence_path: log.evidence_path,
+          evidence_url: log.evidence_url,
+          created_at: log.created_at,
+        }).catch(() => null)) ??
+        thumbnailUrls[log.id] ??
+        readFlaggedEvidenceThumbnail(log.id, linkedMsgId)?.dataUrl ??
+        null;
       setRevealedEvidence((prev) => ({
         ...prev,
         [log.id]: resolvedUrl,
       }));
+      if (resolvedUrl) {
+        setThumbnailUrls((prev) =>
+          prev[log.id] ? prev : { ...prev, [log.id]: resolvedUrl }
+        );
+      }
     } finally {
       setLoadingEvidenceId(null);
     }
@@ -4120,8 +4177,24 @@ export const SuperAdminDashboardModal: React.FC<
                       typeof log.confidence_score === 'number'
                         ? Math.round(log.confidence_score * 100)
                         : null;
+                    const logMetaForEvidence = readLocalModerationLogMeta(log.id);
+                    const linkedEvidenceMsgId =
+                      logMetaForEvidence?.messageId ||
+                      extractMessageIdFromEvidencePath(log.evidence_path);
+                    const localEvidenceThumb = readFlaggedEvidenceThumbnail(
+                      log.id,
+                      linkedEvidenceMsgId
+                    );
+                    const previewThumbUrl =
+                      revealedEvidence[log.id] ??
+                      thumbnailUrls[log.id] ??
+                      localEvidenceThumb?.dataUrl ??
+                      null;
                     const hasEvidence = Boolean(
-                      log.evidence_path || log.evidence_url
+                      log.evidence_path ||
+                        log.evidence_url ||
+                        previewThumbUrl ||
+                        localEvidenceThumb?.evidencePath
                     );
                     const evidenceRevealedUrl = revealedEvidence[log.id];
                     const isEvidenceOpen = evidenceRevealedUrl !== undefined;
@@ -4267,7 +4340,7 @@ export const SuperAdminDashboardModal: React.FC<
                                     <Eye className="w-3.5 h-3.5" />
                                     {loadingEvidenceId === log.id
                                       ? 'Loading Secure Copy...'
-                                      : 'View Flagged Photo (Tap to Reveal)'}
+                                      : 'Tap to Inspect'}
                                   </>
                                 )}
                               </button>
@@ -4288,12 +4361,24 @@ export const SuperAdminDashboardModal: React.FC<
                                 </p>
                               )
                             ) : (
-                              <div className="relative h-24 rounded-lg bg-gray-900/10 border border-dashed border-red-200 flex items-center justify-center overflow-hidden">
-                                <span className="text-[11px] font-medium text-[#4A6355] backdrop-blur-xl px-3 py-1 rounded-md bg-white/80 border border-[#E2EBE4]">
-                                  Blurred by default for safety · Tap button
-                                  above to reveal
+                              <button
+                                type="button"
+                                disabled={loadingEvidenceId === log.id}
+                                onClick={() => handleToggleEvidence(log)}
+                                className="relative w-full h-24 rounded-lg bg-gray-900/10 border border-dashed border-red-200 flex items-center justify-center overflow-hidden text-left disabled:opacity-60"
+                              >
+                                {previewThumbUrl && (
+                                  <img
+                                    src={previewThumbUrl}
+                                    alt="Blurred flagged photo preview"
+                                    className="absolute inset-0 w-full h-full object-cover blur-xl scale-110 opacity-75 pointer-events-none"
+                                  />
+                                )}
+                                <span className="relative z-10 text-[11px] font-medium text-[#0F2419] backdrop-blur-md px-3 py-1 rounded-md bg-white/85 border border-[#E2EBE4] inline-flex items-center gap-1.5">
+                                  <Eye className="w-3.5 h-3.5 text-[#14532D]" />
+                                  Blurred by default · Tap to Inspect
                                 </span>
-                              </div>
+                              </button>
                             )}
                           </div>
                         )}
@@ -4317,16 +4402,38 @@ export const SuperAdminDashboardModal: React.FC<
                             const isReviewedSafe = Boolean(
                               log.reviewed_safe || reviewedSafeMap[log.id]
                             );
+                            const rawAdminFeedback =
+                              typeof log.admin_feedback === 'string'
+                                ? log.admin_feedback.trim()
+                                : '';
+                            const dbViolationNote =
+                              !isReviewedSafe &&
+                              rawAdminFeedback.startsWith('[VIOLATION_RULE] ')
+                                ? rawAdminFeedback
+                                    .slice('[VIOLATION_RULE] '.length)
+                                    .trim()
+                                : null;
+                            const confirmedViolationNote =
+                              confirmedViolationMap[log.id] || dbViolationNote;
                             const savedNote =
-                              log.admin_feedback || reviewedSafeMap[log.id];
-                            const thumbUrl =
-                              revealedEvidence[log.id] ??
-                              thumbnailUrls[log.id] ??
-                              null;
+                              reviewedSafeMap[log.id] ||
+                              (rawAdminFeedback.startsWith('[VIOLATION_RULE] ')
+                                ? ''
+                                : rawAdminFeedback);
+                            const thumbUrl = previewThumbUrl;
+                            const isThumbInspected = Boolean(
+                              inspectedThumbLogIds[log.id] || isEvidenceOpen
+                            );
                             const noteDraft =
                               safeFeedbackDrafts[log.id] ??
                               DEFAULT_SAFE_FEEDBACK_NOTE;
+                            const violationDraft =
+                              violationFeedbackDrafts[log.id] ?? '';
                             const isBusySafe = markingSafeLogId === log.id;
+                            const isBusyViolation =
+                              confirmingViolationLogId === log.id;
+                            const violationSavedNotice =
+                              violationSavedNoticeByLogId[log.id];
 
                             return isReviewedSafe ? (
                               <div className="rounded-xl border border-[#15803D]/30 bg-[#F2F6F3] p-3 flex items-center gap-3">
@@ -4351,62 +4458,196 @@ export const SuperAdminDashboardModal: React.FC<
                                 </div>
                               </div>
                             ) : (
-                              <div className="rounded-xl border border-[#15803D]/25 bg-white p-3 space-y-2.5">
-                                <div className="flex items-start gap-3">
-                                  {thumbUrl ? (
-                                    <img
-                                      src={thumbUrl}
-                                      alt="Archived flagged photo preview"
-                                      className="w-16 h-16 rounded-xl object-cover border border-[#E2EBE4] shrink-0 bg-[#FAFBF9]"
-                                    />
-                                  ) : (
-                                    <div className="w-16 h-16 rounded-xl border border-dashed border-[#D4E2D7] bg-[#FAFBF9] flex items-center justify-center shrink-0 text-[10px] text-[#4A6355] text-center px-1">
-                                      {hasEvidence ? 'Preview' : 'No copy'}
+                              <div className="space-y-2.5">
+                                <div className="rounded-xl border border-[#15803D]/25 bg-white p-3 space-y-2.5">
+                                  <div className="flex items-start gap-3">
+                                    {thumbUrl ? (
+                                      <div className="w-20 shrink-0 space-y-1">
+                                        <button
+                                          type="button"
+                                          onClick={() =>
+                                            setInspectedThumbLogIds((prev) => ({
+                                              ...prev,
+                                              [log.id]: !isThumbInspected,
+                                            }))
+                                          }
+                                          aria-label={
+                                            isThumbInspected
+                                              ? 'Hide flagged photo thumbnail'
+                                              : 'Tap to inspect blurred flagged photo thumbnail'
+                                          }
+                                          className="relative w-20 h-20 rounded-xl overflow-hidden border border-red-200 bg-black/5 block focus:outline-none focus:ring-2 focus:ring-[#15803D]"
+                                        >
+                                          <img
+                                            src={thumbUrl}
+                                            alt="Archived flagged photo preview"
+                                            className={`w-full h-full object-cover transition-all duration-200 ${
+                                              isThumbInspected
+                                                ? ''
+                                                : 'blur-md scale-110 brightness-90'
+                                            }`}
+                                          />
+                                          {!isThumbInspected && (
+                                            <span className="absolute inset-0 flex flex-col items-center justify-center gap-0.5 bg-black/30 text-white text-[9px] font-semibold leading-tight px-1 text-center">
+                                              <Eye className="w-3.5 h-3.5" />
+                                              Tap to Inspect
+                                            </span>
+                                          )}
+                                        </button>
+                                        {isThumbInspected && (
+                                          <button
+                                            type="button"
+                                            onClick={() =>
+                                              setInspectedThumbLogIds(
+                                                (prev) => ({
+                                                  ...prev,
+                                                  [log.id]: false,
+                                                })
+                                              )
+                                            }
+                                            className="w-full py-0.5 rounded-md border border-[#E2EBE4] bg-[#FAFBF9] text-[10px] font-medium text-[#4A6355] hover:text-[#0F2419] inline-flex items-center justify-center gap-1"
+                                          >
+                                            <EyeOff className="w-3 h-3" />
+                                            Hide
+                                          </button>
+                                        )}
+                                      </div>
+                                    ) : (
+                                      <div className="w-16 h-16 rounded-xl border border-dashed border-[#D4E2D7] bg-[#FAFBF9] flex items-center justify-center shrink-0 text-[10px] text-[#4A6355] text-center px-1">
+                                        {hasEvidence ? 'Preview' : 'No copy'}
+                                      </div>
+                                    )}
+                                    <div className="min-w-0 flex-1 space-y-1.5">
+                                      <p className="text-xs font-semibold text-[#0F2419]">
+                                        False Positive? Mark Safe &amp; Train
+                                        Family AI
+                                      </p>
+                                      <input
+                                        type="text"
+                                        value={noteDraft}
+                                        onChange={(e) =>
+                                          setSafeFeedbackDrafts((prev) => ({
+                                            ...prev,
+                                            [log.id]: e.target.value,
+                                          }))
+                                        }
+                                        placeholder={DEFAULT_SAFE_FEEDBACK_NOTE}
+                                        aria-label="Super Admin feedback note for safe photo"
+                                        className="w-full min-h-[38px] px-3 rounded-lg border border-[#E2EBE4] bg-[#FAFBF9] text-xs text-[#0F2419] focus:outline-none focus:border-[#15803D]"
+                                      />
                                     </div>
-                                  )}
-                                  <div className="min-w-0 flex-1 space-y-1.5">
-                                    <p className="text-xs font-semibold text-[#0F2419]">
-                                      False Positive? Mark Safe &amp; Train
-                                      Family AI
-                                    </p>
-                                    <input
-                                      type="text"
-                                      value={noteDraft}
-                                      onChange={(e) =>
-                                        setSafeFeedbackDrafts((prev) => ({
-                                          ...prev,
-                                          [log.id]: e.target.value,
-                                        }))
-                                      }
-                                      placeholder={DEFAULT_SAFE_FEEDBACK_NOTE}
-                                      aria-label="Super Admin feedback note for safe photo"
-                                      className="w-full min-h-[38px] px-3 rounded-lg border border-[#E2EBE4] bg-[#FAFBF9] text-xs text-[#0F2419] focus:outline-none focus:border-[#15803D]"
-                                    />
+                                  </div>
+                                  <div className="flex flex-wrap items-center justify-between gap-2">
+                                    <span className="text-[11px] text-[#4A6355]">
+                                      Decrements strike, lifts cooldown/ban &amp;
+                                      restores photo to chat.
+                                    </span>
+                                    <button
+                                      type="button"
+                                      disabled={isBusySafe}
+                                      onClick={async () => {
+                                        setMarkingSafeLogId(log.id);
+                                        try {
+                                          await onMarkLogSafe(log, noteDraft);
+                                        } finally {
+                                          setMarkingSafeLogId(null);
+                                        }
+                                      }}
+                                      className="min-h-[38px] px-3.5 py-1.5 rounded-lg bg-[#15803D] hover:bg-[#14532D] text-white text-xs font-semibold inline-flex items-center gap-1.5 disabled:opacity-60"
+                                    >
+                                      <ShieldCheck className="w-3.5 h-3.5 shrink-0" />
+                                      {isBusySafe
+                                        ? 'Restoring & Removing Strike...'
+                                        : 'Mark as Safe & Remove Strike'}
+                                    </button>
                                   </div>
                                 </div>
-                                <div className="flex flex-wrap items-center justify-between gap-2">
-                                  <span className="text-[11px] text-[#4A6355]">
-                                    Decrements strike, lifts cooldown/ban &amp;
-                                    restores photo to chat.
-                                  </span>
-                                  <button
-                                    type="button"
-                                    disabled={isBusySafe}
-                                    onClick={async () => {
-                                      setMarkingSafeLogId(log.id);
-                                      try {
-                                        await onMarkLogSafe(log, noteDraft);
-                                      } finally {
-                                        setMarkingSafeLogId(null);
-                                      }
-                                    }}
-                                    className="min-h-[38px] px-3.5 py-1.5 rounded-lg bg-[#15803D] hover:bg-[#14532D] text-white text-xs font-semibold inline-flex items-center gap-1.5 disabled:opacity-60"
-                                  >
-                                    <ShieldCheck className="w-3.5 h-3.5 shrink-0" />
-                                    {isBusySafe
-                                      ? 'Restoring & Removing Strike...'
-                                      : 'Mark as Safe & Remove Strike'}
-                                  </button>
+
+                                {/* Super Admin Custom Violation Training Note */}
+                                <div className="rounded-xl border border-red-200 bg-red-50/40 p-3 space-y-2">
+                                  <div className="flex flex-wrap items-center justify-between gap-2">
+                                    <p className="text-xs font-semibold text-red-900 inline-flex items-center gap-1.5">
+                                      <ShieldAlert className="w-3.5 h-3.5 text-red-600 shrink-0" />
+                                      Confirm Violation &amp; Train AI Memory
+                                    </p>
+                                    {confirmedViolationNote && (
+                                      <span className="text-[10px] font-semibold text-red-800 bg-white border border-red-200 px-2 py-0.5 rounded-md inline-flex items-center gap-1">
+                                        <Check className="w-3 h-3 text-red-600" />
+                                        Trained Rule Active
+                                      </span>
+                                    )}
+                                  </div>
+                                  {confirmedViolationNote && (
+                                    <p className="text-[11px] text-red-800 break-words">
+                                      Saved Rule: &ldquo;
+                                      {confirmedViolationNote}&rdquo;
+                                    </p>
+                                  )}
+                                  <input
+                                    type="text"
+                                    value={violationDraft}
+                                    onChange={(e) =>
+                                      setViolationFeedbackDrafts((prev) => ({
+                                        ...prev,
+                                        [log.id]: e.target.value,
+                                      }))
+                                    }
+                                    placeholder="e.g., sexually explicit content / adult website"
+                                    aria-label="Custom violation training note for AI moderation"
+                                    className="w-full min-h-[38px] px-3 rounded-lg border border-red-200 bg-white text-xs text-[#0F2419] focus:outline-none focus:border-red-500"
+                                  />
+                                  <div className="flex flex-wrap items-center justify-between gap-2">
+                                    <span className="text-[11px] text-red-800/80">
+                                      {violationSavedNotice ||
+                                        'Keeps strike active and adds this rule to future AI scans.'}
+                                    </span>
+                                    <button
+                                      type="button"
+                                      disabled={isBusyViolation}
+                                      onClick={async () => {
+                                        setConfirmingViolationLogId(log.id);
+                                        try {
+                                          const noteToSave =
+                                            violationDraft.trim() ||
+                                            DEFAULT_VIOLATION_TRAINING_NOTE;
+                                          const res =
+                                            await saveViolationTrainingNote({
+                                              note: noteToSave,
+                                              logId: log.id,
+                                              messageId: linkedEvidenceMsgId,
+                                              evidencePath:
+                                                log.evidence_path ??
+                                                localEvidenceThumb?.evidencePath ??
+                                                null,
+                                              targetUserId: log.user_id,
+                                              actorUserId:
+                                                currentUser?.id ?? null,
+                                            });
+                                          setConfirmedViolationTick(
+                                            (t) => t + 1
+                                          );
+                                          setViolationFeedbackDrafts((prev) => ({
+                                            ...prev,
+                                            [log.id]: '',
+                                          }));
+                                          setViolationSavedNoticeByLogId(
+                                            (prev) => ({
+                                              ...prev,
+                                              [log.id]: `Saved to AI prompt memory (${res.totalRules} active rule${res.totalRules === 1 ? '' : 's'}).`,
+                                            })
+                                          );
+                                        } finally {
+                                          setConfirmingViolationLogId(null);
+                                        }
+                                      }}
+                                      className="min-h-[38px] px-3.5 py-1.5 rounded-lg bg-red-700 hover:bg-red-800 text-white text-xs font-semibold inline-flex items-center gap-1.5 disabled:opacity-60"
+                                    >
+                                      <ShieldAlert className="w-3.5 h-3.5 shrink-0" />
+                                      {isBusyViolation
+                                        ? 'Saving AI Rule...'
+                                        : 'Confirm Violation & Train AI'}
+                                    </button>
+                                  </div>
                                 </div>
                               </div>
                             );

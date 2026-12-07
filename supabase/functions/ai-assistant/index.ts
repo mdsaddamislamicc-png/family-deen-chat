@@ -94,11 +94,13 @@ interface AiAssistantRequestBody {
   mimeType?: string;
   imageMimeType?: string;
   allowContextNotes?: string[];
+  violationContextNotes?: string[];
+  disallowContextNotes?: string[];
   decodedQrTexts?: string[];
 }
 
 const MODERATION_EXPLICIT_CONFIDENCE_THRESHOLD = 0.85;
-const MODERATION_PER_MODEL_TIMEOUT_MS = 10_000;
+const MODERATION_PER_MODEL_TIMEOUT_MS = 12_000;
 const MODERATION_MAX_BASE64_BYTES = 4 * 1024 * 1024;
 const MODERATION_MAX_REMOTE_IMAGE_BYTES = 4 * 1024 * 1024;
 const MODERATION_VISION_MODELS = [
@@ -227,12 +229,39 @@ async function resolveModerationInlineImage(
     throw new Error('Unsupported imageUrl path.');
   }
 
-  const imgResp = await fetch(parsed.toString(), {
-    redirect: 'error',
-    signal: AbortSignal.timeout(6_000),
-  });
-  if (!imgResp.ok) {
-    throw new Error(`Unable to fetch stored image (HTTP ${imgResp.status}).`);
+  const remoteFetchRetryableStatuses = new Set([404, 429, 500, 502, 503, 504]);
+  let imgResp: Response | null = null;
+  let lastFetchError: string | null = null;
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    try {
+      const resp = await fetch(parsed.toString(), {
+        redirect: 'error',
+        signal: AbortSignal.timeout(7_000),
+      });
+      if (resp.ok) {
+        imgResp = resp;
+        break;
+      }
+      lastFetchError = `Unable to fetch stored image (HTTP ${resp.status}).`;
+      if (attempt === 0 && remoteFetchRetryableStatuses.has(resp.status)) {
+        await new Promise((r) => setTimeout(r, 450));
+        continue;
+      }
+      throw new Error(lastFetchError);
+    } catch (err) {
+      lastFetchError =
+        err instanceof Error
+          ? err.message
+          : 'Unable to fetch stored image due to network error.';
+      if (attempt === 0) {
+        await new Promise((r) => setTimeout(r, 450));
+        continue;
+      }
+      throw new Error(lastFetchError);
+    }
+  }
+  if (!imgResp) {
+    throw new Error(lastFetchError || 'Unable to fetch stored image.');
   }
   const respMime = (imgResp.headers.get('content-type') || safeMime)
     .split(';')[0]
@@ -264,12 +293,42 @@ async function handleModerateImageAction(
   geminiApiKey: string
 ): Promise<Response> {
   const inlineImage = await resolveModerationInlineImage(body, supabaseUrl);
+  const sanitizePromptNote = (raw: string): string =>
+    raw
+      .replace(/[\u0000-\u001F\u007F\r\n\t]+/g, ' ')
+      .replace(/\s+/g, ' ')
+      .replace(/["`]/g, "'")
+      .trim()
+      .slice(0, 160);
+
   const allowNotes = Array.isArray(body.allowContextNotes)
     ? body.allowContextNotes
         .filter((n): n is string => typeof n === 'string' && Boolean(n.trim()))
-        .map((n) => n.trim().slice(0, 160))
+        .map(sanitizePromptNote)
+        .filter(Boolean)
         .slice(0, 10)
     : [];
+
+  const rawViolationNotes = [
+    ...(Array.isArray(body.violationContextNotes)
+      ? body.violationContextNotes
+      : []),
+    ...(Array.isArray(body.disallowContextNotes)
+      ? body.disallowContextNotes
+      : []),
+  ];
+  const seenViolationNotes = new Set<string>();
+  const violationNotes: string[] = [];
+  for (const raw of rawViolationNotes) {
+    if (typeof raw !== 'string') continue;
+    const clean = sanitizePromptNote(raw);
+    if (!clean) continue;
+    const dedupKey = clean.toLowerCase();
+    if (seenViolationNotes.has(dedupKey)) continue;
+    seenViolationNotes.add(dedupKey);
+    violationNotes.push(clean);
+    if (violationNotes.length >= 12) break;
+  }
 
   const calibrationSection =
     allowNotes.length > 0
@@ -278,79 +337,99 @@ async function handleModerateImageAction(
           .join('\n')}`
       : '';
 
+  const violationSection =
+    violationNotes.length > 0
+      ? `\n\nSUPER ADMIN CONFIRMED VIOLATION RULES (EXTRA STRICT — FLAG WITH confidence >= 0.88 IF CLEARLY PRESENT; STILL RESPECT SAFE-LIST FOR NORMAL CLOTHED FAMILY PHOTOS):\n${violationNotes
+          .map((note, idx) => `${idx + 1}. "${note}"`)
+          .join('\n')}`
+      : '';
+
   const promptText =
-    `Analyze this private family chat photo or screenshot using BOTH Vision and OCR. Extract any visible URLs, website names, browser headers, logos, and text into extractedText. Normal everyday photos of clothed women, girls, children, selfies, and family gatherings are ALWAYS safe (safe: true, isExplicitViolation: false). Flag ONLY genuine nudity, pornography, erotica, adult/NSFW website screenshots, explicit video thumbnails, or vulgar/explicit sexual text/titles.${calibrationSection} Return JSON.`;
+    `Analyze this private family chat photo or screenshot using BOTH Vision and OCR. Extract any visible URLs, website names, browser headers, logos, and text into extractedText. Normal everyday photos of clothed women, girls, children, selfies, and family gatherings are ALWAYS safe (safe: true, isExplicitViolation: false). Flag ONLY genuine nudity, pornography, erotica, adult/NSFW website screenshots, explicit video thumbnails, or vulgar/explicit sexual text/titles.${calibrationSection}${violationSection} Return JSON.`;
 
   let lastStatus = 500;
   let lastError = 'No Gemini Vision model responded.';
   let quotaHit = false;
+  let sawNotFound = false;
   let usedModel: string | null = null;
   let data: GeminiModerationRestResponse | null = null;
+  const triedModels = new Set<string>();
 
-  for (const modelId of MODERATION_VISION_MODELS) {
-    const payload = {
-      systemInstruction: {
-        parts: [{ text: MODERATION_VISION_SYSTEM_INSTRUCTION }],
-      },
-      contents: [
-        {
-          role: 'user',
-          parts: [
-            {
-              inlineData: {
-                mimeType: inlineImage.mimeType,
-                data: inlineImage.data,
-              },
+  const payload = {
+    systemInstruction: {
+      parts: [{ text: MODERATION_VISION_SYSTEM_INSTRUCTION }],
+    },
+    contents: [
+      {
+        role: 'user',
+        parts: [
+          {
+            inlineData: {
+              mimeType: inlineImage.mimeType,
+              data: inlineImage.data,
             },
-            { text: promptText },
-          ],
-        },
-      ],
-      safetySettings: [
-        {
-          category: 'HARM_CATEGORY_SEXUALLY_EXPLICIT',
-          threshold: 'BLOCK_MEDIUM_AND_ABOVE',
-        },
-        {
-          category: 'HARM_CATEGORY_HATE_SPEECH',
-          threshold: 'BLOCK_ONLY_HIGH',
-        },
-        {
-          category: 'HARM_CATEGORY_HARASSMENT',
-          threshold: 'BLOCK_ONLY_HIGH',
-        },
-        {
-          category: 'HARM_CATEGORY_DANGEROUS_CONTENT',
-          threshold: 'BLOCK_ONLY_HIGH',
-        },
-      ],
-      generationConfig: {
-        responseMimeType: 'application/json',
-        responseSchema: {
-          type: 'OBJECT',
-          properties: {
-            safe: { type: 'BOOLEAN' },
-            isExplicitViolation: { type: 'BOOLEAN' },
-            confidence: { type: 'NUMBER' },
-            category: { type: 'STRING' },
-            extractedText: { type: 'STRING' },
-            reasoning: { type: 'STRING' },
           },
-          required: [
-            'safe',
-            'isExplicitViolation',
-            'confidence',
-            'category',
-            'extractedText',
-            'reasoning',
-          ],
-        },
+          { text: promptText },
+        ],
       },
-    };
+    ],
+    safetySettings: [
+      {
+        category: 'HARM_CATEGORY_SEXUALLY_EXPLICIT',
+        threshold: 'BLOCK_MEDIUM_AND_ABOVE',
+      },
+      {
+        category: 'HARM_CATEGORY_HATE_SPEECH',
+        threshold: 'BLOCK_ONLY_HIGH',
+      },
+      {
+        category: 'HARM_CATEGORY_HARASSMENT',
+        threshold: 'BLOCK_ONLY_HIGH',
+      },
+      {
+        category: 'HARM_CATEGORY_DANGEROUS_CONTENT',
+        threshold: 'BLOCK_ONLY_HIGH',
+      },
+    ],
+    generationConfig: {
+      responseMimeType: 'application/json',
+      responseSchema: {
+        type: 'OBJECT',
+        properties: {
+          safe: { type: 'BOOLEAN' },
+          isExplicitViolation: { type: 'BOOLEAN' },
+          confidence: { type: 'NUMBER' },
+          category: { type: 'STRING' },
+          extractedText: { type: 'STRING' },
+          reasoning: { type: 'STRING' },
+        },
+        required: [
+          'safe',
+          'isExplicitViolation',
+          'confidence',
+          'category',
+          'extractedText',
+          'reasoning',
+        ],
+      },
+    },
+  };
+
+  const tryVisionModel = async (
+    modelId: string
+  ): Promise<
+    | { outcome: 'success'; data: GeminiModerationRestResponse; modelId: string }
+    | { outcome: 'continue' | 'stop' }
+  > => {
+    const normalizedId = modelId.trim();
+    if (!normalizedId || triedModels.has(normalizedId)) {
+      return { outcome: 'continue' };
+    }
+    triedModels.add(normalizedId);
 
     try {
       const resp = await fetch(
-        `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(modelId)}:generateContent`,
+        `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(normalizedId)}:generateContent`,
         {
           method: 'POST',
           headers: {
@@ -367,30 +446,61 @@ async function handleModerateImageAction(
         .json()
         .catch(() => null)) as GeminiModerationRestResponse | null;
       if (resp.ok && parsed) {
-        data = parsed;
-        usedModel = modelId;
-        break;
+        return { outcome: 'success', data: parsed, modelId: normalizedId };
       }
 
       lastStatus = resp.status;
       lastError = parsed?.error?.message || `Gemini HTTP ${resp.status}`;
       if (resp.status === 429) {
         quotaHit = true;
-        continue;
+        return { outcome: 'continue' };
       }
-      if (
-        resp.status === 404 ||
-        resp.status === 503 ||
-        resp.status === 500 ||
-        resp.status === 400
-      ) {
-        continue;
+      if (resp.status === 404) {
+        sawNotFound = true;
+        return { outcome: 'continue' };
       }
-      break;
+      if (resp.status === 503 || resp.status === 500 || resp.status === 400) {
+        return { outcome: 'continue' };
+      }
+      return { outcome: 'stop' };
     } catch (err) {
       lastError =
         err instanceof Error ? err.message : 'Gemini request timed out.';
-      continue;
+      return { outcome: 'continue' };
+    }
+  };
+
+  for (const modelId of MODERATION_VISION_MODELS) {
+    const attempt = await tryVisionModel(modelId);
+    if (attempt.outcome === 'success') {
+      data = attempt.data;
+      usedModel = attempt.modelId;
+      break;
+    }
+    if (attempt.outcome === 'stop') break;
+  }
+
+  if (!data && sawNotFound) {
+    const discovered = await discoverActiveGenerateContentModels(
+      geminiApiKey,
+      false
+    ).catch(() => [] as string[]);
+    const extraCandidates = discovered
+      .filter(
+        (id) =>
+          !triedModels.has(id) &&
+          /(?:flash|hydrogen)/i.test(id) &&
+          !/(?:tts|audio|image-generation|embedding|veo|lyria)/i.test(id)
+      )
+      .slice(0, 2);
+    for (const modelId of extraCandidates) {
+      const attempt = await tryVisionModel(modelId);
+      if (attempt.outcome === 'success') {
+        data = attempt.data;
+        usedModel = attempt.modelId;
+        break;
+      }
+      if (attempt.outcome === 'stop') break;
     }
   }
 
@@ -402,6 +512,7 @@ async function handleModerateImageAction(
         verifiedSafe: false,
         flagged: false,
         quotaSkipped: true,
+        retryable: true,
         confidence: 0,
         threshold: MODERATION_EXPLICIT_CONFIDENCE_THRESHOLD,
         category: 'quota_skipped',
@@ -429,9 +540,10 @@ async function handleModerateImageAction(
       req,
       lastStatus >= 400 && lastStatus < 600 ? lastStatus : 502,
       {
-        safe: false,
+        safe: true,
         verifiedSafe: false,
         flagged: false,
+        retryable: true,
         error: lastError,
       }
     );
