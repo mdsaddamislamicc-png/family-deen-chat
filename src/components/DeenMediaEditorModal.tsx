@@ -29,6 +29,7 @@ export interface EditedMediaSendItem {
   caption: string;
   isViewOnce: boolean;
   mediaKind: 'image' | 'video';
+  isWatermarked?: boolean;
 }
 
 interface DeenMediaEditorModalProps {
@@ -36,6 +37,7 @@ interface DeenMediaEditorModalProps {
   initialFiles: File[];
   initialCaption?: string;
   allowVideo?: boolean;
+  senderName?: string;
   onBlockedVideo?: () => void;
   onClose: () => void;
   onSend: (items: EditedMediaSendItem[]) => Promise<void> | void;
@@ -277,12 +279,277 @@ function pickSupportedVideoMimeType(): string {
   return '';
 }
 
+const WATERMARK_MONTHS = [
+  'Jan',
+  'Feb',
+  'Mar',
+  'Apr',
+  'May',
+  'Jun',
+  'Jul',
+  'Aug',
+  'Sep',
+  'Oct',
+  'Nov',
+  'Dec',
+] as const;
+
+function formatVideoWatermarkTimestamp(date: Date): string {
+  const safe = Number.isFinite(date.getTime()) ? date : new Date();
+  const dd = String(safe.getDate()).padStart(2, '0');
+  const mmm = WATERMARK_MONTHS[safe.getMonth()] || 'Jan';
+  const yyyy = safe.getFullYear();
+  const hh = String(safe.getHours()).padStart(2, '0');
+  const mm = String(safe.getMinutes()).padStart(2, '0');
+  return `${dd} ${mmm} ${yyyy} ${hh}:${mm}`;
+}
+
+function sanitizeWatermarkSenderName(raw?: string | null): string {
+  const cleaned = (raw || '').replace(/\s+/g, ' ').trim();
+  if (!cleaned) return 'Family Member';
+  if (cleaned.length <= 26) return cleaned;
+  return `${cleaned.slice(0, 25).trimEnd()}…`;
+}
+
+function drawWatermarkRoundedRect(
+  ctx: CanvasRenderingContext2D,
+  x: number,
+  y: number,
+  w: number,
+  h: number,
+  r: number
+): void {
+  const radius = Math.max(0, Math.min(r, w / 2, h / 2));
+  ctx.beginPath();
+  ctx.moveTo(x + radius, y);
+  ctx.lineTo(x + w - radius, y);
+  ctx.quadraticCurveTo(x + w, y, x + w, y + radius);
+  ctx.lineTo(x + w, y + h - radius);
+  ctx.quadraticCurveTo(x + w, y + h, x + w - radius, y + h);
+  ctx.lineTo(x + radius, y + h);
+  ctx.quadraticCurveTo(x, y + h, x, y + h - radius);
+  ctx.lineTo(x, y + radius);
+  ctx.quadraticCurveTo(x, y, x + radius, y);
+  ctx.closePath();
+}
+
+function drawWatermarkShieldIcon(
+  ctx: CanvasRenderingContext2D,
+  x: number,
+  y: number,
+  size: number
+): void {
+  const cx = x + size * 0.5;
+  const top = y + size * 0.06;
+  const shoulderY = y + size * 0.24;
+  const midY = y + size * 0.58;
+  const bottom = y + size * 0.94;
+  const left = x + size * 0.12;
+  const right = x + size * 0.88;
+
+  ctx.save();
+  ctx.beginPath();
+  ctx.moveTo(cx, top);
+  ctx.lineTo(right, shoulderY);
+  ctx.quadraticCurveTo(right, midY, cx, bottom);
+  ctx.quadraticCurveTo(left, midY, left, shoulderY);
+  ctx.closePath();
+  ctx.fillStyle = 'rgba(230, 198, 117, 0.30)';
+  ctx.fill();
+  ctx.lineWidth = Math.max(1.1, size * 0.095);
+  ctx.strokeStyle = 'rgba(230, 198, 117, 0.94)';
+  ctx.lineJoin = 'round';
+  ctx.stroke();
+
+  // Inner verification check mark
+  ctx.beginPath();
+  ctx.moveTo(x + size * 0.33, y + size * 0.50);
+  ctx.lineTo(x + size * 0.46, y + size * 0.64);
+  ctx.lineTo(x + size * 0.69, y + size * 0.38);
+  ctx.lineWidth = Math.max(1.05, size * 0.095);
+  ctx.strokeStyle = 'rgba(255, 255, 255, 0.94)';
+  ctx.lineCap = 'round';
+  ctx.lineJoin = 'round';
+  ctx.stroke();
+  ctx.restore();
+}
+
+interface BurnedVideoWatermarkSprite {
+  canvas: HTMLCanvasElement;
+  x: number;
+  y: number;
+}
+
+/**
+ * Pre-renders a crisp, semi-transparent, tamper-evident 2-line corner pill onto an
+ * offscreen canvas once per video export so every frame can be stamped cleanly with
+ * zero per-frame text layout cost:
+ *   Line 1: 🛡️ Family Deen Chat (crisp vector shield icon + title)
+ *   Line 2: Sent by: <Sender Name> • <DD MMM YYYY HH:mm>
+ */
+function buildBurnedVideoWatermarkSprite(
+  outW: number,
+  outH: number,
+  senderName?: string,
+  timestampDate: Date = new Date()
+): BurnedVideoWatermarkSprite | null {
+  const safeSender = sanitizeWatermarkSenderName(senderName);
+  const stampLabel = formatVideoWatermarkTimestamp(timestampDate);
+  const line1Text = 'Family Deen Chat';
+  const buildLine2 = (name: string) => `Sent by: ${name} • ${stampLabel}`;
+
+  const minDim = Math.max(160, Math.min(outW, outH));
+  const margin = Math.max(8, Math.min(20, Math.round(minDim * 0.025)));
+  const isPortrait = outW < outH;
+  const maxPillW = Math.max(
+    130,
+    Math.min(outW - margin * 2, Math.round(outW * (isPortrait ? 0.78 : 0.52)))
+  );
+
+  const measureCanvas = document.createElement('canvas');
+  const mCtx = measureCanvas.getContext('2d');
+  if (!mCtx) return null;
+
+  const fontStack =
+    'system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif';
+
+  const computeLayout = (titlePx: number, displaySender: string) => {
+    const tSize = Math.max(8.5, titlePx);
+    const sSize = Math.max(7.2, Number((tSize * 0.78).toFixed(2)));
+    const iconSize = Math.max(9.5, Math.round(tSize * 1.08));
+    const iconGap = Math.max(4, Math.round(tSize * 0.36));
+    const lineGap = Math.max(2, Math.round(tSize * 0.24));
+    const padX = Math.max(7, Math.round(tSize * 0.72));
+    const padY = Math.max(5, Math.round(tSize * 0.46));
+
+    const line2Text = buildLine2(displaySender);
+    mCtx.font = `700 ${tSize}px ${fontStack}`;
+    const line1W = iconSize + iconGap + mCtx.measureText(line1Text).width;
+    mCtx.font = `500 ${sSize}px ${fontStack}`;
+    const line2W = mCtx.measureText(line2Text).width;
+
+    const contentW = Math.max(line1W, line2W);
+    const pillW = Math.ceil(contentW + padX * 2);
+    const line1H = Math.ceil(Math.max(iconSize, tSize * 1.12));
+    const line2H = Math.ceil(sSize * 1.18);
+    const pillH = Math.ceil(padY * 2 + line1H + lineGap + line2H);
+
+    return {
+      tSize,
+      sSize,
+      iconSize,
+      iconGap,
+      lineGap,
+      padX,
+      padY,
+      line1H,
+      line2H,
+      line2Text,
+      pillW,
+      pillH,
+    };
+  };
+
+  let activeSender = safeSender;
+  const initialTitlePx = clamp(Math.round(minDim * 0.026), 10, 16);
+  let layout = computeLayout(initialTitlePx, activeSender);
+
+  if (layout.pillW > maxPillW && layout.pillW > 0) {
+    const ratio = maxPillW / layout.pillW;
+    layout = computeLayout(Math.max(8.5, layout.tSize * ratio), activeSender);
+  }
+
+  // If still wider than maxPillW at minimum readable font size, gently shorten sender name
+  // while keeping the full DD MMM YYYY HH:mm timestamp intact.
+  let trimGuard = 0;
+  while (layout.pillW > maxPillW && activeSender.length > 6 && trimGuard < 24) {
+    trimGuard += 1;
+    const base = activeSender.replace(/…$/, '');
+    activeSender = `${base.slice(0, Math.max(4, base.length - 2)).trimEnd()}…`;
+    layout = computeLayout(layout.tSize, activeSender);
+  }
+
+  const shadowPad = 4;
+  const sprite = document.createElement('canvas');
+  sprite.width = layout.pillW + shadowPad * 2;
+  sprite.height = layout.pillH + shadowPad * 2;
+  const sCtx = sprite.getContext('2d');
+  if (!sCtx) return null;
+
+  const pillX = shadowPad;
+  const pillY = shadowPad;
+  const radius = Math.min(12, Math.round(layout.pillH * 0.3));
+
+  // Subtle drop shadow + dark translucent pill background
+  sCtx.save();
+  sCtx.shadowColor = 'rgba(0, 0, 0, 0.36)';
+  sCtx.shadowBlur = 4;
+  sCtx.shadowOffsetX = 0;
+  sCtx.shadowOffsetY = 1;
+  drawWatermarkRoundedRect(sCtx, pillX, pillY, layout.pillW, layout.pillH, radius);
+  sCtx.fillStyle = 'rgba(8, 22, 16, 0.56)';
+  sCtx.fill();
+  sCtx.restore();
+
+  // Crisp subtle hairline border so pill stays legible against dark footage too
+  sCtx.save();
+  drawWatermarkRoundedRect(
+    sCtx,
+    pillX + 0.5,
+    pillY + 0.5,
+    layout.pillW - 1,
+    layout.pillH - 1,
+    Math.max(1, radius - 0.5)
+  );
+  sCtx.lineWidth = 1;
+  sCtx.strokeStyle = 'rgba(255, 255, 255, 0.22)';
+  sCtx.stroke();
+  sCtx.restore();
+
+  // Line 1: Vector Shield Icon + "Family Deen Chat"
+  const line1CenterY = pillY + layout.padY + layout.line1H / 2;
+  const iconX = pillX + layout.padX;
+  const iconY = line1CenterY - layout.iconSize / 2;
+  drawWatermarkShieldIcon(sCtx, iconX, iconY, layout.iconSize);
+
+  sCtx.save();
+  sCtx.textAlign = 'left';
+  sCtx.textBaseline = 'middle';
+  sCtx.shadowColor = 'rgba(0, 0, 0, 0.45)';
+  sCtx.shadowBlur = 2;
+  sCtx.shadowOffsetY = 0.5;
+  sCtx.font = `700 ${layout.tSize}px ${fontStack}`;
+  sCtx.fillStyle = 'rgba(255, 255, 255, 0.92)';
+  sCtx.fillText(
+    line1Text,
+    iconX + layout.iconSize + layout.iconGap,
+    line1CenterY + 0.4
+  );
+
+  // Line 2: "Sent by: <Sender Name> • <DD MMM YYYY HH:mm>"
+  const line2CenterY =
+    pillY + layout.padY + layout.line1H + layout.lineGap + layout.line2H / 2;
+  sCtx.font = `500 ${layout.sSize}px ${fontStack}`;
+  sCtx.fillStyle = 'rgba(255, 255, 255, 0.80)';
+  sCtx.fillText(layout.line2Text, pillX + layout.padX, line2CenterY + 0.3);
+  sCtx.restore();
+
+  // Place cleanly in the top-left corner so it avoids center faces, chat bubble
+  // bottom-left duration badge (🎥 0:10), bottom-right timestamp/ticks, & seek bar.
+  return {
+    canvas: sprite,
+    x: margin - shadowPad,
+    y: margin - shadowPad,
+  };
+}
+
 async function exportVideoSegment720p(
   item: MediaDraftItem,
-  onProgress?: (pct: number) => void
+  onProgress?: (pct: number) => void,
+  options?: { senderName?: string; timestampDate?: Date }
 ): Promise<File> {
   if (typeof MediaRecorder === 'undefined') {
-    throw new Error('Video trimming is not supported on this browser.');
+    throw new Error('Video trimming & watermarking is not supported on this browser.');
   }
 
   const video = document.createElement('video');
@@ -389,7 +656,24 @@ async function exportVideoSegment720p(
     if (!ctx) {
       throw new Error('Canvas 2D context is unavailable for video trimming.');
     }
+
+    const watermarkSprite = buildBurnedVideoWatermarkSprite(
+      outW,
+      outH,
+      options?.senderName,
+      options?.timestampDate || new Date()
+    );
+    const stampWatermark = () => {
+      if (!watermarkSprite) return;
+      ctx.drawImage(
+        watermarkSprite.canvas,
+        watermarkSprite.x,
+        watermarkSprite.y
+      );
+    };
+
     ctx.drawImage(video, 0, 0, outW, outH);
+    stampWatermark();
 
     combinedStream = new MediaStream();
     canvasStream = canvas.captureStream(24);
@@ -476,7 +760,10 @@ async function exportVideoSegment720p(
 
     const drawTick = () => {
       if (finalized) return;
-      ctx.drawImage(video, 0, 0, outW, outH);
+      if (video.readyState >= 2) {
+        ctx.drawImage(video, 0, 0, outW, outH);
+        stampWatermark();
+      }
       const elapsed = clamp(video.currentTime - start, 0, clipDuration);
       onProgress?.(Math.min(99, Math.round((elapsed / clipDuration) * 100)));
       if (video.currentTime >= end - 0.03 || video.ended) {
@@ -1061,6 +1348,7 @@ export const DeenMediaEditorModal: React.FC<DeenMediaEditorModalProps> = ({
   initialFiles,
   initialCaption = '',
   allowVideo = false,
+  senderName,
   onBlockedVideo,
   onClose,
   onSend,
@@ -1798,11 +2086,20 @@ export const DeenMediaEditorModal: React.FC<DeenMediaEditorModalProps> = ({
     videoLabelPrefix?: string
   ): Promise<File> => {
     if (item.mediaKind === 'video') {
-      return exportVideoSegment720p(item, (pct) => {
-        setTrimStatusText(
-          `${videoLabelPrefix || 'Trimming video'} · ${pct}%`
-        );
-      });
+      // Always encode through canvas so the permanent corner watermark is burned into
+      // every frame — even when a short 8s–30s clip is sent directly without trimming.
+      return exportVideoSegment720p(
+        item,
+        (pct) => {
+          setTrimStatusText(
+            `${videoLabelPrefix || 'Watermarking video'} · ${pct}%`
+          );
+        },
+        {
+          senderName,
+          timestampDate: new Date(),
+        }
+      );
     }
     // Preserve exact original photo file when no editor changes were made
     if (!hasCustomImageEdits(item.edits)) {
@@ -1864,10 +2161,19 @@ export const DeenMediaEditorModal: React.FC<DeenMediaEditorModalProps> = ({
         let labelPrefix: string | undefined;
         if (item.mediaKind === 'video') {
           videoIdx += 1;
+          const isUntrimmedShortClip =
+            item.videoDuration > 0 &&
+            item.videoDuration <= MAX_VIDEO_TRIM_SECONDS + 0.15 &&
+            item.trimStart <= 0.15 &&
+            item.trimEnd >= item.videoDuration - 0.15;
           labelPrefix =
             totalVideos > 1
-              ? `Trimming clip ${videoIdx}/${totalVideos} (720p)`
-              : 'Trimming & compressing clip (720p)';
+              ? isUntrimmedShortClip
+                ? `Watermarking clip ${videoIdx}/${totalVideos} (720p)`
+                : `Trimming & watermarking ${videoIdx}/${totalVideos} (720p)`
+              : isUntrimmedShortClip
+                ? 'Applying permanent watermark (720p)'
+                : 'Trimming & watermarking clip (720p)';
           setTrimStatusText(labelPrefix);
         }
         const finalFile = await exportItemToFile(item, labelPrefix);
@@ -1876,6 +2182,7 @@ export const DeenMediaEditorModal: React.FC<DeenMediaEditorModalProps> = ({
           caption: item.caption.trim(),
           isViewOnce: item.isViewOnce,
           mediaKind: item.mediaKind,
+          isWatermarked: item.mediaKind === 'video' ? true : undefined,
         });
       }
       setTrimStatusText('Sending...');
@@ -2270,6 +2577,19 @@ export const DeenMediaEditorModal: React.FC<DeenMediaEditorModalProps> = ({
                 }}
                 className="max-h-[34vh] w-full rounded-xl bg-black object-contain"
               />
+              {/* Live preview of the permanent burned-in top-left corner watermark */}
+              <div
+                aria-hidden="true"
+                className="pointer-events-none select-none absolute top-2 left-2 max-w-[78%] rounded-lg bg-[#081610]/60 border border-white/22 px-2 py-1 shadow-sm backdrop-blur-[1px]"
+              >
+                <p className="text-[10px] font-bold text-white/92 leading-tight truncate">
+                  🛡️ Family Deen Chat
+                </p>
+                <p className="text-[8.5px] font-medium text-white/80 leading-tight truncate">
+                  Sent by: {sanitizeWatermarkSenderName(senderName)} •{' '}
+                  {formatVideoWatermarkTimestamp(new Date())}
+                </p>
+              </div>
             </div>
 
             {/* Strict 30-Second Max Video Trimmer (8s–30s Range Selector) */}

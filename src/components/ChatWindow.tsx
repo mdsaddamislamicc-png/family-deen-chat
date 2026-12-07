@@ -7343,6 +7343,7 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
         initialFiles={editorMediaFiles}
         initialCaption={draft}
         allowVideo={canUploadVideo}
+        senderName={currentUser.full_name || currentUser.email || 'Family Member'}
         onBlockedVideo={() =>
           notifyUser('Video upload is disabled by Super Admin to save storage')
         }
