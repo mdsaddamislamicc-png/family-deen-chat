@@ -1,6 +1,11 @@
 import { Capacitor } from '@capacitor/core';
 import { Preferences } from '@capacitor/preferences';
 import { ChatMessage } from './supabase';
+import {
+  isNativePdfDownloadAvailable,
+  saveFileToPublicStorage,
+} from './capacitorBridge';
+import { publishSavedDownloadBanner } from './unifiedDownload';
 
 export const AUTO_CACHE_MEDIA_PREFIX = 'fdc_auto_cache_media_';
 export const AUTO_DOWNLOAD_NETWORK_PREFIX = 'fdc_auto_download_net_';
@@ -1200,7 +1205,39 @@ export async function fetchMediaBlobResumable(
 }
 
 interface DynamicFilesystemPlugin {
+  writeFile?: (options: {
+    path: string;
+    data: string;
+    directory?: string;
+    recursive?: boolean;
+  }) => Promise<{ uri?: string }>;
+  getUri?: (options: {
+    path: string;
+    directory?: string;
+  }) => Promise<{ uri?: string }>;
   deleteFile?: (options: { path: string; directory?: string }) => Promise<void>;
+}
+
+interface DynamicScreenSecurityPlugin {
+  saveMediaToDownloads?: (options: {
+    base64Data: string;
+    fileName: string;
+    mimeType: string;
+  }) => Promise<{ saved?: boolean; location?: string }>;
+}
+
+interface DynamicSharePlugin {
+  share?: (options: {
+    title?: string;
+    text?: string;
+    url?: string;
+    files?: string[];
+    dialogTitle?: string;
+  }) => Promise<unknown>;
+}
+
+interface DynamicMediaScannerPlugin {
+  scanFile?: (options: { path: string; mimeType?: string }) => Promise<unknown>;
 }
 
 interface DynamicPdfDownloadPlugin {
@@ -1311,3 +1348,818 @@ export async function deleteMessageDeviceMedia(
     attemptedNativeDelete,
   };
 }
+
+function normalizePureBase64Payload(raw: string): string {
+  if (!raw) return '';
+  const commaIdx = raw.indexOf(',');
+  const afterHeader =
+    commaIdx >= 0 && raw.slice(0, commaIdx).toLowerCase().includes('base64')
+      ? raw.slice(commaIdx + 1)
+      : commaIdx >= 0 && raw.startsWith('data:')
+        ? raw.slice(commaIdx + 1)
+        : raw;
+  // Strip any whitespace/line breaks and normalize URL-safe base64 characters
+  let cleaned = afterHeader
+    .replace(/\s+/g, '')
+    .replace(/-/g, '+')
+    .replace(/_/g, '/');
+  if (!cleaned) return '';
+  // Validate standard base64 alphabet before padding
+  if (!/^[A-Za-z0-9+/]*={0,2}$/.test(cleaned)) {
+    return '';
+  }
+  const mod = cleaned.length % 4;
+  if (mod === 1) return '';
+  if (mod === 2) cleaned += '==';
+  else if (mod === 3) cleaned += '=';
+  return cleaned;
+}
+
+function arrayBufferToPureBase64(buffer: ArrayBuffer): string {
+  const bytes = new Uint8Array(buffer);
+  if (bytes.byteLength === 0) return '';
+  // Chunk size must be a multiple of 3 so intermediate btoa() calls never add '=' padding
+  const chunkSize = 32766;
+  const parts: string[] = [];
+  for (let offset = 0; offset < bytes.byteLength; offset += chunkSize) {
+    const end = Math.min(offset + chunkSize, bytes.byteLength);
+    let binary = '';
+    for (let i = offset; i < end; i += 1) {
+      binary += String.fromCharCode(bytes[i]);
+    }
+    parts.push(btoa(binary));
+  }
+  return parts.join('');
+}
+
+/**
+ * Converts any media Blob into a clean, pure RFC-4648 base64 string (WITHOUT the
+ * `data:...;base64,` prefix or whitespace) using `FileReader.readAsDataURL(blob)`
+ * with an automatic chunked `ArrayBuffer` fallback so native Android plugins never
+ * reject the payload with "Invalid base64 file payload.".
+ */
+export async function blobToPureBase64(blob: Blob): Promise<string> {
+  if (!(blob instanceof Blob) || blob.size <= 0) {
+    throw new Error('Media file is empty or unavailable.');
+  }
+
+  try {
+    const dataUrl = await new Promise<string>((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => {
+        if (typeof reader.result === 'string' && reader.result.length > 0) {
+          resolve(reader.result);
+        } else {
+          reject(new Error('Empty FileReader result'));
+        }
+      };
+      reader.onerror = () =>
+        reject(reader.error || new Error('FileReader failed to read blob'));
+      reader.readAsDataURL(blob);
+    });
+    const pure = normalizePureBase64Payload(dataUrl);
+    if (pure.length > 0) {
+      return pure;
+    }
+  } catch {
+    // Fall through to ArrayBuffer chunked base64 encoder
+  }
+
+  const buffer = await blob.arrayBuffer();
+  const fallbackBase64 = arrayBufferToPureBase64(buffer);
+  if (!fallbackBase64) {
+    throw new Error('Could not encode media file for saving.');
+  }
+  return fallbackBase64;
+}
+
+function sanitizeDownloadFileName(rawName: string, fallback: string): string {
+  const trimmed = (rawName || '').trim() || fallback;
+  const cleaned = trimmed
+    .replace(/[\\/:*?"<>|\r\n]+/g, '_')
+    .replace(/\s+/g, '_')
+    .replace(/_+/g, '_')
+    .replace(/^_+|_+$/g, '');
+  return cleaned || fallback;
+}
+
+export interface SaveMediaBlobToDeviceOptions {
+  blob: Blob;
+  fileName: string;
+  mimeType?: string;
+  category: 'photo' | 'video' | 'audio' | 'pdf' | 'document';
+  showBanner?: boolean;
+}
+
+export interface SaveMediaBlobToDeviceResult {
+  ok: boolean;
+  cancelled?: boolean;
+  mode: 'native' | 'web' | 'share';
+  fileName: string;
+  folderLabel: string;
+  cacheFileName?: string;
+  nativePath?: string;
+  savedToPublic: boolean;
+  canOpen: boolean;
+  error?: string;
+}
+
+function triggerWebBlobDownload(blob: Blob, fileName: string): void {
+  const objectUrl = URL.createObjectURL(blob);
+  const anchor = document.createElement('a');
+  anchor.href = objectUrl;
+  anchor.download = fileName;
+  anchor.rel = 'noopener';
+  anchor.style.display = 'none';
+  document.body.appendChild(anchor);
+  anchor.click();
+  window.setTimeout(() => {
+    try {
+      URL.revokeObjectURL(objectUrl);
+    } catch {
+      // ignore
+    }
+    anchor.remove();
+  }, 2000);
+}
+
+/**
+ * Reliable manual download helper for photos, videos, voice notes & PDFs.
+ * Always passes PURE base64 (stripped of `data:...;base64,`) to native Android
+ * storage plugins (`PdfDownload` MediaStore -> Capacitor `Filesystem.writeFile`
+ * into Downloads/Documents + MediaScanner -> `ScreenSecurity` -> Share-Save sheet),
+ * with standard `<a download>` on Web browsers.
+ */
+export async function saveMediaBlobToDeviceDownloads(
+  options: SaveMediaBlobToDeviceOptions
+): Promise<SaveMediaBlobToDeviceResult> {
+  const { blob, category, showBanner = true } = options;
+  const defaultExt =
+    category === 'photo'
+      ? 'jpg'
+      : category === 'video'
+        ? 'mp4'
+        : category === 'pdf'
+          ? 'pdf'
+          : category === 'audio'
+            ? 'm4a'
+            : 'bin';
+  const defaultMime =
+    category === 'photo'
+      ? 'image/jpeg'
+      : category === 'video'
+        ? 'video/mp4'
+        : category === 'pdf'
+          ? 'application/pdf'
+          : category === 'audio'
+            ? 'audio/webm'
+            : 'application/octet-stream';
+
+  const safeName = sanitizeDownloadFileName(
+    options.fileName,
+    `FamilyDeenChat_${category}_${Date.now()}.${defaultExt}`
+  );
+  // Strip ";codecs=..." suffix because Android MediaStore rejects parameterized MIME types
+  const resolvedMime =
+    (options.mimeType || blob.type || '')
+      .split(';')[0]
+      .trim()
+      .toLowerCase() || defaultMime;
+
+  if (!(blob instanceof Blob) || blob.size <= 0) {
+    return {
+      ok: false,
+      mode: Capacitor.isNativePlatform() ? 'native' : 'web',
+      fileName: safeName,
+      folderLabel: 'Downloads',
+      savedToPublic: false,
+      canOpen: false,
+      error: 'Media file is empty or unavailable.',
+    };
+  }
+
+  if (typeof window !== 'undefined' && Capacitor.isNativePlatform()) {
+    let pureBase64: string;
+    try {
+      pureBase64 = await blobToPureBase64(blob);
+    } catch (err) {
+      return {
+        ok: false,
+        mode: 'native',
+        fileName: safeName,
+        folderLabel: 'Downloads/FamilyDeenChat',
+        savedToPublic: false,
+        canOpen: false,
+        error:
+          err instanceof Error
+            ? err.message
+            : 'Could not prepare media file for download.',
+      };
+    }
+
+    let lastError: string | undefined;
+
+    // 1. Primary native MediaStore saver (`PdfDownload.saveFileToPublicStorage`)
+    // Receives PURE base64 (never a `data:...;base64,` URL) so Android Base64.decode succeeds.
+    if (isNativePdfDownloadAvailable()) {
+      try {
+        const res = await saveFileToPublicStorage(pureBase64, safeName, {
+          mimeType: resolvedMime,
+          category,
+          showToast: false,
+        });
+        if (res.ok) {
+          const finalName = res.fileName || safeName;
+          const savedToPublic = res.savedToPublic !== false;
+          const folderLabel =
+            res.folderLabel ||
+            (savedToPublic
+              ? category === 'photo'
+                ? 'Pictures/FamilyDeenChat'
+                : 'Downloads/FamilyDeenChat'
+              : 'App Storage');
+          if (showBanner) {
+            publishSavedDownloadBanner({
+              fileName: finalName,
+              category: res.category || category,
+              mimeType: res.mimeType || resolvedMime,
+              mode: 'native',
+              savedToPublic,
+              folderLabel,
+              sizeBytes: res.bytesWritten || blob.size,
+              cacheFileName: res.cacheFileName,
+              canOpen: Boolean(res.canOpen && res.cacheFileName),
+            });
+          }
+          return {
+            ok: true,
+            mode: 'native',
+            fileName: finalName,
+            folderLabel,
+            cacheFileName: res.cacheFileName,
+            nativePath: res.location,
+            savedToPublic,
+            canOpen: Boolean(res.canOpen && res.cacheFileName),
+          };
+        }
+        lastError = res.error;
+      } catch (err) {
+        lastError =
+          err instanceof Error ? err.message : 'Native MediaStore save failed.';
+      }
+    }
+
+    const capWindow = window as unknown as {
+      Capacitor?: {
+        Plugins?: {
+          Filesystem?: DynamicFilesystemPlugin;
+          ScreenSecurity?: DynamicScreenSecurityPlugin;
+          Share?: DynamicSharePlugin;
+          MediaScanner?: DynamicMediaScannerPlugin;
+        };
+      };
+    };
+    const fsPlugin = capWindow.Capacitor?.Plugins?.Filesystem;
+    const screenSecPlugin = capWindow.Capacitor?.Plugins?.ScreenSecurity;
+    const sharePlugin = capWindow.Capacitor?.Plugins?.Share;
+    const mediaScanner = capWindow.Capacitor?.Plugins?.MediaScanner;
+
+    // 2. Capacitor Filesystem.writeFile -> Downloads / Documents / ExternalStorage / Data
+    if (fsPlugin?.writeFile) {
+      const targets: Array<{
+        directory: string;
+        path: string;
+        folderLabel: string;
+        isPublic: boolean;
+      }> = [
+        {
+          directory: 'DOWNLOADS',
+          path: `FamilyDeenChat/${safeName}`,
+          folderLabel: 'Downloads/FamilyDeenChat',
+          isPublic: true,
+        },
+        {
+          directory: 'EXTERNAL_STORAGE',
+          path: `Download/FamilyDeenChat/${safeName}`,
+          folderLabel: 'Downloads/FamilyDeenChat',
+          isPublic: true,
+        },
+        {
+          directory: 'DOCUMENTS',
+          path: `FamilyDeenChat/${safeName}`,
+          folderLabel: 'Documents/FamilyDeenChat',
+          isPublic: true,
+        },
+        {
+          directory: 'DATA',
+          path: `FamilyDeenChat/${safeName}`,
+          folderLabel: 'App Storage/FamilyDeenChat',
+          isPublic: false,
+        },
+      ];
+
+      for (const target of targets) {
+        try {
+          const writeRes = await fsPlugin.writeFile({
+            path: target.path,
+            data: pureBase64,
+            directory: target.directory,
+            recursive: true,
+          });
+          if (mediaScanner?.scanFile && writeRes?.uri) {
+            void mediaScanner
+              .scanFile({ path: writeRes.uri, mimeType: resolvedMime })
+              .catch(() => undefined);
+          }
+          if (showBanner) {
+            publishSavedDownloadBanner({
+              fileName: safeName,
+              category,
+              mimeType: resolvedMime,
+              mode: 'native',
+              savedToPublic: target.isPublic,
+              folderLabel: target.folderLabel,
+              sizeBytes: blob.size,
+              canOpen: false,
+            });
+          }
+          return {
+            ok: true,
+            mode: 'native',
+            fileName: safeName,
+            folderLabel: target.folderLabel,
+            nativePath: target.path,
+            savedToPublic: target.isPublic,
+            canOpen: false,
+          };
+        } catch (err) {
+          lastError =
+            err instanceof Error ? err.message : 'Filesystem write failed.';
+        }
+      }
+    }
+
+    // 3. ScreenSecurity.saveMediaToDownloads fallback with PURE base64
+    if (screenSecPlugin?.saveMediaToDownloads) {
+      try {
+        const res = await screenSecPlugin.saveMediaToDownloads({
+          base64Data: pureBase64,
+          fileName: safeName,
+          mimeType: resolvedMime,
+        });
+        if (res?.saved) {
+          const folderLabel =
+            category === 'photo'
+              ? 'Pictures/FamilyDeenChat'
+              : 'Downloads/FamilyDeenChat';
+          if (showBanner) {
+            publishSavedDownloadBanner({
+              fileName: safeName,
+              category,
+              mimeType: resolvedMime,
+              mode: 'native',
+              savedToPublic: true,
+              folderLabel,
+              sizeBytes: blob.size,
+              canOpen: false,
+            });
+          }
+          return {
+            ok: true,
+            mode: 'native',
+            fileName: safeName,
+            folderLabel,
+            nativePath: res.location,
+            savedToPublic: true,
+            canOpen: false,
+          };
+        }
+      } catch (err) {
+        lastError =
+          err instanceof Error ? err.message : 'Native download helper failed.';
+      }
+    }
+
+    // 4. Native Share-Save fallback (Capacitor Cache + Share plugin or Web Share API)
+    if (fsPlugin?.writeFile && sharePlugin?.share) {
+      try {
+        const cachePath = `share_tmp/${safeName}`;
+        const written = await fsPlugin.writeFile({
+          path: cachePath,
+          data: pureBase64,
+          directory: 'CACHE',
+          recursive: true,
+        });
+        const uri =
+          written?.uri ||
+          (fsPlugin.getUri
+            ? (await fsPlugin.getUri({ path: cachePath, directory: 'CACHE' }))
+                ?.uri
+            : undefined);
+        if (uri) {
+          await sharePlugin.share({
+            title: safeName,
+            url: uri,
+            files: [uri],
+            dialogTitle: `Save ${safeName}`,
+          });
+          return {
+            ok: true,
+            mode: 'share',
+            fileName: safeName,
+            folderLabel: 'Downloads',
+            nativePath: cachePath,
+            savedToPublic: true,
+            canOpen: false,
+          };
+        }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : '';
+        if (/cancel/i.test(msg)) {
+          return {
+            ok: false,
+            cancelled: true,
+            mode: 'share',
+            fileName: safeName,
+            folderLabel: 'Downloads',
+            savedToPublic: false,
+            canOpen: false,
+            error: 'Download cancelled.',
+          };
+        }
+      }
+    }
+
+    if (
+      typeof navigator !== 'undefined' &&
+      typeof navigator.share === 'function' &&
+      typeof navigator.canShare === 'function' &&
+      typeof File !== 'undefined'
+    ) {
+      try {
+        const file = new File([blob], safeName, { type: resolvedMime });
+        if (navigator.canShare({ files: [file] })) {
+          await navigator.share({ files: [file], title: safeName });
+          return {
+            ok: true,
+            mode: 'share',
+            fileName: safeName,
+            folderLabel: 'Downloads',
+            savedToPublic: true,
+            canOpen: false,
+          };
+        }
+      } catch (err) {
+        if (err instanceof DOMException && err.name === 'AbortError') {
+          return {
+            ok: false,
+            cancelled: true,
+            mode: 'share',
+            fileName: safeName,
+            folderLabel: 'Downloads',
+            savedToPublic: false,
+            canOpen: false,
+            error: 'Download cancelled.',
+          };
+        }
+      }
+    }
+
+    return {
+      ok: false,
+      mode: 'native',
+      fileName: safeName,
+      folderLabel: 'Downloads/FamilyDeenChat',
+      savedToPublic: false,
+      canOpen: false,
+      error: lastError || 'Could not save file to phone storage.',
+    };
+  }
+
+  // Web / Desktop browser download
+  triggerWebBlobDownload(blob, safeName);
+  if (showBanner) {
+    publishSavedDownloadBanner({
+      fileName: safeName,
+      category,
+      mimeType: resolvedMime,
+      mode: 'web',
+      savedToPublic: true,
+      folderLabel: 'Downloads',
+      sizeBytes: blob.size,
+      blob,
+    });
+  }
+  return {
+    ok: true,
+    mode: 'web',
+    fileName: safeName,
+    folderLabel: 'Downloads',
+    savedToPublic: true,
+    canOpen: true,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Lightweight in-memory video first-frame poster cache (prevents Android WebView
+// black-and-white default play-icon box on chat bubble <video> players).
+// ---------------------------------------------------------------------------
+const MAX_VIDEO_POSTER_CACHE = 60;
+const videoPosterMemoryCache = new Map<string, string>();
+const videoPosterInFlight = new Map<string, Promise<string | null>>();
+const videoDurationMemoryCache = new Map<string, number>();
+
+export function getCachedVideoPoster(cacheId: string): string | null {
+  if (!cacheId) return null;
+  return videoPosterMemoryCache.get(cacheId) || null;
+}
+
+export function getCachedVideoDuration(cacheId: string): number | null {
+  if (!cacheId) return null;
+  const val = videoDurationMemoryCache.get(cacheId);
+  return typeof val === 'number' && Number.isFinite(val) && val > 0 ? val : null;
+}
+
+export function setCachedVideoDuration(cacheId: string, seconds: number): void {
+  if (!cacheId || !Number.isFinite(seconds) || seconds <= 0) return;
+  if (videoDurationMemoryCache.has(cacheId)) {
+    videoDurationMemoryCache.delete(cacheId);
+  }
+  videoDurationMemoryCache.set(cacheId, seconds);
+  while (videoDurationMemoryCache.size > MAX_VIDEO_POSTER_CACHE * 2) {
+    const oldestKey = videoDurationMemoryCache.keys().next().value;
+    if (!oldestKey) break;
+    videoDurationMemoryCache.delete(oldestKey);
+  }
+}
+
+export function formatCompactVideoDuration(
+  seconds?: number | null
+): string | null {
+  if (typeof seconds !== 'number' || !Number.isFinite(seconds) || seconds <= 0) {
+    return null;
+  }
+  const rounded = Math.max(1, Math.round(seconds));
+  const mins = Math.floor(rounded / 60);
+  const secs = rounded % 60;
+  return `${mins}:${secs.toString().padStart(2, '0')}`;
+}
+
+export function formatWhatsAppFileSize(bytes?: number | null): string | null {
+  if (typeof bytes !== 'number' || !Number.isFinite(bytes) || bytes <= 0) {
+    return null;
+  }
+  if (bytes < 1024) return `${Math.max(1, Math.round(bytes))} B`;
+  const kb = bytes / 1024;
+  if (kb < 1024) {
+    return `${Math.max(1, Math.round(kb))} kB`;
+  }
+  const mb = kb / 1024;
+  return `${mb >= 10 ? mb.toFixed(0) : mb.toFixed(1)} MB`;
+}
+
+const MAX_REMOTE_SIZE_CACHE = 160;
+const remoteMediaSizeCache = new Map<string, number>();
+const remoteMediaSizeInFlight = new Map<string, Promise<number | null>>();
+
+export function getCachedRemoteMediaSize(cacheId: string): number | null {
+  if (!cacheId) return null;
+  const val = remoteMediaSizeCache.get(cacheId);
+  return typeof val === 'number' && Number.isFinite(val) && val > 0 ? val : null;
+}
+
+function rememberRemoteMediaSize(cacheId: string, bytes: number): void {
+  if (!cacheId || !Number.isFinite(bytes) || bytes <= 0) return;
+  if (remoteMediaSizeCache.has(cacheId)) {
+    remoteMediaSizeCache.delete(cacheId);
+  }
+  remoteMediaSizeCache.set(cacheId, bytes);
+  while (remoteMediaSizeCache.size > MAX_REMOTE_SIZE_CACHE) {
+    const oldestKey = remoteMediaSizeCache.keys().next().value;
+    if (!oldestKey) break;
+    remoteMediaSizeCache.delete(oldestKey);
+  }
+}
+
+/**
+ * Lightweight probe for remote media byte size (`HEAD` Content-Length, with a
+ * 1-byte `Range: bytes=0-0` Content-Range fallback) so uncached incoming bubbles
+ * can display WhatsApp-style pills like `↓ 76 kB` / `↓ 1.2 MB` without downloading.
+ */
+export function probeRemoteMediaSizeBytes(
+  cacheId: string,
+  url: string
+): Promise<number | null> {
+  if (!cacheId || !url || !/^https?:\/\//i.test(url)) {
+    return Promise.resolve(null);
+  }
+  const cached = getCachedRemoteMediaSize(cacheId);
+  if (cached !== null) return Promise.resolve(cached);
+
+  const pending = remoteMediaSizeInFlight.get(cacheId);
+  if (pending) return pending;
+
+  const cleanUrl = stripVideoPreviewFragment(url);
+  const job = (async (): Promise<number | null> => {
+    try {
+      const headResp = await fetch(cleanUrl, { method: 'HEAD', mode: 'cors' });
+      if (headResp.ok) {
+        const len = Number(headResp.headers.get('content-length') || '0');
+        if (Number.isFinite(len) && len > 0) {
+          rememberRemoteMediaSize(cacheId, len);
+          return len;
+        }
+      }
+    } catch {
+      // Fall through to 1-byte Range probe
+    }
+
+    try {
+      const rangeResp = await fetch(cleanUrl, {
+        method: 'GET',
+        mode: 'cors',
+        headers: { Range: 'bytes=0-0' },
+      });
+      const contentRange = rangeResp.headers.get('content-range');
+      if (contentRange) {
+        const parsed = parseContentRangeTotal(contentRange);
+        if (parsed?.total && parsed.total > 0) {
+          rememberRemoteMediaSize(cacheId, parsed.total);
+          return parsed.total;
+        }
+      }
+      const len = Number(rangeResp.headers.get('content-length') || '0');
+      if (rangeResp.status === 200 && Number.isFinite(len) && len > 0) {
+        rememberRemoteMediaSize(cacheId, len);
+        return len;
+      }
+    } catch {
+      // Silent best-effort failure
+    }
+    return null;
+  })().finally(() => {
+    remoteMediaSizeInFlight.delete(cacheId);
+  });
+
+  remoteMediaSizeInFlight.set(cacheId, job);
+  return job;
+}
+
+export function setCachedVideoPoster(cacheId: string, dataUrl: string): void {
+  if (!cacheId || !dataUrl || !dataUrl.startsWith('data:image/')) return;
+  if (videoPosterMemoryCache.has(cacheId)) {
+    videoPosterMemoryCache.delete(cacheId);
+  }
+  videoPosterMemoryCache.set(cacheId, dataUrl);
+  while (videoPosterMemoryCache.size > MAX_VIDEO_POSTER_CACHE) {
+    const oldestKey = videoPosterMemoryCache.keys().next().value;
+    if (!oldestKey) break;
+    videoPosterMemoryCache.delete(oldestKey);
+  }
+}
+
+export function buildVideoPreviewSrc(url: string): string {
+  if (!url) return '';
+  if (url.includes('#')) return url;
+  return `${url}#t=0.1`;
+}
+
+export function stripVideoPreviewFragment(url: string): string {
+  if (!url) return '';
+  return url.replace(/#t=[^#]*$/i, '');
+}
+
+/**
+ * Extracts a crisp JPEG first-frame thumbnail from a local `blob:` or CORS-enabled
+ * `https:` video URL using an offscreen muted `<video>` + `<canvas>`.
+ * Resolves to `null` silently on CORS/codec restrictions (caller still gets `#t=0.1`).
+ */
+export function captureVideoFirstFramePoster(
+  cacheId: string,
+  videoUrl: string,
+  maxWidth = 480
+): Promise<string | null> {
+  if (typeof document === 'undefined' || !cacheId || !videoUrl) {
+    return Promise.resolve(null);
+  }
+  const existing = videoPosterMemoryCache.get(cacheId);
+  if (existing) return Promise.resolve(existing);
+
+  const pending = videoPosterInFlight.get(cacheId);
+  if (pending) return pending;
+
+  const cleanUrl = stripVideoPreviewFragment(videoUrl);
+  const job = new Promise<string | null>((resolve) => {
+    const video = document.createElement('video');
+    video.muted = true;
+    video.defaultMuted = true;
+    video.playsInline = true;
+    video.preload = 'auto';
+    video.setAttribute('playsinline', '');
+    video.setAttribute('webkit-playsinline', '');
+    if (/^https?:\/\//i.test(cleanUrl)) {
+      video.crossOrigin = 'anonymous';
+    }
+
+    let settled = false;
+    let seekAttempted = false;
+    const cleanup = () => {
+      video.onloadedmetadata = null;
+      video.onloadeddata = null;
+      video.onseeked = null;
+      video.onerror = null;
+      try {
+        video.pause();
+        video.removeAttribute('src');
+        video.load();
+      } catch {
+        // ignore
+      }
+    };
+    const finish = (result: string | null) => {
+      if (settled) return;
+      settled = true;
+      window.clearTimeout(timerId);
+      cleanup();
+      if (result) {
+        setCachedVideoPoster(cacheId, result);
+      }
+      resolve(result);
+    };
+
+    const drawCurrentFrame = (): string | null => {
+      const vw = video.videoWidth;
+      const vh = video.videoHeight;
+      if (!vw || !vh) return null;
+      try {
+        const scale = vw > maxWidth ? maxWidth / vw : 1;
+        const cw = Math.max(1, Math.round(vw * scale));
+        const ch = Math.max(1, Math.round(vh * scale));
+        const canvas = document.createElement('canvas');
+        canvas.width = cw;
+        canvas.height = ch;
+        const ctx = canvas.getContext('2d');
+        if (!ctx) return null;
+        ctx.drawImage(video, 0, 0, cw, ch);
+        const dataUrl = canvas.toDataURL('image/jpeg', 0.76);
+        return dataUrl && dataUrl.startsWith('data:image/jpeg;base64,') && dataUrl.length > 200
+          ? dataUrl
+          : null;
+      } catch {
+        // Canvas tainted by CORS or WebView hardware decoder unavailable
+        return null;
+      }
+    };
+
+    const timerId = window.setTimeout(() => {
+      finish(drawCurrentFrame());
+    }, 6500);
+
+    video.onloadedmetadata = () => {
+      if (settled) return;
+      const dur = Number.isFinite(video.duration) ? video.duration : 0;
+      if (dur > 0) {
+        setCachedVideoDuration(cacheId, dur);
+      }
+      const targetTime = dur > 0.25 ? 0.1 : dur > 0.05 ? dur * 0.2 : 0;
+      if (targetTime > 0 && !seekAttempted) {
+        seekAttempted = true;
+        try {
+          video.currentTime = targetTime;
+        } catch {
+          const frame = drawCurrentFrame();
+          if (frame) finish(frame);
+        }
+      }
+    };
+
+    video.onseeked = () => {
+      finish(drawCurrentFrame());
+    };
+
+    video.onloadeddata = () => {
+      if (settled) return;
+      if (!seekAttempted) {
+        const frame = drawCurrentFrame();
+        if (frame) finish(frame);
+      }
+    };
+
+    video.onerror = () => {
+      finish(null);
+    };
+
+    try {
+      video.src = cleanUrl;
+      video.load();
+    } catch {
+      finish(null);
+    }
+  }).finally(() => {
+    videoPosterInFlight.delete(cacheId);
+  });
+
+  videoPosterInFlight.set(cacheId, job);
+  return job;
+}
+

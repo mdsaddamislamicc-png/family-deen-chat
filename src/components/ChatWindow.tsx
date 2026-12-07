@@ -11,6 +11,7 @@ import {
   Download,
   ExternalLink,
   FileText,
+  Forward,
   ImagePlus,
   Loader2,
   Lock,
@@ -26,6 +27,7 @@ import {
   Play,
   Plus,
   Reply,
+  Search,
   Send,
   ShieldCheck,
   ShieldOff,
@@ -58,22 +60,36 @@ import {
   isNativeAndroidApk,
   openExternalUrlSafely,
 } from '../lib/capacitorBridge';
-import { saveAndNotifyDownload } from '../lib/unifiedDownload';
 import {
   CompressedImageResult,
-  downloadImageWithBrandWatermark,
   formatBytesCompact,
+  renderWatermarkedImageBlob,
 } from '../lib/mediaOptimization';
 import {
+  buildVideoPreviewSrc,
   CachedMediaKind,
+  captureVideoFirstFramePoster,
   deleteMessageDeviceMedia,
+  fetchMediaBlobResumable,
+  formatCompactVideoDuration,
+  formatWhatsAppFileSize,
+  getCachedMedia,
+  getCachedRemoteMediaSize,
+  getCachedVideoDuration,
+  getCachedVideoPoster,
   hasDownloadedDeviceMedia,
   listCachedMediaByPeer,
+  MAX_CACHEABLE_ITEM_BYTES,
   MAX_CACHEABLE_VIDEO_BYTES,
   MEDIA_CACHE_UPDATED_EVENT,
+  probeRemoteMediaSizeBytes,
   putCachedMedia,
   putRestoredMessages,
   recordDownloadedDeviceMedia,
+  saveMediaBlobToDeviceDownloads,
+  setCachedVideoDuration,
+  setCachedVideoPoster,
+  stripVideoPreviewFragment,
 } from '../lib/localMediaCache';
 import {
   isModerationRemovedContent,
@@ -112,6 +128,8 @@ import {
 import { MessageStatusTicks } from './MessageStatusTicks';
 import { extractCoordinatesFromText } from '../lib/safeCheckIn';
 import { captureCurrentGpsLocation } from '../lib/sosEmergency';
+import { triggerServerPushNotification } from '../lib/pushNotifications';
+import { detectSuspiciousInjection } from '../lib/securityVault';
 
 export interface ChatMediaPayload {
   mediaUrl?: string;
@@ -1209,6 +1227,145 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
   const [clearingChat, setClearingChat] = useState(false);
   const [activeLinkUrl, setActiveLinkUrl] = useState<string | null>(null);
   const [downloadingMedia, setDownloadingMedia] = useState(false);
+
+  // WhatsApp-style Quick Forward ("Forward to...") multi-select sheet state
+  type ForwardRecipientProfile = Pick<
+    FamilyProfile,
+    | 'id'
+    | 'full_name'
+    | 'avatar_url'
+    | 'family_relation'
+    | 'custom_title'
+    | 'role'
+    | 'verification_status'
+    | 'is_blocked'
+    | 'is_permanently_blocked'
+  >;
+  const [forwardMessages, setForwardMessages] = useState<ChatMessage[]>([]);
+  const [forwardRecipients, setForwardRecipients] = useState<
+    ForwardRecipientProfile[]
+  >([]);
+  const [forwardLoadingRecipients, setForwardLoadingRecipients] =
+    useState(false);
+  const [forwardLoadError, setForwardLoadError] = useState<string | null>(null);
+  const [forwardUnacceptedCount, setForwardUnacceptedCount] = useState(0);
+  const [forwardSearchQuery, setForwardSearchQuery] = useState('');
+  const [forwardSelectedRecipientIds, setForwardSelectedRecipientIds] =
+    useState<string[]>([]);
+  const [forwardCaption, setForwardCaption] = useState('');
+  const [forwardingBusy, setForwardingBusy] = useState(false);
+
+  // Load approved verified family members with accepted chats when "Forward to..." modal opens
+  useEffect(() => {
+    if (forwardMessages.length === 0) return;
+    let cancelled = false;
+    setForwardLoadingRecipients(true);
+    setForwardLoadError(null);
+
+    const loadRecipients = async () => {
+      try {
+        const [profilesRes, requestsRes] = await Promise.all([
+          supabase
+            .from('profiles')
+            .select(
+              'id, full_name, avatar_url, family_relation, custom_title, role, verification_status, is_blocked, is_permanently_blocked'
+            )
+            .neq('id', currentUser.id)
+            .eq('verification_status', 'verified')
+            .order('full_name', { ascending: true }),
+          supabase
+            .from('chat_requests')
+            .select('sender_id, receiver_id, status')
+            .or(
+              `sender_id.eq.${currentUser.id},receiver_id.eq.${currentUser.id}`
+            )
+            .eq('status', 'accepted'),
+        ]);
+
+        if (cancelled) return;
+
+        if (profilesRes.error) {
+          throw profilesRes.error;
+        }
+
+        const acceptedIds = new Set<string>();
+        if (Array.isArray(requestsRes.data)) {
+          for (const req of requestsRes.data as Array<{
+            sender_id: string;
+            receiver_id: string;
+            status: string;
+          }>) {
+            if (req.status !== 'accepted') continue;
+            const otherId =
+              req.sender_id === currentUser.id
+                ? req.receiver_id
+                : req.sender_id;
+            if (otherId) acceptedIds.add(otherId);
+          }
+        }
+        // Current active chat peer is always an eligible fallback when verified
+        if (peer?.id && peer.id !== currentUser.id) {
+          acceptedIds.add(peer.id);
+        }
+
+        const rawProfiles = (profilesRes.data ||
+          []) as ForwardRecipientProfile[];
+        const activeVerified = rawProfiles.filter(
+          (p) => !p.is_blocked && !p.is_permanently_blocked
+        );
+        const eligible = activeVerified
+          .filter((p) => acceptedIds.has(p.id))
+          .sort((a, b) => {
+            // Put other family members before the current chat peer for quick cross-chat forwarding
+            if (a.id === peer.id && b.id !== peer.id) return 1;
+            if (b.id === peer.id && a.id !== peer.id) return -1;
+            return (a.full_name || '').localeCompare(b.full_name || '');
+          });
+
+        setForwardRecipients(eligible);
+        setForwardUnacceptedCount(
+          Math.max(0, activeVerified.length - eligible.length)
+        );
+      } catch {
+        if (cancelled) return;
+        setForwardLoadError(
+          'Could not load family members. Check your internet connection and try again.'
+        );
+        // Keep current peer selectable if fallback is safe
+        if (
+          peer?.id &&
+          peer.id !== currentUser.id &&
+          !peer.is_blocked &&
+          !peer.is_permanently_blocked
+        ) {
+          setForwardRecipients([
+            {
+              id: peer.id,
+              full_name: peer.full_name,
+              avatar_url: peer.avatar_url,
+              family_relation: peer.family_relation,
+              custom_title: peer.custom_title,
+              role: peer.role,
+              verification_status: peer.verification_status,
+              is_blocked: peer.is_blocked,
+              is_permanently_blocked: peer.is_permanently_blocked,
+            },
+          ]);
+        } else {
+          setForwardRecipients([]);
+        }
+      } finally {
+        if (!cancelled) {
+          setForwardLoadingRecipients(false);
+        }
+      }
+    };
+
+    void loadRecipients();
+    return () => {
+      cancelled = true;
+    };
+  }, [forwardMessages.length, currentUser.id, peer]);
   const [cachedMediaByMsgId, setCachedMediaByMsgId] = useState<
     Record<
       string,
@@ -1222,6 +1379,369 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
     >
   >({});
   const cachedObjectUrlsRef = useRef<string[]>([]);
+  const [videoPosterByMsgId, setVideoPosterByMsgId] = useState<
+    Record<string, string>
+  >({});
+  const [videoDurationByMsgId, setVideoDurationByMsgId] = useState<
+    Record<string, number>
+  >({});
+  const [remoteMediaSizeByMsgId, setRemoteMediaSizeByMsgId] = useState<
+    Record<string, number>
+  >({});
+  const [sessionRevealedMediaIds, setSessionRevealedMediaIds] = useState<
+    Record<string, boolean>
+  >({});
+  const [inlineMediaDownloadByMsgId, setInlineMediaDownloadByMsgId] = useState<
+    Record<string, { percent: number; indeterminate: boolean }>
+  >({});
+  const inlineDownloadAbortRef = useRef<Record<string, AbortController>>({});
+  const attemptedVideoPosterRef = useRef<Set<string>>(new Set());
+  const attemptedMediaSizeRef = useRef<Set<string>>(new Set());
+
+  // Fullscreen Video Lightbox Player controls state
+  const lightboxVideoRef = useRef<HTMLVideoElement | null>(null);
+  const [lightboxVideoPlaying, setLightboxVideoPlaying] = useState(false);
+  const [lightboxVideoCurrentTime, setLightboxVideoCurrentTime] = useState(0);
+  const [lightboxVideoDuration, setLightboxVideoDuration] = useState(0);
+  const [lightboxVideoHudVisible, setLightboxVideoHudVisible] = useState(true);
+
+  // Reset fullscreen video player state when switching or closing lightbox
+  useEffect(() => {
+    setLightboxVideoPlaying(false);
+    setLightboxVideoCurrentTime(0);
+    setLightboxVideoDuration(
+      lightboxMessage ? videoDurationByMsgId[lightboxMessage.id] || 0 : 0
+    );
+    setLightboxVideoHudVisible(true);
+  }, [lightboxMessage?.id]);
+
+  // Abort any in-flight inline media downloads when unmounting or switching chat peer
+  useEffect(() => {
+    const controllers = inlineDownloadAbortRef.current;
+    return () => {
+      Object.values(controllers).forEach((ctrl) => {
+        try {
+          ctrl.abort();
+        } catch {
+          // ignore
+        }
+      });
+    };
+  }, [peer.id]);
+
+  // Best-effort first-frame JPEG poster & duration extraction for video bubbles so Android
+  // WebView displays the actual opening frame + `0:10` badge instead of a black box.
+  useEffect(() => {
+    let cancelled = false;
+    const candidates: Array<{ id: string; url: string }> = [];
+
+    for (const msg of messages) {
+      if (
+        !msg?.id ||
+        msg._isUploading ||
+        isDeletedMessage(msg) ||
+        isModerationRemovedContent(msg.content)
+      ) {
+        continue;
+      }
+      const cached = cachedMediaByMsgId[msg.id];
+      const isVid = cached ? cached.kind === 'video' : isVideoMedia(msg);
+      if (!isVid) continue;
+
+      const existingDur = getCachedVideoDuration(msg.id);
+      if (existingDur && !videoDurationByMsgId[msg.id]) {
+        setVideoDurationByMsgId((prev) =>
+          prev[msg.id] === existingDur ? prev : { ...prev, [msg.id]: existingDur }
+        );
+      }
+
+      const existingMem = getCachedVideoPoster(msg.id);
+      if (existingMem) {
+        if (!videoPosterByMsgId[msg.id]) {
+          setVideoPosterByMsgId((prev) =>
+            prev[msg.id] === existingMem ? prev : { ...prev, [msg.id]: existingMem }
+          );
+        }
+        continue;
+      }
+
+      const sourceUrl = cached?.objectUrl || msg.media_url;
+      if (!sourceUrl) continue;
+      const attemptKey = `${msg.id}::${cached?.objectUrl ? 'blob' : 'remote'}`;
+      if (attemptedVideoPosterRef.current.has(attemptKey)) continue;
+      attemptedVideoPosterRef.current.add(attemptKey);
+      candidates.push({ id: msg.id, url: sourceUrl });
+    }
+
+    if (candidates.length === 0) return;
+
+    void (async () => {
+      for (const item of candidates) {
+        if (cancelled) return;
+        const poster = await captureVideoFirstFramePoster(item.id, item.url);
+        if (cancelled) return;
+        const dur = getCachedVideoDuration(item.id);
+        if (dur) {
+          setVideoDurationByMsgId((prev) =>
+            prev[item.id] === dur ? prev : { ...prev, [item.id]: dur }
+          );
+        }
+        if (poster) {
+          setVideoPosterByMsgId((prev) =>
+            prev[item.id] === poster ? prev : { ...prev, [item.id]: poster }
+          );
+        }
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [messages, cachedMediaByMsgId, videoPosterByMsgId, videoDurationByMsgId]);
+
+  // Lightweight HEAD / 1-byte Range probe for uncached incoming photo/video sizes
+  // so blurred WhatsApp bubbles display actual file size pills (`↓ 76 kB`, `↓ 1.2 MB`).
+  useEffect(() => {
+    let cancelled = false;
+    const toProbe: Array<{ id: string; url: string }> = [];
+
+    for (const msg of messages) {
+      if (
+        !msg?.id ||
+        msg._isUploading ||
+        msg.sender_id === currentUser.id ||
+        !msg.media_url ||
+        isDeletedMessage(msg) ||
+        isModerationRemovedContent(msg.content)
+      ) {
+        continue;
+      }
+      if (cachedMediaByMsgId[msg.id]?.objectUrl) continue;
+      if (isVoiceNoteMedia(msg) || isPdfDocumentMedia(msg)) continue;
+
+      const existingSize = getCachedRemoteMediaSize(msg.id);
+      if (existingSize) {
+        if (!remoteMediaSizeByMsgId[msg.id]) {
+          setRemoteMediaSizeByMsgId((prev) =>
+            prev[msg.id] === existingSize ? prev : { ...prev, [msg.id]: existingSize }
+          );
+        }
+        continue;
+      }
+      if (attemptedMediaSizeRef.current.has(msg.id)) continue;
+      attemptedMediaSizeRef.current.add(msg.id);
+      toProbe.push({ id: msg.id, url: msg.media_url });
+    }
+
+    if (toProbe.length === 0) return;
+
+    void (async () => {
+      for (const item of toProbe) {
+        if (cancelled) return;
+        const size = await probeRemoteMediaSizeBytes(item.id, item.url);
+        if (cancelled || !size) continue;
+        setRemoteMediaSizeByMsgId((prev) =>
+          prev[item.id] === size ? prev : { ...prev, [item.id]: size }
+        );
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [messages, cachedMediaByMsgId, currentUser.id, remoteMediaSizeByMsgId]);
+
+  const handleCancelInlineMediaDownload = (msgId: string) => {
+    const ctrl = inlineDownloadAbortRef.current[msgId];
+    if (ctrl) {
+      try {
+        ctrl.abort();
+      } catch {
+        // ignore
+      }
+      delete inlineDownloadAbortRef.current[msgId];
+    }
+    setInlineMediaDownloadByMsgId((prev) => {
+      if (!prev[msgId]) return prev;
+      const next = { ...prev };
+      delete next[msgId];
+      return next;
+    });
+  };
+
+  // Downloads an uncached incoming photo/video into local IndexedDB MediaCache with
+  // real progress %, removing the WhatsApp blur once cached.
+  const handleCacheIncomingMedia = async (
+    msg: ChatMessage,
+    kind: 'photo' | 'video'
+  ) => {
+    if (!msg?.id || !msg.media_url) return;
+    if (inlineMediaDownloadByMsgId[msg.id]) return;
+
+    const existingIdb = await getCachedMedia(currentUser.id, msg.id).catch(
+      () => null
+    );
+    if (existingIdb?.blob && existingIdb.blob.size > 0) {
+      setSessionRevealedMediaIds((prev) => ({ ...prev, [msg.id]: true }));
+      return;
+    }
+
+    const controller = new AbortController();
+    inlineDownloadAbortRef.current[msg.id] = controller;
+    setInlineMediaDownloadByMsgId((prev) => ({
+      ...prev,
+      [msg.id]: { percent: 0, indeterminate: true },
+    }));
+
+    try {
+      const cleanUrl = stripVideoPreviewFragment(msg.media_url);
+      const maxBytes =
+        kind === 'video' ? MAX_CACHEABLE_VIDEO_BYTES : MAX_CACHEABLE_ITEM_BYTES;
+
+      let downloadedBlob: Blob | null = null;
+      const resumable = await fetchMediaBlobResumable(cleanUrl, {
+        ownerUid: currentUser.id,
+        messageId: msg.id,
+        maxBytes,
+        signal: controller.signal,
+        onProgress: (percent) => {
+          setInlineMediaDownloadByMsgId((prev) => {
+            if (!prev[msg.id]) return prev;
+            return {
+              ...prev,
+              [msg.id]: {
+                percent: Math.max(4, Math.min(99, percent)),
+                indeterminate: false,
+              },
+            };
+          });
+        },
+      });
+
+      if (resumable.aborted || controller.signal.aborted) {
+        return;
+      }
+
+      if (resumable.blob && resumable.blob.size > 0) {
+        downloadedBlob = resumable.blob;
+      } else if (!resumable.permanentFailure) {
+        // Fallback plain fetch if Range requests failed transiently
+        try {
+          const resp = await fetch(cleanUrl, { signal: controller.signal });
+          if (resp.ok) {
+            const b = await resp.blob();
+            if (b && b.size > 0) downloadedBlob = b;
+          }
+        } catch {
+          // handled below
+        }
+      }
+
+      if (controller.signal.aborted) return;
+
+      if (!downloadedBlob) {
+        if (resumable.permanentFailure) {
+          setBrokenMediaIds((prev) => ({ ...prev, [msg.id]: true }));
+          notifyUser(
+            kind === 'video'
+              ? 'Video is no longer available on server.'
+              : 'Photo is no longer available on server.'
+          );
+        } else {
+          notifyUser('Download paused — check internet connection and tap again.');
+        }
+        return;
+      }
+
+      setInlineMediaDownloadByMsgId((prev) => ({
+        ...prev,
+        [msg.id]: { percent: 98, indeterminate: false },
+      }));
+
+      let blobToStore: Blob = downloadedBlob;
+      let isWatermarked = false;
+      if (kind === 'photo') {
+        let tempUrl: string | null = null;
+        try {
+          tempUrl = URL.createObjectURL(downloadedBlob);
+          blobToStore = await renderWatermarkedImageBlob(tempUrl);
+          isWatermarked = true;
+        } catch {
+          isWatermarked = false;
+        } finally {
+          if (tempUrl) {
+            try {
+              URL.revokeObjectURL(tempUrl);
+            } catch {
+              // ignore
+            }
+          }
+        }
+      }
+
+      const shortId = msg.id.replace(/[^A-Za-z0-9]/g, '').slice(0, 8);
+      const cleanMime =
+        (blobToStore.type || (kind === 'video' ? 'video/mp4' : 'image/jpeg'))
+          .split(';')[0]
+          .trim()
+          .toLowerCase();
+
+      if (kind === 'video' || isWatermarked) {
+        const stored = await putCachedMedia(currentUser.id, {
+          messageId: msg.id,
+          peerId: peer.id,
+          kind,
+          blob: blobToStore,
+          mimeType: cleanMime,
+          isWatermarked: kind === 'photo' ? true : false,
+          fileName:
+            kind === 'video'
+              ? `FamilyDeenChat_video_${shortId}.mp4`
+              : `FamilyDeenChat_photo_${shortId}.jpg`,
+        });
+        if (stored && kind === 'video') {
+          void putRestoredMessages(currentUser.id, [msg]);
+        }
+      }
+
+      // Optimistically capture crisp local poster + duration if video
+      if (kind === 'video') {
+        let localPosterUrl: string | null = null;
+        try {
+          localPosterUrl = URL.createObjectURL(blobToStore);
+          const poster = await captureVideoFirstFramePoster(
+            msg.id,
+            localPosterUrl
+          );
+          const dur = getCachedVideoDuration(msg.id);
+          if (dur) {
+            setVideoDurationByMsgId((prev) => ({ ...prev, [msg.id]: dur }));
+          }
+          if (poster) {
+            setVideoPosterByMsgId((prev) => ({ ...prev, [msg.id]: poster }));
+          }
+        } finally {
+          if (localPosterUrl) {
+            try {
+              URL.revokeObjectURL(localPosterUrl);
+            } catch {
+              // ignore
+            }
+          }
+        }
+      }
+
+      setSessionRevealedMediaIds((prev) => ({ ...prev, [msg.id]: true }));
+    } finally {
+      delete inlineDownloadAbortRef.current[msg.id];
+      setInlineMediaDownloadByMsgId((prev) => {
+        if (!prev[msg.id]) return prev;
+        const next = { ...prev };
+        delete next[msg.id];
+        return next;
+      });
+    }
+  };
 
   useEffect(() => {
     let cancelled = false;
@@ -1538,6 +2058,11 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
   }, []);
 
   // Register in-chat overlays/drawers with priority back-stack (highest priority closes first)
+  useBackHandler(
+    forwardMessages.length > 0 && !forwardingBusy,
+    () => setForwardMessages([]),
+    38
+  );
   useBackHandler(Boolean(activeLinkUrl), () => setActiveLinkUrl(null), 35);
   useBackHandler(
     showClearChatDialog && !clearingChat,
@@ -1579,14 +2104,17 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
       !lightboxMessage &&
       deleteDialogMessages.length === 0 &&
       !showClearChatDialog &&
-      !activeLinkUrl
+      !activeLinkUrl &&
+      forwardMessages.length === 0
     ) {
       return;
     }
 
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
-        if (activeLinkUrl) {
+        if (forwardMessages.length > 0 && !forwardingBusy) {
+          setForwardMessages([]);
+        } else if (activeLinkUrl) {
           setActiveLinkUrl(null);
         } else if (showClearChatDialog && !clearingChat) {
           setShowClearChatDialog(false);
@@ -1647,6 +2175,8 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
     showClearChatDialog,
     clearingChat,
     activeLinkUrl,
+    forwardMessages.length,
+    forwardingBusy,
   ]);
 
   // Selected messages resolved in chronological order
@@ -1767,66 +2297,130 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
   };
 
   const handleDownloadMediaCleanly = async (msg: ChatMessage) => {
-    const cachedEntry = cachedMediaByMsgId[msg.id];
-    const effectiveMediaUrl = cachedEntry?.objectUrl || msg.media_url;
-    if (!effectiveMediaUrl || downloadingMedia) return;
+    if (downloadingMedia) return;
+    const memCached = cachedMediaByMsgId[msg.id];
+    const idbCached =
+      memCached?.blob && memCached.blob.size > 0
+        ? null
+        : await getCachedMedia(currentUser.id, msg.id).catch(() => null);
+    const localBlob =
+      memCached?.blob && memCached.blob.size > 0
+        ? memCached.blob
+        : idbCached?.blob && idbCached.blob.size > 0
+          ? idbCached.blob
+          : null;
+    const localKind = memCached?.kind || idbCached?.kind;
+    const localIsWatermarked = Boolean(
+      memCached?.isWatermarked || idbCached?.isWatermarked
+    );
+    const localFileName = memCached?.fileName || idbCached?.fileName;
+    const effectiveMediaUrl = memCached?.objectUrl || msg.media_url;
+
+    if (!localBlob && !effectiveMediaUrl) return;
     setDownloadingMedia(true);
     try {
-      const isAudio = cachedEntry
-        ? cachedEntry.kind === 'voice'
-        : isVoiceNoteMedia(msg);
-      const isPdf = cachedEntry
-        ? cachedEntry.kind === 'pdf'
-        : isPdfDocumentMedia(msg);
-      const isVideo = !isAudio && !isPdf && isVideoMedia(msg);
+      const fetchBlobSafely = async (url: string): Promise<Blob> => {
+        const cleanUrl = stripVideoPreviewFragment(url);
+        let resp: Response;
+        try {
+          resp = await fetch(cleanUrl, { mode: 'cors' });
+        } catch {
+          resp = await fetch(cleanUrl);
+        }
+        if (!resp.ok) {
+          throw new Error(`Unable to fetch media (HTTP ${resp.status})`);
+        }
+        const fetched = await resp.blob();
+        if (!(fetched instanceof Blob) || fetched.size <= 0) {
+          throw new Error('Downloaded media file is empty.');
+        }
+        return fetched;
+      };
+
+      const isAudio = localKind ? localKind === 'voice' : isVoiceNoteMedia(msg);
+      const isPdf = localKind ? localKind === 'pdf' : isPdfDocumentMedia(msg);
+      const isVideo = localKind
+        ? localKind === 'video'
+        : !isAudio && !isPdf && isVideoMedia(msg);
+      const shortId = (msg.id || String(Date.now()))
+        .replace(/[^A-Za-z0-9]/g, '')
+        .slice(0, 8);
 
       if (!isAudio && !isPdf && !isVideo) {
-        if (cachedEntry?.blob && cachedEntry.isWatermarked) {
-          const cachedName = `family-deen-photo-${msg.id.slice(0, 8)}.jpg`;
-          const res = await saveAndNotifyDownload({
-            blob: cachedEntry.blob,
-            fileName: cachedName,
-            mimeType: cachedEntry.blob.type || 'image/jpeg',
-            category: 'photo',
-          });
-          if (res.ok) {
-            recordDownloadedDeviceMedia(currentUser.id, {
-              messageId: msg.id,
-              fileName: res.fileName || cachedName,
-              cacheFileName: res.cacheFileName,
-              category: 'photo',
-              savedToPublic: res.savedToPublic,
-            });
-          } else {
-            notifyUser(res.error || 'Could not save photo cleanly.');
+        const photoFileName = `FamilyDeenChat_photo_${shortId}.jpg`;
+        let photoBlob: Blob;
+
+        if (localBlob && localIsWatermarked) {
+          photoBlob = localBlob;
+        } else {
+          const rawBlob = localBlob
+            ? localBlob
+            : await fetchBlobSafely(effectiveMediaUrl!);
+          let tempUrl: string | null = null;
+          try {
+            tempUrl = URL.createObjectURL(rawBlob);
+            photoBlob = await renderWatermarkedImageBlob(tempUrl);
+          } catch {
+            try {
+              photoBlob = effectiveMediaUrl
+                ? await renderWatermarkedImageBlob(effectiveMediaUrl)
+                : rawBlob;
+            } catch {
+              photoBlob = rawBlob;
+            }
+          } finally {
+            if (tempUrl) {
+              try {
+                URL.revokeObjectURL(tempUrl);
+              } catch {
+                // ignore
+              }
+            }
           }
-          return;
         }
-        const photoFileName = `family-deen-photo-${msg.id.slice(0, 8)}.jpg`;
-        const handledByBar = await downloadImageWithBrandWatermark(
-          effectiveMediaUrl,
-          photoFileName
+
+        const photoMime =
+          (photoBlob.type || 'image/jpeg').split(';')[0].trim().toLowerCase() ||
+          'image/jpeg';
+        const finalPhotoExt =
+          photoMime === 'image/png'
+            ? 'png'
+            : photoMime === 'image/webp'
+              ? 'webp'
+              : 'jpg';
+        const resolvedPhotoName = photoFileName.replace(
+          /\.jpg$/i,
+          `.${finalPhotoExt}`
         );
-        recordDownloadedDeviceMedia(currentUser.id, {
-          messageId: msg.id,
-          fileName: photoFileName,
+
+        const res = await saveMediaBlobToDeviceDownloads({
+          blob: photoBlob,
+          fileName: resolvedPhotoName,
+          mimeType: photoMime,
           category: 'photo',
         });
-        if (!handledByBar) {
-          notifyUser('Photo saved.');
+        if (res.ok) {
+          const savedName = res.fileName || resolvedPhotoName;
+          recordDownloadedDeviceMedia(currentUser.id, {
+            messageId: msg.id,
+            fileName: savedName,
+            cacheFileName: res.cacheFileName,
+            nativePath: res.nativePath,
+            category: 'photo',
+            savedToPublic: res.savedToPublic,
+          });
+          notifyUser(`Saved to Phone Downloads (${savedName})`);
+        } else if (!res.cancelled) {
+          notifyUser(res.error || 'Could not save photo cleanly.');
         }
         return;
       }
 
-      const blob = cachedEntry?.blob
-        ? cachedEntry.blob
-        : await (async () => {
-            const resp = await fetch(effectiveMediaUrl);
-            if (!resp.ok) throw new Error('Unable to fetch media');
-            return await resp.blob();
-          })();
+      const blob = localBlob
+        ? localBlob
+        : await fetchBlobSafely(effectiveMediaUrl!);
 
-      const mime = (blob.type || '').toLowerCase();
+      const mime = (blob.type || '').split(';')[0].trim().toLowerCase();
       const ext = isPdf
         ? 'pdf'
         : isVideo
@@ -1837,51 +2431,60 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
               : 'mp4'
           : mime.includes('ogg')
             ? 'ogg'
-            : mime.includes('mp4')
+            : mime.includes('mp4') || mime.includes('m4a') || mime.includes('aac')
               ? 'm4a'
-              : 'webm';
+              : mime.includes('mpeg')
+                ? 'mp3'
+                : 'webm';
       const parsedBody = parseQuotedContent(msg.content || '').body;
       const pdfFileName = isPdf
-        ? cachedEntry?.fileName || parsePdfDocumentMeta(parsedBody).fileName
+        ? localFileName || parsePdfDocumentMeta(parsedBody).fileName
         : null;
       const safePdfDownloadName = pdfFileName
         ? pdfFileName.toLowerCase().endsWith('.pdf')
           ? pdfFileName
           : `${pdfFileName}.pdf`
-        : `family-deen-doc-${msg.id.slice(0, 8)}.pdf`;
+        : `FamilyDeenChat_doc_${shortId}.pdf`;
       const fileName = isPdf
         ? safePdfDownloadName
         : isVideo
-          ? `family-deen-video-${msg.id.slice(0, 8)}.${ext}`
-          : `family-deen-voice-${msg.id.slice(0, 8)}.${ext}`;
+          ? `FamilyDeenChat_video_${shortId}.${ext}`
+          : `FamilyDeenChat_voice_${shortId}.${ext}`;
 
       const resolvedMime =
         mime ||
         (isPdf
           ? 'application/pdf'
           : isVideo
-            ? `video/${ext}`
-            : `audio/${ext}`);
+            ? ext === 'mov'
+              ? 'video/quicktime'
+              : `video/${ext}`
+            : ext === 'm4a'
+              ? 'audio/mp4'
+              : `audio/${ext}`);
 
-      const res = await saveAndNotifyDownload({
+      const res = await saveMediaBlobToDeviceDownloads({
         blob,
         fileName,
         mimeType: resolvedMime,
         category: isPdf ? 'pdf' : isVideo ? 'video' : 'audio',
       });
       if (res.ok) {
+        const savedName = res.fileName || fileName;
         recordDownloadedDeviceMedia(currentUser.id, {
           messageId: msg.id,
-          fileName: res.fileName || fileName,
+          fileName: savedName,
           cacheFileName: res.cacheFileName,
+          nativePath: res.nativePath,
           category: isPdf ? 'pdf' : isVideo ? 'video' : 'audio',
           savedToPublic: res.savedToPublic,
         });
+        notifyUser(`Saved to Phone Downloads (${savedName})`);
         // Also retain manually downloaded video in local IndexedDB cache so it remains
         // watchable inside chat even after 24-hour Supabase cloud auto-delete.
         if (
           isVideo &&
-          !cachedEntry?.blob &&
+          !localBlob &&
           blob.size > 0 &&
           blob.size <= MAX_CACHEABLE_VIDEO_BYTES
         ) {
@@ -1892,19 +2495,23 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
             blob,
             mimeType: resolvedMime,
             isWatermarked: false,
-            fileName: res.fileName || fileName,
+            fileName: savedName,
           });
           if (cachedOk) {
             void putRestoredMessages(currentUser.id, [msg]);
           }
         }
-      } else {
+      } else if (!res.cancelled) {
         notifyUser(
           res.error || 'Could not save media cleanly. Try again when online.'
         );
       }
-    } catch {
-      notifyUser('Could not save media cleanly. Try again when online.');
+    } catch (err) {
+      notifyUser(
+        err instanceof Error && err.message
+          ? err.message
+          : 'Could not save media cleanly. Try again when online.'
+      );
     } finally {
       setDownloadingMedia(false);
     }
@@ -2976,6 +3583,289 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
           !selectedMediaExpired))
   );
 
+  const isMessageEligibleForForward = (m: ChatMessage): boolean => {
+    if (
+      !m ||
+      m._isUploading ||
+      isDeletedMessage(m) ||
+      isModerationRemovedContent(m.content) ||
+      m.content === REDACTED_MODERATION_MESSAGE ||
+      m.content === LINK_FIREWALL_REMOVED_MESSAGE ||
+      Boolean(parseCallHistoryContent(m.content))
+    ) {
+      return false;
+    }
+    const hasCloudMedia = Boolean(m.media_url);
+    const isMediaExpired = Boolean(
+      m.media_expires_at &&
+        new Date(m.media_expires_at).getTime() <= linkNowMs
+    );
+    if (hasCloudMedia) {
+      return !isMediaExpired && !brokenMediaIds[m.id];
+    }
+    const cleanText = parseQuotedContent(m.content || '').body.trim();
+    return cleanText.length > 0;
+  };
+
+  const forwardableSelectedMessages = useMemo(
+    () => selectedMessages.filter((m) => isMessageEligibleForForward(m)),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [selectedMessages, linkNowMs, brokenMediaIds]
+  );
+
+  const canForwardSelected = forwardableSelectedMessages.length > 0;
+
+  const filteredForwardRecipients = useMemo(() => {
+    const q = forwardSearchQuery.trim().toLowerCase();
+    if (!q) return forwardRecipients;
+    return forwardRecipients.filter((member) => {
+      const name = (member.full_name || '').toLowerCase();
+      const relation = (member.family_relation || '').toLowerCase();
+      const title = (member.custom_title || '').toLowerCase();
+      return name.includes(q) || relation.includes(q) || title.includes(q);
+    });
+  }, [forwardRecipients, forwardSearchQuery]);
+
+  const openForwardModal = (targets: ChatMessage[]) => {
+    if (emergencyKillSwitchActive) {
+      notifyUser(
+        'Emergency Kill Switch is active. Messaging & forwarding are paused.'
+      );
+      return;
+    }
+    if (isCurrentUserRestricted) {
+      notifyUser(
+        isCurrentUserPermanentlyBanned
+          ? 'Your account is permanently restricted from sending messages.'
+          : 'Your account is in cooldown. Forwarding is locked until the timer ends.'
+      );
+      return;
+    }
+    const valid = targets.filter((m) => isMessageEligibleForForward(m));
+    if (valid.length === 0) {
+      const hadExpiredMedia = targets.some(
+        (m) =>
+          Boolean(m.media_url) &&
+          Boolean(
+            m.media_expires_at &&
+              new Date(m.media_expires_at).getTime() <= linkNowMs
+          )
+      );
+      notifyUser(
+        hadExpiredMedia
+          ? 'This media link has expired from cloud storage and cannot be forwarded.'
+          : 'Selected message cannot be forwarded.'
+      );
+      return;
+    }
+    clearSelection();
+    setForwardSearchQuery('');
+    setForwardSelectedRecipientIds([]);
+    setForwardCaption('');
+    setForwardLoadError(null);
+    setForwardMessages(valid);
+  };
+
+  const toggleForwardRecipient = (recipientId: string) => {
+    if (forwardingBusy) return;
+    setForwardSelectedRecipientIds((prev) =>
+      prev.includes(recipientId)
+        ? prev.filter((id) => id !== recipientId)
+        : [...prev, recipientId]
+    );
+  };
+
+  const handleConfirmForward = async () => {
+    if (
+      forwardingBusy ||
+      forwardMessages.length === 0 ||
+      forwardSelectedRecipientIds.length === 0
+    ) {
+      return;
+    }
+    if (emergencyKillSwitchActive) {
+      notifyUser(
+        'Emergency Kill Switch is active. Messaging & forwarding are paused.'
+      );
+      return;
+    }
+    if (isCurrentUserRestricted) {
+      notifyUser('Your account is currently restricted from sending messages.');
+      return;
+    }
+
+    const trimmedCaption = forwardCaption.trim().slice(0, 500);
+    if (trimmedCaption) {
+      const inj = detectSuspiciousInjection(trimmedCaption);
+      if (inj.detected) {
+        notifyUser('Unsafe script/code pattern blocked in caption.');
+        return;
+      }
+      const linkSafety = inspectChatLinkSafety(trimmedCaption);
+      if (linkSafety.hasUnsafeLinks) {
+        notifyUser('Unsafe or unverified link blocked by Family Safety AI.');
+        return;
+      }
+    }
+
+    setForwardingBusy(true);
+    let succeededChats = 0;
+    let failedChats = 0;
+
+    try {
+      for (const recipientId of forwardSelectedRecipientIds) {
+        let recipientSentAny = false;
+        let recipientHadError = false;
+
+        for (let idx = 0; idx < forwardMessages.length; idx += 1) {
+          const sourceMsg = forwardMessages[idx];
+          const isLastItem = idx === forwardMessages.length - 1;
+          const isSourceMedia = Boolean(sourceMsg.media_url);
+          const isSourcePdf = isPdfDocumentMedia(sourceMsg);
+          const isSourceVoice = isVoiceNoteMedia(sourceMsg);
+          const isSourceVideo = isVideoMedia(sourceMsg);
+
+          let msgContent = '';
+          if (isSourceMedia) {
+            if (isSourcePdf) {
+              const baseBody = parseQuotedContent(
+                sourceMsg.content || ''
+              ).body.trim();
+              const pdfInfo = parsePdfDocumentMeta(baseBody);
+              if (pdfInfo && isLastItem && trimmedCaption) {
+                const headerLine = baseBody.split('\n')[0] || '';
+                msgContent = `${headerLine}\n${trimmedCaption}`.trim();
+              } else {
+                msgContent = baseBody;
+              }
+            } else {
+              msgContent = isLastItem ? trimmedCaption : '';
+            }
+          } else {
+            const cleanBody = parseQuotedContent(
+              sourceMsg.content || ''
+            ).body.trim();
+            msgContent =
+              isLastItem && trimmedCaption
+                ? `${cleanBody}\n\n${trimmedCaption}`.trim()
+                : cleanBody;
+          }
+
+          // Reuse existing Supabase Storage media URL/path without duplicating storage
+          const insertPayload: Record<string, unknown> = {
+            sender_id: currentUser.id,
+            receiver_id: recipientId,
+            content: msgContent,
+            status: 'sent',
+          };
+          if (sourceMsg.media_url) {
+            insertPayload.media_url = sourceMsg.media_url;
+            insertPayload.media_path = sourceMsg.media_path ?? null;
+            insertPayload.media_expires_at = sourceMsg.media_expires_at ?? null;
+          }
+
+          let { data, error } = await supabase
+            .from('messages')
+            .insert(insertPayload)
+            .select('*')
+            .single();
+
+          // Backward-compatible fallback if status receipt column is missing
+          if (
+            error &&
+            (error.code === '42703' ||
+              error.code === 'PGRST204' ||
+              error.message?.toLowerCase().includes('status'))
+          ) {
+            const legacyPayload = { ...insertPayload };
+            delete legacyPayload.status;
+            const retry = await supabase
+              .from('messages')
+              .insert(legacyPayload)
+              .select('*')
+              .single();
+            data = retry.data;
+            error = retry.error;
+          }
+
+          if (error || !data) {
+            recipientHadError = true;
+            continue;
+          }
+
+          recipientSentAny = true;
+          const saved = data as ChatMessage;
+
+          // Seed in-memory video poster/duration cache for instant crisp rendering
+          if (isSourceVideo) {
+            const srcPoster = videoPosterByMsgId[sourceMsg.id];
+            if (srcPoster) {
+              setCachedVideoPoster(saved.id, srcPoster);
+              setVideoPosterByMsgId((prev) =>
+                prev[saved.id] ? prev : { ...prev, [saved.id]: srcPoster }
+              );
+            }
+            const srcDur =
+              videoDurationByMsgId[sourceMsg.id] ||
+              getCachedVideoDuration(sourceMsg.id);
+            if (srcDur && srcDur > 0) {
+              setCachedVideoDuration(saved.id, srcDur);
+              setVideoDurationByMsgId((prev) =>
+                prev[saved.id] ? prev : { ...prev, [saved.id]: srcDur }
+              );
+            }
+          }
+
+          const pushPreview = isSourceMedia
+            ? isSourcePdf
+              ? 'Forwarded a PDF document'
+              : isSourceVoice
+                ? 'Forwarded a voice note'
+                : isSourceVideo
+                  ? 'Forwarded a video'
+                  : 'Forwarded a photo'
+            : msgContent.slice(0, 120) || 'Forwarded a message';
+
+          void triggerServerPushNotification({
+            receiverId: recipientId,
+            senderId: currentUser.id,
+            senderName: currentUser.full_name,
+            senderAvatar: currentUser.avatar_url,
+            title: currentUser.full_name,
+            body: pushPreview,
+            eventType: 'message',
+            messageId: saved.id,
+          });
+        }
+
+        if (recipientSentAny) {
+          succeededChats += 1;
+        }
+        if (recipientHadError && !recipientSentAny) {
+          failedChats += 1;
+        }
+      }
+
+      if (succeededChats > 0) {
+        setForwardMessages([]);
+        setForwardSelectedRecipientIds([]);
+        setForwardCaption('');
+        setForwardSearchQuery('');
+        notifyUser(
+          failedChats > 0
+            ? `Forwarded to ${succeededChats} chat(s) • ${failedChats} failed`
+            : `Forwarded to ${succeededChats} chat(s)`
+        );
+      } else {
+        notifyUser(
+          'Could not forward message. Make sure the chat request is accepted.'
+        );
+      }
+    } finally {
+      setForwardingBusy(false);
+    }
+  };
+
   const deleteDialogMediaInfo = useMemo(() => {
     let mediaCount = 0;
     let downloadedCount = 0;
@@ -3116,6 +4006,22 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
                 className="min-h-[44px] min-w-[44px] rounded-xl hover:bg-white/15 flex items-center justify-center active:scale-95 transition-all disabled:opacity-50"
               >
                 <Download className="w-5 h-5" />
+              </button>
+            )}
+
+            {canForwardSelected && (
+              <button
+                type="button"
+                onClick={() => openForwardModal(forwardableSelectedMessages)}
+                aria-label={
+                  forwardableSelectedMessages.length > 1
+                    ? 'Forward selected messages'
+                    : 'Forward message'
+                }
+                title="Forward"
+                className="min-h-[44px] min-w-[44px] rounded-xl hover:bg-white/15 flex items-center justify-center active:scale-95 transition-all"
+              >
+                <Forward className="w-5 h-5" />
               </button>
             )}
 
@@ -3478,6 +4384,44 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
                 ? extractCoordinatesFromText(renderedTextBody)
                 : null;
 
+            const isVisualMediaBubble = Boolean(
+              showMedia && resolvedMediaUrl && !isAudio && !isPdf
+            );
+            const hasExtraBubbleBody = Boolean(
+              isBroadcastMsg ||
+                parsedContent?.quoteAuthor ||
+                cardParsed.isCard ||
+                gifParsed.isGif ||
+                sharedLocationPin ||
+                (renderedTextBody && renderedTextBody.trim().length > 0)
+            );
+            const overlayTimestampInsideMedia = Boolean(
+              isVisualMediaBubble && !hasExtraBubbleBody
+            );
+            const needsIncomingMediaDownload = Boolean(
+              isVisualMediaBubble &&
+                !isMine &&
+                !msg._isUploading &&
+                !hasLocalCachedMedia &&
+                !sessionRevealedMediaIds[msg.id]
+            );
+            const activeInlineDownload = inlineMediaDownloadByMsgId[msg.id];
+            const mediaFileSizeLabel = formatWhatsAppFileSize(
+              cachedEntry?.blob?.size || remoteMediaSizeByMsgId[msg.id] || null
+            );
+            const videoDurationLabel = formatCompactVideoDuration(
+              videoDurationByMsgId[msg.id] || getCachedVideoDuration(msg.id)
+            );
+            const canQuickForwardMedia = Boolean(
+              isVisualMediaBubble &&
+                !msg._isUploading &&
+                !isMsgDeleted &&
+                !hasSelection &&
+                msg.media_url &&
+                !mediaExpired &&
+                !mediaBroken
+            );
+
             const reactionsEntries = isMsgDeleted
               ? []
               : Object.entries(msg.reactions || {}).filter(
@@ -3535,6 +4479,29 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
                 }`}
               >
                 <div
+                  className={`w-full flex items-center gap-2 ${
+                    isMine ? 'justify-end' : 'justify-start'
+                  }`}
+                >
+                  {isMine && canQuickForwardMedia && (
+                    <button
+                      type="button"
+                      onTouchStart={(e) => e.stopPropagation()}
+                      onTouchEnd={(e) => e.stopPropagation()}
+                      onMouseDown={(e) => e.stopPropagation()}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        openForwardModal([msg]);
+                      }}
+                      aria-label={isVideo ? 'Forward video' : 'Forward photo'}
+                      title="Forward"
+                      className="w-8 h-8 rounded-full bg-black/45 hover:bg-black/65 text-white border border-white/15 shadow-sm backdrop-blur-xs flex items-center justify-center shrink-0 active:scale-90 transition-all"
+                    >
+                      <Forward className="w-4 h-4" />
+                    </button>
+                  )}
+
+                <div
                   data-whatsapp-selection-ui={hasSelection ? 'true' : undefined}
                   onClick={(e) => {
                     if (longPressTriggeredRef.current) {
@@ -3557,7 +4524,15 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
                     e.stopPropagation();
                     openSelectionForMsg(msg.id, e.currentTarget);
                   }}
-                  className={`relative max-w-[84%] sm:max-w-[70%] rounded-2xl px-3.5 py-2.5 shadow-2xs space-y-2 select-none no-native-callout transition-transform ${
+                  className={`relative ${
+                    canQuickForwardMedia
+                      ? 'max-w-[calc(88%-40px)] sm:max-w-[70%] min-w-0'
+                      : 'max-w-[84%] sm:max-w-[70%]'
+                  } rounded-2xl shadow-2xs select-none no-native-callout transition-transform ${
+                    overlayTimestampInsideMedia
+                      ? 'p-1'
+                      : 'px-3.5 py-2.5 space-y-2'
+                  } ${
                     hasSelection ? 'cursor-pointer' : ''
                   } ${
                     isMine
@@ -3781,97 +4756,32 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
                         </button>
                       )}
 
-                      {showMedia && resolvedMediaUrl && isVideo && (
-                        msg._isUploading ? (
-                          <div className="relative flex flex-col items-center justify-center rounded-xl overflow-hidden bg-black/80 min-h-[160px] w-full min-w-[220px] gap-2 p-4 text-white">
-                            <Loader2 className="w-6 h-6 animate-spin" />
-                            <span className="text-xs font-semibold tracking-tight">
-                              Uploading video (auto-deletes in 24h)...
-                            </span>
-                          </div>
-                        ) : (
-                          <div className="space-y-1">
-                            <video
-                              key={resolvedMediaUrl}
-                              src={resolvedMediaUrl}
-                              controls
-                              playsInline
-                              preload="metadata"
-                              onError={(e) => {
-                                const videoEl = e.currentTarget;
-                                if (
-                                  hasLocalCachedMedia &&
-                                  !mediaExpired &&
-                                  msg.media_url &&
-                                  videoEl.dataset.fallbackApplied !== '1'
-                                ) {
-                                  videoEl.dataset.fallbackApplied = '1';
-                                  videoEl.src = msg.media_url;
-                                  return;
-                                }
-                                setBrokenMediaIds((prev) => ({
-                                  ...prev,
-                                  [msg.id]: true,
-                                }));
-                              }}
-                              className="max-h-72 w-full rounded-xl bg-black object-contain"
-                            />
-                            <p
-                              className={`text-[10px] flex items-center gap-1 ${
-                                isMine
-                                  ? activeTheme.outgoingTimestampClass
-                                  : activeTheme.incomingTimestampClass
-                              }`}
-                            >
-                              {hasLocalCachedMedia ? (
-                                <Check className="w-3 h-3 shrink-0" />
-                              ) : (
-                                <Clock className="w-3 h-3 shrink-0" />
-                              )}
-                              <span>
-                                {hasLocalCachedMedia
-                                  ? mediaExpired
-                                    ? 'Saved on device · Cloud copy expired (24h)'
-                                    : 'Saved on device · Cloud auto-deletes in 24h'
-                                  : 'Auto-deletes from cloud after 24 hours'}
-                              </span>
-                            </p>
-                          </div>
-                        )
-                      )}
+                      {showMedia && resolvedMediaUrl && isVideo && (() => {
+                        const posterUrl = videoPosterByMsgId[msg.id] || null;
+                        const isBusyDownload = Boolean(activeInlineDownload);
+                        const isUploadingVid = Boolean(msg._isUploading);
+                        const isBlurredVid =
+                          needsIncomingMediaDownload && !isUploadingVid;
+                        const ringRadius = 20;
+                        const ringCircumference = 2 * Math.PI * ringRadius;
+                        const dlPct = activeInlineDownload?.percent ?? 0;
+                        const ringOffset =
+                          ringCircumference *
+                          (1 - Math.max(0.06, Math.min(1, dlPct / 100)));
 
-                      {showMedia && resolvedMediaUrl && !isAudio && !isPdf && !isVideo && (
-                        msg._isUploading ? (
-                          <div className="relative block rounded-xl overflow-hidden bg-black/10 select-none no-native-callout">
-                            <img
-                              key={
-                                cachedMediaByMsgId[msg.id]?.objectUrl ||
-                                msg.media_url ||
-                                msg.id
-                              }
-                              src={
-                                cachedMediaByMsgId[msg.id]?.objectUrl ||
-                                msg.media_url ||
-                                ''
-                              }
-                              alt="Sending family photo"
-                              loading="eager"
-                              decoding="sync"
-                              draggable={false}
-                              className="block max-h-72 w-full object-cover rounded-xl select-none pointer-events-none"
-                            />
-                            <div className="absolute inset-0 bg-black/45 backdrop-blur-[1px] flex flex-col items-center justify-center gap-1.5 text-white">
-                              <Loader2 className="w-6 h-6 animate-spin" />
-                              <span className="text-xs font-semibold tracking-tight">
-                                Sending photo...
-                              </span>
-                            </div>
-                          </div>
-                        ) : (
+                        return (
                           <div
                             role="button"
                             tabIndex={0}
-                            aria-label="View photo fullscreen"
+                            aria-label={
+                              isUploadingVid
+                                ? 'Uploading video'
+                                : isBusyDownload
+                                  ? 'Downloading video'
+                                  : isBlurredVid
+                                    ? `Download video${mediaFileSizeLabel ? ` (${mediaFileSizeLabel})` : ''}`
+                                    : 'Play video fullscreen'
+                            }
                             onClick={(e) => {
                               if (longPressTriggeredRef.current) {
                                 e.preventDefault();
@@ -3883,12 +4793,29 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
                                 toggleMessageSelection(msg.id);
                                 return;
                               }
+                              if (isUploadingVid) return;
+                              e.stopPropagation();
+                              if (isBusyDownload) {
+                                handleCancelInlineMediaDownload(msg.id);
+                                return;
+                              }
+                              if (isBlurredVid) {
+                                void handleCacheIncomingMedia(msg, 'video');
+                                return;
+                              }
                               setLightboxMessage(msg);
                             }}
                             onKeyDown={(e) => {
                               if (e.key === 'Enter' || e.key === ' ') {
                                 e.preventDefault();
-                                setLightboxMessage(msg);
+                                if (isUploadingVid) return;
+                                if (isBusyDownload) {
+                                  handleCancelInlineMediaDownload(msg.id);
+                                } else if (isBlurredVid) {
+                                  void handleCacheIncomingMedia(msg, 'video');
+                                } else {
+                                  setLightboxMessage(msg);
+                                }
                               }
                             }}
                             onContextMenu={(e) => {
@@ -3896,20 +4823,328 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
                               e.stopPropagation();
                               openSelectionForMsg(msg.id, e.currentTarget);
                             }}
-                            className="relative block rounded-xl overflow-hidden bg-black/5 select-none no-native-callout cursor-zoom-in"
+                            className="relative w-[248px] sm:w-[272px] max-w-full rounded-[13px] overflow-hidden bg-gradient-to-br from-[#102129] via-[#0B141A] to-[#132A23] select-none no-native-callout cursor-pointer group"
+                          >
+                            {/* Clean First-Frame Thumbnail (NO browser <video controls> sliders) */}
+                            {posterUrl ? (
+                              <img
+                                src={posterUrl}
+                                alt="Video thumbnail"
+                                draggable={false}
+                                className={`block w-full min-h-[168px] max-h-[300px] object-cover transition-all duration-300 pointer-events-none ${
+                                  isBlurredVid
+                                    ? 'blur-[18px] scale-110 brightness-75'
+                                    : isUploadingVid
+                                      ? 'brightness-75'
+                                      : 'group-active:scale-[0.99]'
+                                }`}
+                              />
+                            ) : (
+                              <video
+                                key={resolvedMediaUrl}
+                                src={buildVideoPreviewSrc(resolvedMediaUrl)}
+                                muted
+                                playsInline
+                                preload="metadata"
+                                onLoadedMetadata={(e) => {
+                                  const dur = e.currentTarget.duration;
+                                  if (Number.isFinite(dur) && dur > 0) {
+                                    setCachedVideoDuration(msg.id, dur);
+                                    setVideoDurationByMsgId((prev) =>
+                                      prev[msg.id] === dur
+                                        ? prev
+                                        : { ...prev, [msg.id]: dur }
+                                    );
+                                  }
+                                }}
+                                onLoadedData={(e) => {
+                                  const v = e.currentTarget;
+                                  if (
+                                    Number.isFinite(v.duration) &&
+                                    v.duration > 0 &&
+                                    !videoDurationByMsgId[msg.id]
+                                  ) {
+                                    setCachedVideoDuration(msg.id, v.duration);
+                                    setVideoDurationByMsgId((prev) => ({
+                                      ...prev,
+                                      [msg.id]: v.duration,
+                                    }));
+                                  }
+                                  if (
+                                    videoPosterByMsgId[msg.id] ||
+                                    !resolvedMediaUrl.startsWith('blob:') ||
+                                    !v.videoWidth ||
+                                    !v.videoHeight
+                                  ) {
+                                    return;
+                                  }
+                                  try {
+                                    const scale =
+                                      v.videoWidth > 480
+                                        ? 480 / v.videoWidth
+                                        : 1;
+                                    const canvas =
+                                      document.createElement('canvas');
+                                    canvas.width = Math.max(
+                                      1,
+                                      Math.round(v.videoWidth * scale)
+                                    );
+                                    canvas.height = Math.max(
+                                      1,
+                                      Math.round(v.videoHeight * scale)
+                                    );
+                                    const ctx = canvas.getContext('2d');
+                                    if (!ctx) return;
+                                    ctx.drawImage(
+                                      v,
+                                      0,
+                                      0,
+                                      canvas.width,
+                                      canvas.height
+                                    );
+                                    const dataUrl = canvas.toDataURL(
+                                      'image/jpeg',
+                                      0.76
+                                    );
+                                    if (
+                                      dataUrl.startsWith(
+                                        'data:image/jpeg;base64,'
+                                      ) &&
+                                      dataUrl.length > 200
+                                    ) {
+                                      setCachedVideoPoster(msg.id, dataUrl);
+                                      setVideoPosterByMsgId((prev) =>
+                                        prev[msg.id]
+                                          ? prev
+                                          : { ...prev, [msg.id]: dataUrl }
+                                      );
+                                    }
+                                  } catch {
+                                    // ignore tainted/decoder frames
+                                  }
+                                }}
+                                onError={(e) => {
+                                  const videoEl = e.currentTarget;
+                                  const currentAttr =
+                                    videoEl.getAttribute('src') || '';
+                                  if (
+                                    currentAttr.includes('#t=') &&
+                                    videoEl.dataset.fragmentStripped !== '1'
+                                  ) {
+                                    videoEl.dataset.fragmentStripped = '1';
+                                    videoEl.src =
+                                      stripVideoPreviewFragment(currentAttr);
+                                    return;
+                                  }
+                                  if (
+                                    hasLocalCachedMedia &&
+                                    !mediaExpired &&
+                                    msg.media_url &&
+                                    videoEl.dataset.fallbackApplied !== '1'
+                                  ) {
+                                    videoEl.dataset.fallbackApplied = '1';
+                                    videoEl.src = buildVideoPreviewSrc(
+                                      msg.media_url
+                                    );
+                                    return;
+                                  }
+                                  if (!isUploadingVid) {
+                                    setBrokenMediaIds((prev) => ({
+                                      ...prev,
+                                      [msg.id]: true,
+                                    }));
+                                  }
+                                }}
+                                className={`block w-full min-h-[168px] max-h-[300px] object-cover pointer-events-none transition-all duration-300 ${
+                                  isBlurredVid
+                                    ? 'blur-[18px] scale-110 brightness-75'
+                                    : isUploadingVid
+                                      ? 'brightness-75'
+                                      : ''
+                                }`}
+                              />
+                            )}
+
+                            {/* Subtle Bottom Gradient Scrim for Crisp Badge & Timestamp Readability */}
+                            <div className="pointer-events-none absolute inset-x-0 bottom-0 h-16 bg-gradient-to-t from-black/75 via-black/30 to-transparent" />
+
+                            {/* Center Overlay: Circular Upload Ring / Download Spinner / Size Pill / White Play Circle */}
+                            <div className="absolute inset-0 flex items-center justify-center pointer-events-none">
+                              {isUploadingVid || isBusyDownload ? (
+                                <div
+                                  className="relative w-13 h-13 rounded-full bg-black/55 backdrop-blur-md border border-white/20 shadow-xl flex items-center justify-center pointer-events-auto"
+                                  title={
+                                    isBusyDownload
+                                      ? 'Tap to cancel download'
+                                      : 'Uploading video...'
+                                  }
+                                >
+                                  <svg
+                                    viewBox="0 0 48 48"
+                                    className={`w-12 h-12 ${
+                                      isUploadingVid ||
+                                      activeInlineDownload?.indeterminate
+                                        ? 'animate-spin'
+                                        : '-rotate-90'
+                                    }`}
+                                  >
+                                    <circle
+                                      cx="24"
+                                      cy="24"
+                                      r={ringRadius}
+                                      fill="none"
+                                      stroke="rgba(255,255,255,0.22)"
+                                      strokeWidth="2.8"
+                                    />
+                                    <circle
+                                      cx="24"
+                                      cy="24"
+                                      r={ringRadius}
+                                      fill="none"
+                                      stroke="#ffffff"
+                                      strokeWidth="2.8"
+                                      strokeLinecap="round"
+                                      strokeDasharray={
+                                        isUploadingVid ||
+                                        activeInlineDownload?.indeterminate
+                                          ? '36 92'
+                                          : `${ringCircumference}`
+                                      }
+                                      strokeDashoffset={
+                                        isUploadingVid ||
+                                        activeInlineDownload?.indeterminate
+                                          ? 0
+                                          : ringOffset
+                                      }
+                                      className="transition-[stroke-dashoffset] duration-200 ease-out"
+                                    />
+                                  </svg>
+                                  <X className="w-4.5 h-4.5 text-white absolute" />
+                                </div>
+                              ) : isBlurredVid ? (
+                                <div className="inline-flex items-center gap-2 px-4 py-2 rounded-full bg-black/62 hover:bg-black/72 backdrop-blur-md border border-white/15 text-white text-xs font-semibold shadow-xl tabular-nums active:scale-95 transition-transform">
+                                  <Download className="w-4 h-4 shrink-0" />
+                                  <span>{mediaFileSizeLabel || 'Video'}</span>
+                                </div>
+                              ) : (
+                                <div className="w-14 h-14 rounded-full bg-white/85 group-hover:bg-white text-[#0B141A] shadow-xl backdrop-blur-xs flex items-center justify-center transition-transform duration-150 group-active:scale-90">
+                                  <Play className="w-6 h-6 fill-current ml-0.5" />
+                                </div>
+                              )}
+                            </div>
+
+                            {/* Bottom-Left Overlay: 🎥 Duration Badge (or Live Progress) */}
+                            <div className="pointer-events-none absolute left-2.5 bottom-1.5 flex items-center gap-1 text-[11px] font-medium text-white drop-shadow-[0_1px_2px_rgba(0,0,0,0.85)] tabular-nums">
+                              <Video className="w-3.5 h-3.5 fill-white/90 text-white shrink-0" />
+                              <span>
+                                {isUploadingVid
+                                  ? videoDurationLabel || 'Sending...'
+                                  : isBusyDownload &&
+                                      !activeInlineDownload?.indeterminate
+                                    ? `${activeInlineDownload.percent}%`
+                                    : videoDurationLabel ||
+                                      (isBlurredVid ? 'Video' : '0:00')}
+                              </span>
+                            </div>
+
+                            {/* Bottom-Right Overlay: Timestamp + Read Ticks (for media-only bubbles) */}
+                            {overlayTimestampInsideMedia && (
+                              <div className="pointer-events-none absolute right-2 bottom-1.5 flex items-center gap-1 text-[10px] font-mono tabular-nums text-white/95 drop-shadow-[0_1px_2px_rgba(0,0,0,0.9)]">
+                                <span>{formatMessageTime(msg.created_at)}</span>
+                                {isMine && !isMsgDeleted && (
+                                  <MessageStatusTicks
+                                    status={resolveMessageStatus(msg)}
+                                    variant="bubble"
+                                  />
+                                )}
+                              </div>
+                            )}
+                          </div>
+                        );
+                      })()}
+
+                      {showMedia && resolvedMediaUrl && !isAudio && !isPdf && !isVideo && (() => {
+                        const isUploadingImg = Boolean(msg._isUploading);
+                        const isBusyDownload = Boolean(activeInlineDownload);
+                        const isBlurredImg =
+                          needsIncomingMediaDownload && !isUploadingImg;
+                        const photoSrc =
+                          cachedMediaByMsgId[msg.id]?.objectUrl ||
+                          msg.media_url ||
+                          '';
+                        const ringRadius = 20;
+                        const ringCircumference = 2 * Math.PI * ringRadius;
+                        const dlPct = activeInlineDownload?.percent ?? 0;
+                        const ringOffset =
+                          ringCircumference *
+                          (1 - Math.max(0.06, Math.min(1, dlPct / 100)));
+
+                        return (
+                          <div
+                            role="button"
+                            tabIndex={0}
+                            aria-label={
+                              isUploadingImg
+                                ? 'Sending photo'
+                                : isBusyDownload
+                                  ? 'Downloading photo'
+                                  : isBlurredImg
+                                    ? `Download photo${mediaFileSizeLabel ? ` (${mediaFileSizeLabel})` : ''}`
+                                    : 'View photo fullscreen'
+                            }
+                            onClick={(e) => {
+                              if (longPressTriggeredRef.current) {
+                                e.preventDefault();
+                                return;
+                              }
+                              if (hasSelection) {
+                                e.preventDefault();
+                                e.stopPropagation();
+                                toggleMessageSelection(msg.id);
+                                return;
+                              }
+                              if (isUploadingImg) return;
+                              e.stopPropagation();
+                              if (isBusyDownload) {
+                                handleCancelInlineMediaDownload(msg.id);
+                                return;
+                              }
+                              if (isBlurredImg) {
+                                void handleCacheIncomingMedia(msg, 'photo');
+                                return;
+                              }
+                              setLightboxMessage(msg);
+                            }}
+                            onKeyDown={(e) => {
+                              if (e.key === 'Enter' || e.key === ' ') {
+                                e.preventDefault();
+                                if (isUploadingImg) return;
+                                if (isBusyDownload) {
+                                  handleCancelInlineMediaDownload(msg.id);
+                                } else if (isBlurredImg) {
+                                  void handleCacheIncomingMedia(msg, 'photo');
+                                } else {
+                                  setLightboxMessage(msg);
+                                }
+                              }
+                            }}
+                            onContextMenu={(e) => {
+                              e.preventDefault();
+                              e.stopPropagation();
+                              openSelectionForMsg(msg.id, e.currentTarget);
+                            }}
+                            className={`relative block rounded-[13px] overflow-hidden bg-black/10 select-none no-native-callout ${
+                              isBlurredImg ? 'cursor-pointer' : 'cursor-zoom-in'
+                            }`}
                           >
                             <img
-                              key={
-                                cachedMediaByMsgId[msg.id]?.objectUrl ||
-                                msg.media_url ||
-                                msg.id
+                              key={photoSrc || msg.id}
+                              src={photoSrc}
+                              alt={
+                                isUploadingImg
+                                  ? 'Sending family photo'
+                                  : 'Shared family photo'
                               }
-                              src={
-                                cachedMediaByMsgId[msg.id]?.objectUrl ||
-                                msg.media_url ||
-                                ''
-                              }
-                              alt="Shared family photo"
                               loading="eager"
                               decoding="sync"
                               draggable={false}
@@ -3924,18 +5159,107 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
                                   imgEl.src = msg.media_url;
                                   return;
                                 }
-                                if (!hasLocalCachedMedia) {
+                                if (!hasLocalCachedMedia && !isUploadingImg) {
                                   setBrokenMediaIds((prev) => ({
                                     ...prev,
                                     [msg.id]: true,
                                   }));
                                 }
                               }}
-                              className="block max-h-72 w-full object-cover rounded-xl select-none pointer-events-none"
+                              className={`block max-h-72 min-w-[180px] w-full object-cover select-none pointer-events-none transition-all duration-300 ${
+                                isBlurredImg
+                                  ? 'blur-[18px] scale-110 brightness-90'
+                                  : isUploadingImg
+                                    ? 'brightness-75'
+                                    : ''
+                              }`}
                             />
+
+                            {/* Bottom gradient scrim when timestamp overlays inside photo */}
+                            {overlayTimestampInsideMedia && (
+                              <div className="pointer-events-none absolute inset-x-0 bottom-0 h-12 bg-gradient-to-t from-black/65 via-black/25 to-transparent" />
+                            )}
+
+                            {/* Upload Ring / Download Spinner / WhatsApp Blur Size Pill */}
+                            {(isUploadingImg ||
+                              isBusyDownload ||
+                              isBlurredImg) && (
+                              <div className="absolute inset-0 flex items-center justify-center bg-black/15">
+                                {isUploadingImg || isBusyDownload ? (
+                                  <div
+                                    className="relative w-13 h-13 rounded-full bg-black/55 backdrop-blur-md border border-white/20 shadow-xl flex items-center justify-center"
+                                    title={
+                                      isBusyDownload
+                                        ? 'Tap to cancel download'
+                                        : 'Sending photo...'
+                                    }
+                                  >
+                                    <svg
+                                      viewBox="0 0 48 48"
+                                      className={`w-12 h-12 ${
+                                        isUploadingImg ||
+                                        activeInlineDownload?.indeterminate
+                                          ? 'animate-spin'
+                                          : '-rotate-90'
+                                      }`}
+                                    >
+                                      <circle
+                                        cx="24"
+                                        cy="24"
+                                        r={ringRadius}
+                                        fill="none"
+                                        stroke="rgba(255,255,255,0.22)"
+                                        strokeWidth="2.8"
+                                      />
+                                      <circle
+                                        cx="24"
+                                        cy="24"
+                                        r={ringRadius}
+                                        fill="none"
+                                        stroke="#ffffff"
+                                        strokeWidth="2.8"
+                                        strokeLinecap="round"
+                                        strokeDasharray={
+                                          isUploadingImg ||
+                                          activeInlineDownload?.indeterminate
+                                            ? '36 92'
+                                            : `${ringCircumference}`
+                                        }
+                                        strokeDashoffset={
+                                          isUploadingImg ||
+                                          activeInlineDownload?.indeterminate
+                                            ? 0
+                                            : ringOffset
+                                        }
+                                        className="transition-[stroke-dashoffset] duration-200 ease-out"
+                                      />
+                                    </svg>
+                                    <X className="w-4.5 h-4.5 text-white absolute" />
+                                  </div>
+                                ) : (
+                                  <div className="inline-flex items-center gap-2 px-4 py-2 rounded-full bg-black/62 hover:bg-black/72 backdrop-blur-md border border-white/15 text-white text-xs font-semibold shadow-xl tabular-nums active:scale-95 transition-transform">
+                                    <Download className="w-4 h-4 shrink-0" />
+                                    <span>{mediaFileSizeLabel || 'Photo'}</span>
+                                  </div>
+                                )}
+                              </div>
+                            )}
+
+                            {/* Bottom-Right Overlay: Timestamp + Read Ticks (media-only photo) */}
+                            {overlayTimestampInsideMedia && (
+                              <div className="pointer-events-none absolute right-2 bottom-1.5 flex items-center gap-1 text-[10px] font-mono tabular-nums text-white/95 drop-shadow-[0_1px_2px_rgba(0,0,0,0.9)]">
+                                <span>{formatMessageTime(msg.created_at)}</span>
+                                {isMine && !isMsgDeleted && (
+                                  <MessageStatusTicks
+                                    status={resolveMessageStatus(msg)}
+                                    variant="bubble"
+                                  />
+                                )}
+                              </div>
+                            )}
                           </div>
-                        )
-                      )}
+                        );
+                      })()}
 
                       {!hasLocalCachedMedia &&
                         msg.media_url &&
@@ -4322,69 +5646,90 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
                     </>
                   )}
 
-                  <div
-                    className={`flex items-center gap-2 text-[10px] font-mono tabular-nums ${
-                      translatableText && !isTranslationOpen
-                        ? 'justify-between'
-                        : 'justify-end'
-                    } ${
-                      isMine
-                        ? activeTheme.outgoingTimestampClass
-                        : activeTheme.incomingTimestampClass
-                    }`}
-                  >
-                    {translatableText && !isTranslationOpen && (
-                      <button
-                        type="button"
-                        disabled={isTranslating}
-                        onTouchStart={(e) => e.stopPropagation()}
-                        onTouchEnd={(e) => e.stopPropagation()}
-                        onMouseDown={(e) => e.stopPropagation()}
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          if (hasSelection) {
-                            toggleMessageSelection(msg.id);
-                            return;
-                          }
-                          void handleToggleTranslate(msg.id, translatableText);
-                        }}
-                        aria-label="Translate message to Hindi"
-                        title="हिन्दी में देखें"
-                        className={`inline-flex items-center gap-1 font-sans text-[11px] font-medium transition-opacity active:opacity-70 disabled:opacity-65 ${
-                          isMine
-                            ? activeTheme.outgoingTranslateBtnClass
-                            : activeTheme.incomingTranslateBtnClass
-                        }`}
-                      >
-                        {isTranslating ? (
-                          <>
-                            <Loader2 className="w-3 h-3 animate-spin" />
-                            <span>Translating...</span>
-                          </>
-                        ) : translateError ? (
-                          <span
-                            className={
-                              isMine ? 'text-amber-200' : 'text-red-500'
+                  {!overlayTimestampInsideMedia && (
+                    <div
+                      className={`flex items-center gap-2 text-[10px] font-mono tabular-nums ${
+                        translatableText && !isTranslationOpen
+                          ? 'justify-between'
+                          : 'justify-end'
+                      } ${
+                        isMine
+                          ? activeTheme.outgoingTimestampClass
+                          : activeTheme.incomingTimestampClass
+                      }`}
+                    >
+                      {translatableText && !isTranslationOpen && (
+                        <button
+                          type="button"
+                          disabled={isTranslating}
+                          onTouchStart={(e) => e.stopPropagation()}
+                          onTouchEnd={(e) => e.stopPropagation()}
+                          onMouseDown={(e) => e.stopPropagation()}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            if (hasSelection) {
+                              toggleMessageSelection(msg.id);
+                              return;
                             }
-                          >
-                            Retry Translate
-                          </span>
-                        ) : (
-                          <span>🌐 Translate</span>
-                        )}
-                      </button>
-                    )}
-
-                    <div className="flex items-center gap-1 ml-auto shrink-0">
-                      <span>{formatMessageTime(msg.created_at)}</span>
-                      {isMine && !isMsgDeleted && (
-                        <MessageStatusTicks
-                          status={resolveMessageStatus(msg)}
-                          variant="bubble"
-                        />
+                            void handleToggleTranslate(msg.id, translatableText);
+                          }}
+                          aria-label="Translate message to Hindi"
+                          title="हिन्दी में देखें"
+                          className={`inline-flex items-center gap-1 font-sans text-[11px] font-medium transition-opacity active:opacity-70 disabled:opacity-65 ${
+                            isMine
+                              ? activeTheme.outgoingTranslateBtnClass
+                              : activeTheme.incomingTranslateBtnClass
+                          }`}
+                        >
+                          {isTranslating ? (
+                            <>
+                              <Loader2 className="w-3 h-3 animate-spin" />
+                              <span>Translating...</span>
+                            </>
+                          ) : translateError ? (
+                            <span
+                              className={
+                                isMine ? 'text-amber-200' : 'text-red-500'
+                              }
+                            >
+                              Retry Translate
+                            </span>
+                          ) : (
+                            <span>🌐 Translate</span>
+                          )}
+                        </button>
                       )}
+
+                      <div className="flex items-center gap-1 ml-auto shrink-0">
+                        <span>{formatMessageTime(msg.created_at)}</span>
+                        {isMine && !isMsgDeleted && (
+                          <MessageStatusTicks
+                            status={resolveMessageStatus(msg)}
+                            variant="bubble"
+                          />
+                        )}
+                      </div>
                     </div>
-                  </div>
+                  )}
+                </div>
+
+                  {!isMine && canQuickForwardMedia && (
+                    <button
+                      type="button"
+                      onTouchStart={(e) => e.stopPropagation()}
+                      onTouchEnd={(e) => e.stopPropagation()}
+                      onMouseDown={(e) => e.stopPropagation()}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        openForwardModal([msg]);
+                      }}
+                      aria-label={isVideo ? 'Forward video' : 'Forward photo'}
+                      title="Forward"
+                      className="w-8 h-8 rounded-full bg-black/45 hover:bg-black/65 text-white border border-white/15 shadow-sm backdrop-blur-xs flex items-center justify-center shrink-0 active:scale-90 transition-all"
+                    >
+                      <Forward className="w-4 h-4" />
+                    </button>
+                  )}
                 </div>
 
                 {/* Reaction Badges Below Bubble */}
@@ -5100,86 +6445,283 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
         </div>
       </div>
 
-      {/* Full-Screen Photo Viewer / Lightbox Modal */}
+      {/* Full-Screen Photo & Video Lightbox Player */}
       {lightboxMessage &&
         (cachedMediaByMsgId[lightboxMessage.id]?.objectUrl ||
-          lightboxMessage.media_url) && (
-        <div
-          role="dialog"
-          aria-modal="true"
-          aria-label="Full screen photo viewer"
-          onClick={() => setLightboxMessage(null)}
-          onContextMenu={(e) => e.preventDefault()}
-          className="fixed inset-0 z-50 bg-black/95 flex flex-col select-none no-native-callout"
-        >
-          {/* Lightbox Header */}
-          <div
-            onClick={(e) => e.stopPropagation()}
-            className="px-4 pb-3 pt-safe-header flex items-center justify-between gap-3 text-white bg-black/40 shrink-0"
-          >
-            <div className="min-w-0">
-              <p className="text-sm font-semibold truncate">
-                {lightboxMessage.sender_id === currentUser.id
-                  ? 'You'
-                  : peer.full_name}
-              </p>
-              <p className="text-[11px] font-mono text-white/75 tabular-nums">
-                {formatMessageTime(lightboxMessage.created_at)}
-              </p>
-            </div>
+          lightboxMessage.media_url) && (() => {
+          const lbCached = cachedMediaByMsgId[lightboxMessage.id];
+          const lbSrc = stripVideoPreviewFragment(
+            lbCached?.objectUrl || lightboxMessage.media_url || ''
+          );
+          const isLbVideo = lbCached
+            ? lbCached.kind === 'video'
+            : isVideoMedia(lightboxMessage);
+          const lbPoster = videoPosterByMsgId[lightboxMessage.id] || undefined;
+          const lbCaption = lightboxMessage.content
+            ? parseQuotedContent(lightboxMessage.content).body ||
+              lightboxMessage.content
+            : '';
+          const safeDuration =
+            Number.isFinite(lightboxVideoDuration) && lightboxVideoDuration > 0
+              ? lightboxVideoDuration
+              : 0;
+          const safeCurrent = Math.max(
+            0,
+            Math.min(
+              safeDuration || lightboxVideoCurrentTime || 0,
+              lightboxVideoCurrentTime || 0
+            )
+          );
+          const toggleLightboxVideoPlayback = () => {
+            const v = lightboxVideoRef.current;
+            if (!v) return;
+            if (v.paused || v.ended) {
+              if (v.ended) v.currentTime = 0;
+              void v.play().catch(() => undefined);
+            } else {
+              v.pause();
+            }
+          };
 
-            <div className="flex items-center gap-1.5 shrink-0">
-              <button
-                type="button"
-                disabled={downloadingMedia}
-                onClick={() => void handleDownloadMediaCleanly(lightboxMessage)}
-                aria-label="Save photo"
-                title="Save photo"
-                className="min-h-[44px] min-w-[44px] rounded-xl bg-white/10 hover:bg-white/20 text-white flex items-center justify-center disabled:opacity-50"
-              >
-                {downloadingMedia ? (
-                  <Loader2 className="w-5 h-5 animate-spin" />
-                ) : (
-                  <Download className="w-5 h-5" />
-                )}
-              </button>
-              <button
-                type="button"
-                onClick={() => setLightboxMessage(null)}
-                aria-label="Close photo viewer"
-                className="min-h-[44px] min-w-[44px] rounded-xl bg-white/10 hover:bg-white/20 text-white flex items-center justify-center"
-              >
-                <X className="w-5 h-5" />
-              </button>
-            </div>
-          </div>
-
-          {/* Full-screen centered photo */}
-          <div className="flex-1 min-h-0 flex items-center justify-center p-3 sm:p-6">
-            <img
-              src={
-                cachedMediaByMsgId[lightboxMessage.id]?.objectUrl ||
-                lightboxMessage.media_url ||
-                ''
-              }
-              alt="Full screen family photo"
-              draggable={false}
-              onClick={(e) => e.stopPropagation()}
-              className="max-h-full max-w-full object-contain rounded-xl select-none pointer-events-none"
-            />
-          </div>
-
-          {lightboxMessage.content && (
+          return (
             <div
-              onClick={(e) => e.stopPropagation()}
-              className="px-5 py-3 bg-black/60 text-white text-sm text-center max-h-28 overflow-y-auto shrink-0"
+              role="dialog"
+              aria-modal="true"
+              aria-label={
+                isLbVideo
+                  ? 'Full screen video player'
+                  : 'Full screen photo viewer'
+              }
+              onClick={() => {
+                if (!isLbVideo) setLightboxMessage(null);
+              }}
+              onContextMenu={(e) => e.preventDefault()}
+              className="fixed inset-0 z-50 bg-black flex flex-col select-none no-native-callout"
             >
-              {parseQuotedContent(lightboxMessage.content).body ||
-                lightboxMessage.content}
+              {/* Lightbox Header */}
+              <div
+                onClick={(e) => e.stopPropagation()}
+                className={`px-3 sm:px-4 pb-3 pt-safe-header flex items-center justify-between gap-3 text-white bg-gradient-to-b from-black/80 via-black/45 to-transparent shrink-0 z-10 transition-opacity duration-200 ${
+                  isLbVideo && !lightboxVideoHudVisible && lightboxVideoPlaying
+                    ? 'opacity-0 pointer-events-none'
+                    : 'opacity-100'
+                }`}
+              >
+                <div className="flex items-center gap-2 min-w-0">
+                  <button
+                    type="button"
+                    onClick={() => setLightboxMessage(null)}
+                    aria-label="Back to chat"
+                    className="min-h-[42px] min-w-[42px] rounded-full hover:bg-white/15 text-white flex items-center justify-center shrink-0 active:scale-95 transition-all"
+                  >
+                    <ArrowLeft className="w-5 h-5" />
+                  </button>
+                  <div className="min-w-0">
+                    <p className="text-sm font-semibold truncate">
+                      {lightboxMessage.sender_id === currentUser.id
+                        ? 'You'
+                        : peer.full_name}
+                    </p>
+                    <p className="text-[11px] font-mono text-white/75 tabular-nums">
+                      {formatMessageTime(lightboxMessage.created_at)}
+                    </p>
+                  </div>
+                </div>
+
+                <div className="flex items-center gap-1.5 shrink-0">
+                  {isMessageEligibleForForward(lightboxMessage) && (
+                    <button
+                      type="button"
+                      onClick={() => openForwardModal([lightboxMessage])}
+                      aria-label={isLbVideo ? 'Forward video' : 'Forward photo'}
+                      title="Forward"
+                      className="min-h-[42px] min-w-[42px] rounded-full bg-white/12 hover:bg-white/22 text-white flex items-center justify-center active:scale-95 transition-all"
+                    >
+                      <Forward className="w-5 h-5" />
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    disabled={downloadingMedia}
+                    onClick={() =>
+                      void handleDownloadMediaCleanly(lightboxMessage)
+                    }
+                    aria-label={isLbVideo ? 'Save video' : 'Save photo'}
+                    title="Save to Phone Downloads"
+                    className="min-h-[42px] min-w-[42px] rounded-full bg-white/12 hover:bg-white/22 text-white flex items-center justify-center disabled:opacity-50 active:scale-95 transition-all"
+                  >
+                    {downloadingMedia ? (
+                      <Loader2 className="w-5 h-5 animate-spin" />
+                    ) : (
+                      <Download className="w-5 h-5" />
+                    )}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setLightboxMessage(null)}
+                    aria-label={
+                      isLbVideo ? 'Close video player' : 'Close photo viewer'
+                    }
+                    className="min-h-[42px] min-w-[42px] rounded-full bg-white/12 hover:bg-white/22 text-white flex items-center justify-center active:scale-95 transition-all"
+                  >
+                    <X className="w-5 h-5" />
+                  </button>
+                </div>
+              </div>
+
+              {/* Center Stage: Video Player OR Photo */}
+              {isLbVideo ? (
+                <div
+                  className="relative flex-1 min-h-0 flex items-center justify-center px-1 sm:px-6 cursor-pointer"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    if (!lightboxVideoHudVisible) {
+                      setLightboxVideoHudVisible(true);
+                    } else {
+                      toggleLightboxVideoPlayback();
+                    }
+                  }}
+                >
+                  <video
+                    ref={lightboxVideoRef}
+                    key={lbSrc}
+                    src={lbSrc}
+                    poster={lbPoster}
+                    autoPlay
+                    playsInline
+                    preload="auto"
+                    controlsList="nodownload"
+                    onPlay={() => setLightboxVideoPlaying(true)}
+                    onPause={() => {
+                      setLightboxVideoPlaying(false);
+                      setLightboxVideoHudVisible(true);
+                    }}
+                    onEnded={() => {
+                      setLightboxVideoPlaying(false);
+                      setLightboxVideoHudVisible(true);
+                    }}
+                    onLoadedMetadata={(e) => {
+                      const dur = e.currentTarget.duration;
+                      if (Number.isFinite(dur) && dur > 0) {
+                        setLightboxVideoDuration(dur);
+                        setCachedVideoDuration(lightboxMessage.id, dur);
+                        setVideoDurationByMsgId((prev) =>
+                          prev[lightboxMessage.id] === dur
+                            ? prev
+                            : { ...prev, [lightboxMessage.id]: dur }
+                        );
+                      }
+                    }}
+                    onTimeUpdate={(e) => {
+                      setLightboxVideoCurrentTime(e.currentTarget.currentTime);
+                    }}
+                    onError={(e) => {
+                      const v = e.currentTarget;
+                      if (
+                        lbCached?.objectUrl &&
+                        lightboxMessage.media_url &&
+                        v.dataset.fallbackApplied !== '1'
+                      ) {
+                        v.dataset.fallbackApplied = '1';
+                        v.src = stripVideoPreviewFragment(
+                          lightboxMessage.media_url
+                        );
+                      }
+                    }}
+                    className="max-h-full max-w-full object-contain rounded-lg"
+                  />
+
+                  {/* Big translucent Play button when paused */}
+                  {!lightboxVideoPlaying && (
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        toggleLightboxVideoPlayback();
+                      }}
+                      aria-label="Play video"
+                      className="absolute w-16 h-16 rounded-full bg-white/85 hover:bg-white text-[#0B141A] shadow-2xl backdrop-blur-xs flex items-center justify-center active:scale-90 transition-transform"
+                    >
+                      <Play className="w-7 h-7 fill-current ml-0.5" />
+                    </button>
+                  )}
+                </div>
+              ) : (
+                <div className="flex-1 min-h-0 flex items-center justify-center p-3 sm:p-6">
+                  <img
+                    src={lbSrc}
+                    alt="Full screen family photo"
+                    draggable={false}
+                    onClick={(e) => e.stopPropagation()}
+                    className="max-h-full max-w-full object-contain rounded-xl select-none pointer-events-none"
+                  />
+                </div>
+              )}
+
+              {/* Bottom Controls Bar (Video seek bar + play/pause) & Optional Caption */}
+              <div
+                onClick={(e) => e.stopPropagation()}
+                className={`shrink-0 z-10 bg-gradient-to-t from-black/85 via-black/60 to-transparent transition-opacity duration-200 ${
+                  isLbVideo && !lightboxVideoHudVisible && lightboxVideoPlaying
+                    ? 'opacity-0 pointer-events-none'
+                    : 'opacity-100'
+                }`}
+              >
+                {lbCaption && (
+                  <div className="px-5 pt-2 pb-1.5 text-white text-sm text-center max-h-24 overflow-y-auto">
+                    {lbCaption}
+                  </div>
+                )}
+
+                {isLbVideo && (
+                  <div className="px-4 pt-2 pb-5 flex items-center gap-3 text-white">
+                    <button
+                      type="button"
+                      onClick={toggleLightboxVideoPlayback}
+                      aria-label={
+                        lightboxVideoPlaying ? 'Pause video' : 'Play video'
+                      }
+                      className="w-10 h-10 rounded-full bg-white/15 hover:bg-white/25 flex items-center justify-center shrink-0 active:scale-95 transition-all"
+                    >
+                      {lightboxVideoPlaying ? (
+                        <Pause className="w-5 h-5 fill-current" />
+                      ) : (
+                        <Play className="w-5 h-5 fill-current ml-0.5" />
+                      )}
+                    </button>
+
+                    <span className="text-[11px] font-mono tabular-nums text-white/90 w-9 text-right shrink-0">
+                      {formatCompactVideoDuration(
+                        safeCurrent > 0 ? Math.floor(safeCurrent) || 1 : 0
+                      ) || '0:00'}
+                    </span>
+
+                    <input
+                      type="range"
+                      min={0}
+                      max={safeDuration > 0 ? safeDuration : 1}
+                      step={0.05}
+                      value={safeDuration > 0 ? safeCurrent : 0}
+                      aria-label="Seek video"
+                      onChange={(e) => {
+                        const nextTime = Number(e.target.value);
+                        setLightboxVideoCurrentTime(nextTime);
+                        if (lightboxVideoRef.current) {
+                          lightboxVideoRef.current.currentTime = nextTime;
+                        }
+                      }}
+                      className="flex-1 h-1.5 rounded-full appearance-none bg-white/30 accent-[#22C55E] cursor-pointer"
+                    />
+
+                    <span className="text-[11px] font-mono tabular-nums text-white/80 w-9 shrink-0">
+                      {formatCompactVideoDuration(safeDuration) || '0:00'}
+                    </span>
+                  </div>
+                )}
+              </div>
             </div>
-          )}
-        </div>
-      )}
+          );
+        })()}
 
       {/* WhatsApp-Style "Delete message?" Confirmation Dialog */}
       {deleteDialogMessages.length > 0 && (
@@ -5445,6 +6987,355 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
           </div>
         </div>
       )}
+
+      {/* WhatsApp-Style "Forward to..." Multi-Select Modal / Sheet */}
+      {forwardMessages.length > 0 && (() => {
+        const primaryForwardMsg = forwardMessages[0];
+        const primaryCached = cachedMediaByMsgId[primaryForwardMsg.id];
+        const primaryIsVideo = primaryCached
+          ? primaryCached.kind === 'video'
+          : isVideoMedia(primaryForwardMsg);
+        const primaryIsAudio = primaryCached
+          ? primaryCached.kind === 'voice'
+          : isVoiceNoteMedia(primaryForwardMsg);
+        const primaryIsPdf = primaryCached
+          ? primaryCached.kind === 'pdf'
+          : isPdfDocumentMedia(primaryForwardMsg);
+        const primaryIsPhoto = Boolean(
+          (primaryCached?.objectUrl || primaryForwardMsg.media_url) &&
+            !primaryIsVideo &&
+            !primaryIsAudio &&
+            !primaryIsPdf
+        );
+        const primaryPreviewSrc =
+          primaryCached?.objectUrl || primaryForwardMsg.media_url || '';
+        const primaryPoster =
+          videoPosterByMsgId[primaryForwardMsg.id] || undefined;
+
+        const selectedMemberNames = forwardSelectedRecipientIds
+          .map(
+            (id) =>
+              forwardRecipients.find((r) => r.id === id)?.full_name || ''
+          )
+          .filter(Boolean);
+        const selectedNamesSummary =
+          selectedMemberNames.length <= 2
+            ? selectedMemberNames.join(', ')
+            : `${selectedMemberNames.slice(0, 2).join(', ')} +${
+                selectedMemberNames.length - 2
+              } more`;
+
+        return (
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="forward-to-modal-title"
+            data-whatsapp-selection-ui="true"
+            onClick={() => {
+              if (!forwardingBusy) setForwardMessages([]);
+            }}
+            className="fixed inset-0 z-[70] bg-black/60 backdrop-blur-[2px] flex items-end sm:items-center justify-center sm:p-4"
+          >
+            <div
+              onClick={(e) => e.stopPropagation()}
+              className="w-full sm:max-w-[440px] max-h-[88dvh] sm:max-h-[82dvh] rounded-t-3xl sm:rounded-3xl bg-white border border-[#E2EBE4] shadow-2xl flex flex-col overflow-hidden"
+            >
+              {/* Drag indicator bar on mobile */}
+              <div className="flex justify-center pt-2 pb-0.5 sm:hidden shrink-0">
+                <span className="w-10 h-1 rounded-full bg-[#CBD9CE]" />
+              </div>
+
+              {/* Header */}
+              <div className="px-3.5 py-3 border-b border-[#E2EBE4] flex items-center justify-between gap-2 shrink-0 bg-[#FAFBF9]">
+                <div className="flex items-center gap-2 min-w-0">
+                  <button
+                    type="button"
+                    disabled={forwardingBusy}
+                    onClick={() => setForwardMessages([])}
+                    aria-label="Close forward sheet"
+                    className="min-h-[40px] min-w-[40px] rounded-full hover:bg-[#E8F1EB] text-[#0F2419] flex items-center justify-center active:scale-95 transition-all disabled:opacity-50"
+                  >
+                    <ArrowLeft className="w-5 h-5" />
+                  </button>
+                  <div className="min-w-0">
+                    <h3
+                      id="forward-to-modal-title"
+                      className="text-base font-bold text-[#0F2419] leading-tight truncate"
+                    >
+                      Forward to...
+                    </h3>
+                    <p className="text-[11px] text-[#4A6355] truncate">
+                      {forwardSelectedRecipientIds.length > 0
+                        ? `${forwardSelectedRecipientIds.length} member${
+                            forwardSelectedRecipientIds.length === 1 ? '' : 's'
+                          } selected`
+                        : forwardMessages.length > 1
+                          ? `${forwardMessages.length} messages selected`
+                          : 'Select one or more family members'}
+                    </p>
+                  </div>
+                </div>
+
+                {forwardSelectedRecipientIds.length > 0 ? (
+                  <button
+                    type="button"
+                    disabled={forwardingBusy}
+                    onClick={() => setForwardSelectedRecipientIds([])}
+                    className="px-2.5 py-1.5 rounded-xl text-xs font-semibold text-[#15803D] hover:bg-[#DCFCE7]/70 transition-colors disabled:opacity-50 shrink-0"
+                  >
+                    Clear
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    disabled={forwardingBusy}
+                    onClick={() => setForwardMessages([])}
+                    aria-label="Dismiss"
+                    className="min-h-[38px] min-w-[38px] rounded-full hover:bg-[#E8F1EB] text-[#4A6355] flex items-center justify-center transition-colors disabled:opacity-50 shrink-0"
+                  >
+                    <X className="w-4 h-4" />
+                  </button>
+                )}
+              </div>
+
+              {/* Search Bar */}
+              <div className="px-3.5 py-2.5 border-b border-[#E2EBE4] bg-white shrink-0">
+                <div className="relative flex items-center">
+                  <Search className="w-4 h-4 text-[#5F7A6B] absolute left-3.5 pointer-events-none" />
+                  <input
+                    type="text"
+                    value={forwardSearchQuery}
+                    onChange={(e) => setForwardSearchQuery(e.target.value)}
+                    disabled={forwardingBusy}
+                    placeholder="Search family members..."
+                    aria-label="Search family members"
+                    className="w-full min-h-[42px] pl-10 pr-9 py-2 rounded-full bg-[#F2F6F3] border border-[#DCE7DF] text-sm text-[#0F2419] placeholder:text-[#6B8576] focus:outline-none focus:ring-2 focus:ring-[#15803D]/40 focus:border-[#15803D] transition-all"
+                  />
+                  {forwardSearchQuery && (
+                    <button
+                      type="button"
+                      onClick={() => setForwardSearchQuery('')}
+                      aria-label="Clear search"
+                      className="absolute right-2.5 w-6 h-6 rounded-full bg-[#DCE7DF] hover:bg-[#CBD9CE] text-[#0F2419] flex items-center justify-center"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              {/* Scrollable Approved Family Members List */}
+              <div className="flex-1 min-h-0 overflow-y-auto px-2 py-2 space-y-0.5 bg-white">
+                {forwardLoadingRecipients ? (
+                  <div className="py-12 flex flex-col items-center justify-center gap-2.5 text-[#4A6355]">
+                    <Loader2 className="w-6 h-6 animate-spin text-[#15803D]" />
+                    <span className="text-xs font-medium">
+                      Loading approved family members...
+                    </span>
+                  </div>
+                ) : filteredForwardRecipients.length === 0 ? (
+                  <div className="py-12 px-4 text-center space-y-1.5">
+                    <p className="text-sm font-semibold text-[#0F2419]">
+                      {forwardSearchQuery.trim()
+                        ? 'No matching family members'
+                        : 'No accepted family chats yet'}
+                    </p>
+                    <p className="text-xs text-[#5F7A6B] leading-relaxed">
+                      {forwardLoadError ||
+                        (forwardSearchQuery.trim()
+                          ? 'Try a different name or relation.'
+                          : 'Accept a chat request with a verified family member to forward media.')}
+                    </p>
+                  </div>
+                ) : (
+                  <>
+                    {forwardLoadError && (
+                      <div className="mx-1.5 mb-2 px-3 py-2 rounded-xl bg-amber-50 border border-amber-200 text-[11px] text-amber-800">
+                        {forwardLoadError}
+                      </div>
+                    )}
+                    {filteredForwardRecipients.map((member) => {
+                      const isTicked = forwardSelectedRecipientIds.includes(
+                        member.id
+                      );
+                      const relationLabel =
+                        formatMemberRelationAndTitle(member);
+                      const isCurrentPeer = member.id === peer.id;
+
+                      return (
+                        <button
+                          key={member.id}
+                          type="button"
+                          disabled={forwardingBusy}
+                          onClick={() => toggleForwardRecipient(member.id)}
+                          aria-pressed={isTicked}
+                          className={`w-full min-h-[60px] px-2.5 py-2 rounded-2xl flex items-center justify-between gap-3 text-left transition-colors active:scale-[0.99] disabled:opacity-60 ${
+                            isTicked
+                              ? 'bg-[#DCFCE7]/55 hover:bg-[#DCFCE7]/75'
+                              : 'hover:bg-[#F2F6F3]'
+                          }`}
+                        >
+                          <div className="flex items-center gap-3 min-w-0">
+                            <Avatar
+                              src={member.avatar_url}
+                              name={member.full_name}
+                              size="md"
+                              className="shrink-0"
+                            />
+                            <div className="min-w-0">
+                              <div className="flex items-center gap-1.5 min-w-0">
+                                <span className="text-sm font-semibold text-[#0F2419] truncate">
+                                  {member.full_name}
+                                </span>
+                                {isCurrentPeer && (
+                                  <span className="text-[10px] font-medium text-[#15803D] bg-[#DCFCE7] px-1.5 py-0.5 rounded-md shrink-0">
+                                    Current
+                                  </span>
+                                )}
+                              </div>
+                              <p className="text-xs text-[#5F7A6B] truncate">
+                                {relationLabel || 'Approved family member'}
+                              </p>
+                            </div>
+                          </div>
+
+                          <span
+                            aria-hidden="true"
+                            className={`w-6 h-6 rounded-full border-2 flex items-center justify-center shrink-0 transition-all ${
+                              isTicked
+                                ? 'bg-[#15803D] border-[#15803D] text-white scale-105 shadow-xs'
+                                : 'border-[#B7C9BC] bg-white'
+                            }`}
+                          >
+                            {isTicked && (
+                              <Check className="w-3.5 h-3.5 stroke-[3]" />
+                            )}
+                          </span>
+                        </button>
+                      );
+                    })}
+
+                    {forwardUnacceptedCount > 0 &&
+                      !forwardSearchQuery.trim() && (
+                        <p className="px-3 pt-2 pb-1 text-[11px] text-[#6B8576] text-center">
+                          {forwardUnacceptedCount} other verified member
+                          {forwardUnacceptedCount === 1 ? '' : 's'} hidden until
+                          chat request is accepted.
+                        </p>
+                      )}
+                  </>
+                )}
+              </div>
+
+              {/* Sticky Bottom Bar: Media Thumbnail Preview + Optional Caption + Green Send (➤) */}
+              <div className="border-t border-[#E2EBE4] bg-[#FAFBF9] px-3 pt-2.5 pb-[max(0.75rem,env(safe-area-inset-bottom))] space-y-2 shrink-0">
+                {selectedMemberNames.length > 0 && (
+                  <div className="flex items-center justify-between gap-2 px-1">
+                    <p className="text-[11px] font-semibold text-[#15803D] truncate">
+                      To: {selectedNamesSummary}
+                    </p>
+                    <span className="text-[10px] font-mono text-[#5F7A6B] shrink-0">
+                      Zero duplicate storage
+                    </span>
+                  </div>
+                )}
+
+                <div className="flex items-center gap-2">
+                  {/* Compact Thumbnail Preview */}
+                  <div className="relative w-11 h-11 rounded-xl overflow-hidden bg-[#0F2419] border border-[#D4E2D8] shrink-0 flex items-center justify-center">
+                    {primaryIsPhoto && primaryPreviewSrc ? (
+                      <img
+                        src={primaryPreviewSrc}
+                        alt="Photo preview"
+                        className="w-full h-full object-cover"
+                      />
+                    ) : primaryIsVideo ? (
+                      <>
+                        {primaryPoster ? (
+                          <img
+                            src={primaryPoster}
+                            alt="Video preview"
+                            className="w-full h-full object-cover"
+                          />
+                        ) : primaryPreviewSrc ? (
+                          <video
+                            src={buildVideoPreviewSrc(primaryPreviewSrc)}
+                            muted
+                            playsInline
+                            preload="metadata"
+                            className="w-full h-full object-cover pointer-events-none"
+                          />
+                        ) : null}
+                        <span className="absolute inset-0 bg-black/25 flex items-center justify-center text-white">
+                          <Video className="w-4 h-4 drop-shadow" />
+                        </span>
+                      </>
+                    ) : primaryIsPdf ? (
+                      <FileText className="w-5 h-5 text-emerald-300" />
+                    ) : primaryIsAudio ? (
+                      <Mic className="w-5 h-5 text-emerald-300" />
+                    ) : (
+                      <MessageSquare className="w-5 h-5 text-emerald-300" />
+                    )}
+
+                    {forwardMessages.length > 1 && (
+                      <span className="absolute bottom-0.5 right-0.5 px-1 rounded bg-black/80 text-[9px] font-mono font-bold text-white leading-tight">
+                        ×{forwardMessages.length}
+                      </span>
+                    )}
+                  </div>
+
+                  {/* Optional Caption Input */}
+                  <input
+                    type="text"
+                    value={forwardCaption}
+                    maxLength={500}
+                    disabled={forwardingBusy}
+                    onChange={(e) => setForwardCaption(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (
+                        e.key === 'Enter' &&
+                        !e.shiftKey &&
+                        forwardSelectedRecipientIds.length > 0 &&
+                        !forwardingBusy
+                      ) {
+                        e.preventDefault();
+                        void handleConfirmForward();
+                      }
+                    }}
+                    placeholder="Add a message..."
+                    aria-label="Add an optional message"
+                    className="flex-1 min-w-0 min-h-[44px] px-3.5 py-2 rounded-full bg-white border border-[#D4E2D8] text-sm text-[#0F2419] placeholder:text-[#6B8576] focus:outline-none focus:ring-2 focus:ring-[#15803D]/40 focus:border-[#15803D] transition-all"
+                  />
+
+                  {/* Green Send (➤) Button */}
+                  <button
+                    type="button"
+                    disabled={
+                      forwardingBusy ||
+                      forwardSelectedRecipientIds.length === 0
+                    }
+                    onClick={() => void handleConfirmForward()}
+                    aria-label={
+                      forwardSelectedRecipientIds.length > 0
+                        ? `Forward to ${forwardSelectedRecipientIds.length} chat(s)`
+                        : 'Select at least one member to forward'
+                    }
+                    title="Send forward"
+                    className="w-11 h-11 rounded-full bg-[#15803D] hover:bg-[#166534] text-white shadow-md flex items-center justify-center shrink-0 active:scale-95 transition-all disabled:opacity-45 disabled:pointer-events-none"
+                  >
+                    {forwardingBusy ? (
+                      <Loader2 className="w-5 h-5 animate-spin" />
+                    ) : (
+                      <Send className="w-5 h-5 ml-0.5" />
+                    )}
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
 
       {/* WhatsApp+ Masjid Emerald Pre-Send Media Preview & Photo Editor */}
       <DeenMediaEditorModal
