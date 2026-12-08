@@ -2,6 +2,7 @@ import { Capacitor } from '@capacitor/core';
 import { createClient, User } from '@supabase/supabase-js';
 import {
   createHybridAuthStorage,
+  hydrateAuthStorageFromDurableBackups,
   isExplicitSignOutActive,
   persistPermanentSessionBackup,
   registerNativeAuthStorageBridge,
@@ -165,20 +166,33 @@ export async function reconnectSupabaseRealtime(options?: {
 }
 
 if (typeof window !== 'undefined') {
-  void syncSupabaseRealtimeAuth();
+  void hydrateAuthStorageFromDurableBackups().then(() =>
+    syncSupabaseRealtimeAuth()
+  );
   try {
     supabase.auth.onAuthStateChange((event, session) => {
       if (
         event === 'INITIAL_SESSION' ||
         event === 'SIGNED_IN' ||
-        event === 'TOKEN_REFRESHED'
+        event === 'TOKEN_REFRESHED' ||
+        event === 'USER_UPDATED'
       ) {
         const token = session?.access_token ?? null;
         if (token && session?.refresh_token) {
-          persistPermanentSessionBackup({
-            access_token: token,
-            refresh_token: session.refresh_token,
-          });
+          let serializedSession: string | undefined;
+          try {
+            serializedSession = JSON.stringify(session);
+          } catch {
+            serializedSession = undefined;
+          }
+          persistPermanentSessionBackup(
+            {
+              access_token: token,
+              refresh_token: session.refresh_token,
+            },
+            undefined,
+            serializedSession
+          );
         }
         if (token) {
           void syncSupabaseRealtimeAuth(token).then(() => {

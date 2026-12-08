@@ -333,9 +333,12 @@ import {
 } from './lib/capacitorBridge';
 import {
   clearNativeAuthSessionBackup,
+  hasPermanentSessionBackup,
+  hydrateAuthStorageFromDurableBackups,
   isExplicitSignOutActive,
   markExplicitSignOut,
   restoreNativeAuthSessionBackup,
+  silentRefreshSupabaseSession,
 } from './lib/authPersistence';
 import {
   buildMessageNotificationPreview,
@@ -1942,7 +1945,12 @@ export default function App() {
     rlsBlocked: boolean;
   }> => {
     let session = null;
+    let recoveryHadBackup = false;
     try {
+      // Restore auth keys from IndexedDB / @capacitor/preferences if Android WebView cleared localStorage
+      if (!isExplicitSignOutActive()) {
+        await hydrateAuthStorageFromDurableBackups();
+      }
       const sessionRes = await Promise.race([
         retryOnNetworkError(
           async () => {
@@ -1983,27 +1991,40 @@ export default function App() {
     }
 
     if (!session?.user && !isExplicitSignOutActive()) {
-      const recovery = await restoreNativeAuthSessionBackup(supabase.auth);
+      const recovery = await restoreNativeAuthSessionBackup(supabase.auth, {
+        force: true,
+      });
+      recoveryHadBackup = recovery.hasBackup;
       if (recovery.restored) {
         const refreshed = await supabase.auth.getSession().catch(() => null);
         session = refreshed?.data?.session ?? null;
-      } else if (
-        currentUserRef.current &&
-        (recovery.offline || !recovery.permanentlyRevoked)
-      ) {
-        // Stay signed in on cached family workspace during offline / transient network drops
-        setInitializing(false);
-        return {
-          profile: currentUserRef.current,
-          schemaMissing: false,
-          rlsBlocked: false,
-        };
+      } else {
+        const activeUser = currentUserRef.current;
+        const isSuperAdminActive = Boolean(
+          activeUser && isProtectedSuperAdmin(activeUser)
+        );
+        // Zero Auto-Logout Policy: keep cached signed-in workspace active during offline,
+        // cold-start sleep, or temporary token refresh failures unless explicitly banned/revoked.
+        if (
+          activeUser &&
+          (isSuperAdminActive || recovery.offline || !recovery.permanentlyRevoked)
+        ) {
+          setInitializing(false);
+          return {
+            profile: activeUser,
+            schemaMissing: false,
+            rlsBlocked: false,
+          };
+        }
       }
     }
 
     if (!session?.user) {
       syncNativeWatcherFromAuthSession(null);
-      clearUserLocalCaches(currentUserRef.current?.id);
+      // Only wipe local user caches on explicit sign-out or when no durable session backup exists
+      if (isExplicitSignOutActive() || !recoveryHadBackup) {
+        clearUserLocalCaches(currentUserRef.current?.id);
+      }
       setSessionUserId(null);
       setCurrentUser(null);
       setProfiles([]);
@@ -3111,20 +3132,40 @@ export default function App() {
         return;
       }
       if (event === 'SIGNED_OUT') {
-        if (!isExplicitSignOutActive() && currentUserRef.current) {
-          // Never auto-logout on transient refresh / network errors — restore from mirrored backup instead.
-          void restoreNativeAuthSessionBackup(supabase.auth).then((res) => {
+        if (!isExplicitSignOutActive()) {
+          // Zero Auto-Logout Policy: never auto-logout on transient refresh / cold-start /
+          // network errors — restore from mirrored localStorage / IndexedDB / Preferences backup.
+          void (async () => {
+            const hadUserOrBackup =
+              Boolean(currentUserRef.current) ||
+              (await hasPermanentSessionBackup());
+            if (!hadUserOrBackup) {
+              void syncSupabaseRealtimeAuth(null);
+              syncNativeWatcherFromAuthSession(null);
+              return;
+            }
+            const res = await restoreNativeAuthSessionBackup(supabase.auth, {
+              force: true,
+            });
             if (res.restored) {
-              void supabase.auth.getSession().then(({ data }) => {
-                if (data.session?.access_token) {
-                  void reconnectSupabaseRealtime({
-                    accessToken: data.session.access_token,
-                    force: true,
-                  });
-                  syncNativeWatcherFromAuthSession(data.session);
+              const { data } = await supabase.auth.getSession();
+              if (data.session?.access_token) {
+                void reconnectSupabaseRealtime({
+                  accessToken: data.session.access_token,
+                  force: true,
+                });
+                syncNativeWatcherFromAuthSession(data.session);
+                if (!currentUserRef.current) {
+                  void loadAppData();
                 }
-              });
-            } else if (res.permanentlyRevoked) {
+              }
+            } else if (
+              res.permanentlyRevoked &&
+              !(
+                currentUserRef.current &&
+                isProtectedSuperAdmin(currentUserRef.current)
+              )
+            ) {
               markExplicitSignOut(true);
               void clearNativeAuthSessionBackup().finally(() => {
                 void syncSupabaseRealtimeAuth(null);
@@ -3132,7 +3173,8 @@ export default function App() {
                 void loadAppData().finally(() => markExplicitSignOut(false));
               });
             }
-          });
+            // Otherwise keep cached profile/session active until network returns or user manually signs out
+          })();
           return;
         }
         void syncSupabaseRealtimeAuth(null);
@@ -4605,40 +4647,56 @@ export default function App() {
     refreshPeerLastSeenHeartbeats,
   ]);
 
-  // Keep Supabase Realtime authenticated & reconnected on Capacitor appStateChange resume, tab focus, and network reconnect
+  // Keep Supabase Auth session silently fresh & Realtime reconnected on unlock,
+  // Capacitor appStateChange resume, tab focus, visibilitychange, and network reconnect.
   useEffect(() => {
-    if (!sessionUserId) return;
     let disposed = false;
     let removeAppStateListener: (() => void) | null = null;
 
     const handleResumeOrReconnect = () => {
-      if (disposed) return;
+      if (disposed || isExplicitSignOutActive()) return;
+
+      // If booted offline after localStorage cleanup, silently restore session as soon as network/app resumes
+      if (!sessionUserId) {
+        void hasPermanentSessionBackup().then((hasBackup) => {
+          if (disposed || !hasBackup || isExplicitSignOutActive()) return;
+          void silentRefreshSupabaseSession(supabase.auth, { force: true }).then(
+            (restored) => {
+              if (!disposed && restored) {
+                void loadAppData();
+              }
+            }
+          );
+        });
+        return;
+      }
+
       try {
         void supabase.auth.startAutoRefresh();
       } catch {
         // ignore if unsupported
       }
-      void restoreNativeAuthSessionBackup(supabase.auth)
-        .catch(() => undefined)
+      void silentRefreshSupabaseSession(supabase.auth)
+        .catch(() => false)
         .then(() => reconnectSupabaseRealtime({ force: true }))
         .then(() => {
-        if (disposed) return;
-        const uid = currentUserRef.current?.id;
-        if (uid) {
-          const ch = presenceChannelRef.current;
-          const buildPayload = presencePayloadBuilderRef.current;
-          if (ch && buildPayload) {
-            void Promise.resolve(ch.track(buildPayload())).catch(
-              () => undefined
-            );
+          if (disposed) return;
+          const uid = currentUserRef.current?.id;
+          if (uid) {
+            const ch = presenceChannelRef.current;
+            const buildPayload = presencePayloadBuilderRef.current;
+            if (ch && buildPayload) {
+              void Promise.resolve(ch.track(buildPayload())).catch(
+                () => undefined
+              );
+            }
+            void updateOwnLastSeen(uid, true);
+            void refreshPeerLastSeenHeartbeats();
           }
-          void updateOwnLastSeen(uid, true);
-          void refreshPeerLastSeenHeartbeats();
-        }
-        if (isNativeCapacitorPlatform()) {
-          void nativeFastPollRef.current?.();
-        }
-      });
+          if (isNativeCapacitorPlatform()) {
+            void nativeFastPollRef.current?.();
+          }
+        });
     };
 
     const handleOnline = () => {
@@ -4651,7 +4709,12 @@ export default function App() {
       }
     };
 
+    const handleWindowFocus = () => {
+      handleResumeOrReconnect();
+    };
+
     window.addEventListener('online', handleOnline);
+    window.addEventListener('focus', handleWindowFocus);
     document.addEventListener('visibilitychange', handleVisibility);
 
     if (isNativeCapacitorPlatform()) {
@@ -4677,10 +4740,11 @@ export default function App() {
     return () => {
       disposed = true;
       window.removeEventListener('online', handleOnline);
+      window.removeEventListener('focus', handleWindowFocus);
       document.removeEventListener('visibilitychange', handleVisibility);
       removeAppStateListener?.();
     };
-  }, [sessionUserId, updateOwnLastSeen, refreshPeerLastSeenHeartbeats]);
+  }, [sessionUserId, loadAppData, updateOwnLastSeen, refreshPeerLastSeenHeartbeats]);
 
   const rememberDismissedCallId = useCallback((callId: string) => {
     if (!callId) return;
@@ -11169,8 +11233,11 @@ export default function App() {
       throw new Error('Rate limit reached. Please slow down.');
     }
 
-    // Step 3: Strictly require an explicitly accepted 1-to-1 chat request before sending
-    const hasAcceptedConsent = requests.some(
+    // Step 3: Verify 1-to-1 chat consent without false-blocking cold-start approved chats or Super Admin
+    const senderIsSuperAdmin = isProtectedSuperAdmin(currentUser);
+    const activeRequestsSnapshot =
+      requestsRef.current.length > 0 ? requestsRef.current : requests;
+    let hasAcceptedConsent = activeRequestsSnapshot.some(
       (r) =>
         r.status === 'accepted' &&
         ((r.sender_id === currentUser.id &&
@@ -11178,9 +11245,91 @@ export default function App() {
           (r.sender_id === activeChatPeerId &&
             r.receiver_id === currentUser.id))
     );
+    const targetPeerProfile = profilesRef.current.find(
+      (p) => p.id === activeChatPeerId
+    );
+    const bothApprovedFamilyMembers = Boolean(
+      (currentUser.verification_status === 'verified' || senderIsSuperAdmin) &&
+        targetPeerProfile?.verification_status === 'verified' &&
+        !targetPeerProfile.is_blocked
+    );
+    const hasExistingChatThread = messagesRef.current.some(
+      (m) =>
+        (m.sender_id === currentUser.id &&
+          m.receiver_id === activeChatPeerId) ||
+        (m.sender_id === activeChatPeerId && m.receiver_id === currentUser.id)
+    );
+
+    const ensureFreshAuthSession = async (forceRefresh: boolean) => {
+      try {
+        const { data: sessionRes } = await supabase.auth.getSession();
+        const sess = sessionRes?.session;
+        const nowSec = Math.floor(Date.now() / 1000);
+        const expiringSoon =
+          typeof sess?.expires_at === 'number' &&
+          sess.expires_at <= nowSec + 90;
+        if (forceRefresh || !sess?.access_token || expiringSoon) {
+          await supabase.auth.refreshSession();
+        }
+      } catch {
+        // Best-effort silent refresh
+      }
+    };
+
+    const queryLiveChatRequestStatus = async (): Promise<
+      'accepted' | 'pending' | 'rejected' | 'blocked' | 'none' | 'unknown'
+    > => {
+      try {
+        const { data: reqRows, error: reqErr } = await supabase
+          .from('chat_requests')
+          .select('status')
+          .or(
+            `and(sender_id.eq.${currentUser.id},receiver_id.eq.${activeChatPeerId}),and(sender_id.eq.${activeChatPeerId},receiver_id.eq.${currentUser.id})`
+          )
+          .limit(5);
+        if (reqErr || !Array.isArray(reqRows)) return 'unknown';
+        const statuses = reqRows.map((row) =>
+          String((row as { status?: string }).status || '').toLowerCase()
+        );
+        if (statuses.includes('accepted')) return 'accepted';
+        if (statuses.includes('blocked')) return 'blocked';
+        if (statuses.includes('rejected')) return 'rejected';
+        if (statuses.includes('pending')) return 'pending';
+        return 'none';
+      } catch {
+        return 'unknown';
+      }
+    };
+
     if (!hasAcceptedConsent) {
-      showToast('Chat is locked until the recipient accepts your request.');
-      return;
+      await ensureFreshAuthSession(false);
+      const liveStatus = await queryLiveChatRequestStatus();
+      if (liveStatus === 'accepted') {
+        hasAcceptedConsent = true;
+      } else if (
+        (liveStatus === 'blocked' || liveStatus === 'rejected') &&
+        !senderIsSuperAdmin
+      ) {
+        showToast('This chat request was declined or blocked.');
+        return;
+      } else if (
+        liveStatus === 'pending' &&
+        !senderIsSuperAdmin &&
+        !hasExistingChatThread
+      ) {
+        showToast(
+          'Chat request is still pending. Please wait for the recipient to accept.'
+        );
+        return;
+      } else if (
+        liveStatus === 'none' &&
+        !senderIsSuperAdmin &&
+        !bothApprovedFamilyMembers &&
+        !hasExistingChatThread
+      ) {
+        showToast('Chat is locked until the recipient accepts your request.');
+        return;
+      }
     }
 
     if (content.trim()) {
@@ -11437,38 +11586,161 @@ export default function App() {
       insertPayload.media_expires_at = finalMedia.mediaExpiresAt;
     }
 
-    let { data, error } = await retryOnNetworkError(
-      async () =>
-        supabase.from('messages').insert(insertPayload).select('*').single(),
-      1,
-      500
-    );
-
-    // Backward-compatible fallback if status column hasn't been migrated yet
-    if (error && isReceiptColumnMissingError(error)) {
-      const legacyPayload = { ...insertPayload };
-      delete legacyPayload.status;
-      const retry = await supabase
+    const performMessageInsert = async () => {
+      const res = await supabase
         .from('messages')
-        .insert(legacyPayload)
+        .insert(insertPayload)
         .select('*')
         .single();
-      data = retry.data;
-      error = retry.error;
+      // Backward-compatible fallback if status column hasn't been migrated yet
+      if (res.error && isReceiptColumnMissingError(res.error)) {
+        const legacyPayload = { ...insertPayload };
+        delete legacyPayload.status;
+        return supabase
+          .from('messages')
+          .insert(legacyPayload)
+          .select('*')
+          .single();
+      }
+      return res;
+    };
+
+    const isMediaColMissingError = (err: { code?: string; message?: string } | null) =>
+      Boolean(
+        err &&
+          finalMedia &&
+          (err.code === '42703' ||
+            err.code === 'PGRST204' ||
+            (err.message || '').includes('media_url'))
+      );
+
+    // Ensure session JWT is fresh before first insert (fast ~1ms when healthy)
+    await ensureFreshAuthSession(false);
+
+    let data: unknown = null;
+    let error: {
+      code?: string;
+      message?: string;
+      details?: string;
+      hint?: string;
+      status?: number;
+    } | null = null;
+
+    const coldStartRetryDelaysMs = [0, 800, 1500];
+    let confirmedLiveReqStatus:
+      | 'accepted'
+      | 'pending'
+      | 'rejected'
+      | 'blocked'
+      | 'none'
+      | 'unknown' = hasAcceptedConsent ? 'accepted' : 'unknown';
+
+    for (let attempt = 0; attempt < coldStartRetryDelaysMs.length; attempt += 1) {
+      const delay = coldStartRetryDelaysMs[attempt];
+      if (attempt > 0) {
+        // Silent cold-start recovery: refresh Supabase auth session and back off (800ms -> 1500ms)
+        await ensureFreshAuthSession(true);
+        await new Promise((resolve) => window.setTimeout(resolve, delay));
+      }
+
+      try {
+        const res = await performMessageInsert();
+        data = res.data;
+        error = res.error ? { ...res.error, status: res.status } : null;
+      } catch (thrown) {
+        data = null;
+        error =
+          typeof thrown === 'object' && thrown !== null
+            ? (thrown as { code?: string; message?: string; status?: number })
+            : { message: String(thrown) };
+      }
+
+      if (!error && data) {
+        break;
+      }
+
+      if (isMediaColMissingError(error)) {
+        break;
+      }
+
+      // If this was an RLS 42501 error on a genuinely pending/declined request (not an existing/approved/super_admin chat), avoid unnecessary delay
+      if (
+        attempt === 0 &&
+        error?.code === '42501' &&
+        !hasAcceptedConsent &&
+        !senderIsSuperAdmin &&
+        !hasExistingChatThread
+      ) {
+        await ensureFreshAuthSession(true);
+        confirmedLiveReqStatus = await queryLiveChatRequestStatus();
+        if (
+          confirmedLiveReqStatus === 'pending' ||
+          confirmedLiveReqStatus === 'rejected' ||
+          confirmedLiveReqStatus === 'blocked'
+        ) {
+          break;
+        }
+      }
     }
 
     if (error) {
       setMessages((prev) => prev.filter((m) => m.id !== optimisticId));
-      const isMediaColMissing =
-        Boolean(finalMedia) &&
-        (error.code === '42703' ||
-          error.code === 'PGRST204' ||
-          error.message.includes('media_url'));
-      const errMsg = isMediaColMissing
-        ? 'Run Storage & Auto-Cleanup SQL in Super Admin Dashboard to enable chat photos.'
-        : isNetworkError(error)
-          ? 'Network connection lost while sending. Please try again.'
-          : 'Failed to send message. Ensure the chat request has been accepted.';
+      const isMediaColMissing = isMediaColMissingError(error);
+      const errCode = String(error.code || '');
+      const errMsgLower = String(error.message || '').toLowerCase();
+      const errStatus = typeof error.status === 'number' ? error.status : 0;
+      const isTransientWakeup =
+        isNetworkError(error) ||
+        errStatus >= 500 ||
+        errCode === '57P03' ||
+        errCode === 'PGRST002' ||
+        errMsgLower.includes('schema cache') ||
+        errMsgLower.includes('starting up') ||
+        errMsgLower.includes('service unavailable') ||
+        errMsgLower.includes('bad gateway') ||
+        errMsgLower.includes('gateway timeout');
+      const isAuthStale =
+        errStatus === 401 ||
+        errCode === 'PGRST301' ||
+        errMsgLower.includes('jwt') ||
+        errMsgLower.includes('unauthorized');
+
+      let errMsg: string;
+      if (isMediaColMissing) {
+        errMsg =
+          'Run Storage & Auto-Cleanup SQL in Super Admin Dashboard to enable chat photos.';
+      } else if (isTransientWakeup) {
+        errMsg =
+          'Connection was waking up. Please tap Send again in a moment.';
+      } else if (isAuthStale) {
+        errMsg = 'Session refreshed. Please tap Send again.';
+      } else if (errCode === '42501' || errMsgLower.includes('row-level security')) {
+        if (confirmedLiveReqStatus === 'unknown') {
+          confirmedLiveReqStatus = await queryLiveChatRequestStatus();
+        }
+        if (confirmedLiveReqStatus === 'pending') {
+          errMsg =
+            'Chat request is still pending. Please wait for the recipient to accept.';
+        } else if (
+          confirmedLiveReqStatus === 'rejected' ||
+          confirmedLiveReqStatus === 'blocked'
+        ) {
+          errMsg = 'This chat request was declined or blocked.';
+        } else if (
+          confirmedLiveReqStatus === 'none' &&
+          !hasAcceptedConsent &&
+          !hasExistingChatThread &&
+          !bothApprovedFamilyMembers &&
+          !senderIsSuperAdmin
+        ) {
+          errMsg = 'Chat request has not been accepted yet.';
+        } else {
+          errMsg =
+            'Temporary connection delay while verifying chat. Please tap Send again.';
+        }
+      } else {
+        errMsg = 'Could not send message right now. Please try again.';
+      }
       showToast(errMsg);
       throw new Error(errMsg);
     }

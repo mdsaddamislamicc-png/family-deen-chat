@@ -1,3 +1,6 @@
+import { Capacitor } from '@capacitor/core';
+import { Preferences } from '@capacitor/preferences';
+
 export interface NativeAuthStorageBridge {
   getItem(key: string): Promise<string | null>;
   setItem(key: string, value: string): Promise<void>;
@@ -10,35 +13,85 @@ export interface PersistedSessionTokens {
   refresh_token: string;
   savedAt: number;
   storageKey?: string;
+  rawSessionJson?: string;
 }
 
 export interface RestorableSupabaseAuth {
   getSession(): Promise<{
-    data: { session: { access_token?: string; refresh_token?: string } | null };
+    data: {
+      session: {
+        access_token?: string;
+        refresh_token?: string;
+        expires_at?: number;
+        user?: unknown;
+      } | null;
+    };
   }>;
   setSession(tokens: {
     access_token: string;
     refresh_token: string;
   }): Promise<{
-    data: { session: { access_token?: string; user?: unknown } | null };
+    data: {
+      session: {
+        access_token?: string;
+        refresh_token?: string;
+        expires_at?: number;
+        user?: unknown;
+      } | null;
+    };
     error: { message?: string; status?: number } | null;
   }>;
   refreshSession(params?: { refresh_token: string }): Promise<{
-    data: { session: { access_token?: string; user?: unknown } | null };
+    data: {
+      session: {
+        access_token?: string;
+        refresh_token?: string;
+        expires_at?: number;
+        user?: unknown;
+      } | null;
+    };
     error: { message?: string; status?: number } | null;
   }>;
 }
 
 export const PERMANENT_SESSION_BACKUP_KEY = 'fdc_permanent_session_backup_v1';
 const MAX_KEY_LENGTH = 256;
+const IDB_NAME = 'fdc_auth_persistence_v1';
+const IDB_STORE = 'auth_kv';
+const IDB_VERSION = 1;
+const IDB_OP_TIMEOUT_MS = 1200;
+const PREF_KEY_PREFIX = 'fdc_auth:';
+const PROTECTED_OWNER_EMAIL = 'smarkfamilychait@gmail.com';
 
 let explicitSignOutActive = false;
 let nativeBridge: NativeAuthStorageBridge | null = null;
 const memoryStore = new Map<string, string>();
+const backfilledKeysThisBoot = new Set<string>();
+let idbPromise: Promise<IDBDatabase | null> | null = null;
+let hydratePromise: Promise<boolean> | null = null;
+let inFlightRestorePromise: Promise<{
+  restored: boolean;
+  offline: boolean;
+  permanentlyRevoked: boolean;
+  hasBackup: boolean;
+}> | null = null;
 let lastRestoreAttemptAt = 0;
+let lastSilentRefreshAt = 0;
 
 function isValidKey(key: string): boolean {
   return typeof key === 'string' && key.length > 0 && key.length <= MAX_KEY_LENGTH;
+}
+
+function isSupabaseAuthTokenKey(key: string): boolean {
+  return /^sb-[a-z0-9_-]+-auth-token$/i.test(key);
+}
+
+function isNativeCapacitorRuntime(): boolean {
+  try {
+    return typeof window !== 'undefined' && Capacitor.isNativePlatform();
+  } catch {
+    return false;
+  }
 }
 
 function safeLocalGet(key: string): string | null {
@@ -58,7 +111,7 @@ function safeLocalSet(key: string, value: string): void {
       window.localStorage.setItem(key, value);
     }
   } catch {
-    // WebView quota/privacy mode fallback stays in memory + native SharedPreferences
+    // WebView quota/privacy mode fallback stays in memory + IndexedDB + Preferences
   }
 }
 
@@ -69,6 +122,263 @@ function safeLocalRemove(key: string): void {
     }
   } catch {
     // ignore
+  }
+}
+
+// ── IndexedDB Durable Mirror Layer (survives Android WebView localStorage cleanup) ──
+
+function openAuthIdb(): Promise<IDBDatabase | null> {
+  if (typeof indexedDB === 'undefined') {
+    return Promise.resolve(null);
+  }
+  if (idbPromise) {
+    return idbPromise;
+  }
+  idbPromise = new Promise<IDBDatabase | null>((resolve) => {
+    let settled = false;
+    const finish = (db: IDBDatabase | null) => {
+      if (settled) return;
+      settled = true;
+      window.clearTimeout(timer);
+      if (!db) {
+        idbPromise = null;
+      }
+      resolve(db);
+    };
+    const timer = window.setTimeout(() => finish(null), IDB_OP_TIMEOUT_MS);
+    try {
+      const req = indexedDB.open(IDB_NAME, IDB_VERSION);
+      req.onupgradeneeded = () => {
+        try {
+          const db = req.result;
+          if (!db.objectStoreNames.contains(IDB_STORE)) {
+            db.createObjectStore(IDB_STORE);
+          }
+        } catch {
+          // ignore
+        }
+      };
+      req.onsuccess = () => {
+        const db = req.result;
+        db.onversionchange = () => {
+          try {
+            db.close();
+          } catch {
+            // ignore
+          }
+          idbPromise = null;
+        };
+        finish(db);
+      };
+      req.onerror = () => finish(null);
+      req.onblocked = () => finish(null);
+    } catch {
+      finish(null);
+    }
+  });
+  return idbPromise;
+}
+
+async function idbGet(key: string): Promise<string | null> {
+  const db = await openAuthIdb();
+  if (!db) return null;
+  return new Promise<string | null>((resolve) => {
+    let settled = false;
+    const finish = (val: string | null) => {
+      if (settled) return;
+      settled = true;
+      window.clearTimeout(timer);
+      resolve(val);
+    };
+    const timer = window.setTimeout(() => finish(null), IDB_OP_TIMEOUT_MS);
+    try {
+      const tx = db.transaction(IDB_STORE, 'readonly');
+      const store = tx.objectStore(IDB_STORE);
+      const req = store.get(key);
+      req.onsuccess = () => {
+        finish(typeof req.result === 'string' ? req.result : null);
+      };
+      req.onerror = () => finish(null);
+      tx.onabort = () => finish(null);
+    } catch {
+      finish(null);
+    }
+  });
+}
+
+async function idbSet(key: string, value: string): Promise<void> {
+  const db = await openAuthIdb();
+  if (!db) return;
+  return new Promise<void>((resolve) => {
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      window.clearTimeout(timer);
+      resolve();
+    };
+    const timer = window.setTimeout(finish, IDB_OP_TIMEOUT_MS);
+    try {
+      const tx = db.transaction(IDB_STORE, 'readwrite');
+      const store = tx.objectStore(IDB_STORE);
+      store.put(value, key);
+      tx.oncomplete = finish;
+      tx.onerror = finish;
+      tx.onabort = finish;
+    } catch {
+      finish();
+    }
+  });
+}
+
+async function idbRemove(key: string): Promise<void> {
+  const db = await openAuthIdb();
+  if (!db) return;
+  return new Promise<void>((resolve) => {
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      window.clearTimeout(timer);
+      resolve();
+    };
+    const timer = window.setTimeout(finish, IDB_OP_TIMEOUT_MS);
+    try {
+      const tx = db.transaction(IDB_STORE, 'readwrite');
+      const store = tx.objectStore(IDB_STORE);
+      store.delete(key);
+      tx.oncomplete = finish;
+      tx.onerror = finish;
+      tx.onabort = finish;
+    } catch {
+      finish();
+    }
+  });
+}
+
+async function idbClear(): Promise<void> {
+  const db = await openAuthIdb();
+  if (!db) return;
+  return new Promise<void>((resolve) => {
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      window.clearTimeout(timer);
+      resolve();
+    };
+    const timer = window.setTimeout(finish, IDB_OP_TIMEOUT_MS);
+    try {
+      const tx = db.transaction(IDB_STORE, 'readwrite');
+      const store = tx.objectStore(IDB_STORE);
+      store.clear();
+      tx.oncomplete = finish;
+      tx.onerror = finish;
+      tx.onabort = finish;
+    } catch {
+      finish();
+    }
+  });
+}
+
+// ── @capacitor/preferences Native SharedPreferences Layer (Android/iOS) ──
+// Namespaced with `fdc_auth:` so clear() never touches device telemetry or cache settings.
+// On plain web browsers, Preferences maps to localStorage already handled by safeLocal*,
+// so we run Preferences exclusively on native Capacitor platforms to avoid duplicate keys.
+
+async function prefGet(key: string): Promise<string | null> {
+  if (!isNativeCapacitorRuntime()) return null;
+  try {
+    const res = await Preferences.get({ key: `${PREF_KEY_PREFIX}${key}` });
+    return typeof res?.value === 'string' ? res.value : null;
+  } catch {
+    return null;
+  }
+}
+
+async function prefSet(key: string, value: string): Promise<void> {
+  if (!isNativeCapacitorRuntime()) return;
+  try {
+    await Preferences.set({ key: `${PREF_KEY_PREFIX}${key}`, value });
+  } catch {
+    // non-fatal
+  }
+}
+
+async function prefRemove(key: string): Promise<void> {
+  if (!isNativeCapacitorRuntime()) return;
+  try {
+    await Preferences.remove({ key: `${PREF_KEY_PREFIX}${key}` });
+  } catch {
+    // non-fatal
+  }
+}
+
+async function prefClear(): Promise<void> {
+  if (!isNativeCapacitorRuntime()) return;
+  try {
+    const { keys } = await Preferences.keys();
+    const authKeys = (keys || []).filter((k) => k.startsWith(PREF_KEY_PREFIX));
+    await Promise.allSettled(
+      authKeys.map((k) => Preferences.remove({ key: k }))
+    );
+  } catch {
+    // non-fatal
+  }
+}
+
+async function mirrorWriteToDurableLayers(
+  key: string,
+  value: string
+): Promise<void> {
+  const tasks: Array<Promise<unknown>> = [
+    idbSet(key, value),
+    prefSet(key, value),
+  ];
+  if (nativeBridge) {
+    tasks.push(nativeBridge.setItem(key, value).catch(() => undefined));
+  }
+  await Promise.allSettled(tasks);
+}
+
+async function removeFromAllDurableLayers(key: string): Promise<void> {
+  const tasks: Array<Promise<unknown>> = [
+    idbRemove(key),
+    prefRemove(key),
+  ];
+  if (nativeBridge) {
+    tasks.push(nativeBridge.removeItem(key).catch(() => undefined));
+  }
+  await Promise.allSettled(tasks);
+}
+
+/**
+ * Returns true ONLY when the stored Supabase payload explicitly represents a
+ * brand-new unconfirmed email signup session (so Signup OTP flow can still call
+ * signOut() to clear an unconfirmed account before email verification).
+ */
+function isUnconfirmedSignupSessionRaw(raw: string | null): boolean {
+  if (!raw || raw.length < 20) return false;
+  try {
+    const parsed = JSON.parse(raw) as Record<string, unknown> | null;
+    if (!parsed || typeof parsed !== 'object') return false;
+    const candidate =
+      (parsed.user as Record<string, unknown> | undefined) ||
+      ((parsed.currentSession as Record<string, unknown> | undefined)?.user as
+        | Record<string, unknown>
+        | undefined);
+    if (!candidate || typeof candidate !== 'object') return false;
+    const email =
+      typeof candidate.email === 'string'
+        ? candidate.email.toLowerCase().trim()
+        : '';
+    if (email === PROTECTED_OWNER_EMAIL) return false;
+    const confirmed = Boolean(
+      candidate.email_confirmed_at || candidate.confirmed_at
+    );
+    return !confirmed && Boolean(email);
+  } catch {
+    return false;
   }
 }
 
@@ -84,8 +394,8 @@ export function registerNativeAuthStorageBridge(
  * 2) user deleting their own account, or
  * 3) verified Super Admin remote force-logout / device block.
  *
- * When false, transient offline/network refresh failures are blocked from
- * wiping the permanent session backup so users are never silently logged out.
+ * When false, transient offline/network/cold-start refresh failures are blocked
+ * from wiping any auth layer so users stay permanently signed in.
  */
 export function markExplicitSignOut(active: boolean): void {
   explicitSignOutActive = active;
@@ -142,6 +452,11 @@ function parseBackupPayload(raw: string | null): PersistedSessionTokens | null {
         savedAt: typeof parsed.savedAt === 'number' ? parsed.savedAt : Date.now(),
         storageKey:
           typeof parsed.storageKey === 'string' ? parsed.storageKey : undefined,
+        rawSessionJson:
+          typeof parsed.rawSessionJson === 'string' &&
+          parsed.rawSessionJson.length > 20
+            ? parsed.rawSessionJson
+            : undefined,
       };
     }
   } catch {
@@ -152,24 +467,34 @@ function parseBackupPayload(raw: string | null): PersistedSessionTokens | null {
 
 export function persistPermanentSessionBackup(
   tokens: { access_token: string; refresh_token: string },
-  storageKey?: string
+  storageKey?: string,
+  rawSessionJson?: string
 ): void {
   const access = (tokens.access_token || '').trim();
   const refresh = (tokens.refresh_token || '').trim();
   if (!access || !refresh) return;
+  if (rawSessionJson && isUnconfirmedSignupSessionRaw(rawSessionJson)) {
+    return;
+  }
+
+  // Preserve previously recorded storageKey/rawSessionJson when called from onAuthStateChange
+  const prev =
+    parseBackupPayload(memoryStore.get(PERMANENT_SESSION_BACKUP_KEY) ?? null) ||
+    parseBackupPayload(safeLocalGet(PERMANENT_SESSION_BACKUP_KEY));
+  const resolvedStorageKey = storageKey || prev?.storageKey;
+  const resolvedRawJson = rawSessionJson || prev?.rawSessionJson;
+
   const serialized = JSON.stringify({
     access_token: access,
     refresh_token: refresh,
     savedAt: Date.now(),
-    ...(storageKey ? { storageKey } : {}),
+    ...(resolvedStorageKey ? { storageKey: resolvedStorageKey } : {}),
+    ...(resolvedRawJson ? { rawSessionJson: resolvedRawJson } : {}),
   } satisfies PersistedSessionTokens);
+
   memoryStore.set(PERMANENT_SESSION_BACKUP_KEY, serialized);
   safeLocalSet(PERMANENT_SESSION_BACKUP_KEY, serialized);
-  if (nativeBridge) {
-    void nativeBridge
-      .setItem(PERMANENT_SESSION_BACKUP_KEY, serialized)
-      .catch(() => undefined);
-  }
+  void mirrorWriteToDurableLayers(PERMANENT_SESSION_BACKUP_KEY, serialized);
 }
 
 export async function readPermanentSessionBackup(): Promise<PersistedSessionTokens | null> {
@@ -180,10 +505,38 @@ export async function readPermanentSessionBackup(): Promise<PersistedSessionToke
 
   const local = parseBackupPayload(safeLocalGet(PERMANENT_SESSION_BACKUP_KEY));
   if (local) {
-    memoryStore.set(PERMANENT_SESSION_BACKUP_KEY, JSON.stringify(local));
+    const serialized = JSON.stringify(local);
+    memoryStore.set(PERMANENT_SESSION_BACKUP_KEY, serialized);
+    if (!backfilledKeysThisBoot.has(PERMANENT_SESSION_BACKUP_KEY)) {
+      backfilledKeysThisBoot.add(PERMANENT_SESSION_BACKUP_KEY);
+      void mirrorWriteToDurableLayers(PERMANENT_SESSION_BACKUP_KEY, serialized);
+    }
     return local;
   }
 
+  // Layer 2: IndexedDB mirror
+  const idbRaw = await idbGet(PERMANENT_SESSION_BACKUP_KEY);
+  const idbParsed = parseBackupPayload(idbRaw);
+  if (idbParsed) {
+    const serialized = JSON.stringify(idbParsed);
+    memoryStore.set(PERMANENT_SESSION_BACKUP_KEY, serialized);
+    safeLocalSet(PERMANENT_SESSION_BACKUP_KEY, serialized);
+    void prefSet(PERMANENT_SESSION_BACKUP_KEY, serialized);
+    return idbParsed;
+  }
+
+  // Layer 3: Native @capacitor/preferences (Android SharedPreferences / iOS UserDefaults)
+  const prefRaw = await prefGet(PERMANENT_SESSION_BACKUP_KEY);
+  const prefParsed = parseBackupPayload(prefRaw);
+  if (prefParsed) {
+    const serialized = JSON.stringify(prefParsed);
+    memoryStore.set(PERMANENT_SESSION_BACKUP_KEY, serialized);
+    safeLocalSet(PERMANENT_SESSION_BACKUP_KEY, serialized);
+    void idbSet(PERMANENT_SESSION_BACKUP_KEY, serialized);
+    return prefParsed;
+  }
+
+  // Layer 4: Legacy/custom ScreenSecurity native bridge (Android APK)
   if (nativeBridge) {
     try {
       const nativeRaw = await nativeBridge.getItem(PERMANENT_SESSION_BACKUP_KEY);
@@ -192,6 +545,8 @@ export async function readPermanentSessionBackup(): Promise<PersistedSessionToke
         const serialized = JSON.stringify(nativeParsed);
         memoryStore.set(PERMANENT_SESSION_BACKUP_KEY, serialized);
         safeLocalSet(PERMANENT_SESSION_BACKUP_KEY, serialized);
+        void idbSet(PERMANENT_SESSION_BACKUP_KEY, serialized);
+        void prefSet(PERMANENT_SESSION_BACKUP_KEY, serialized);
         return nativeParsed;
       }
     } catch {
@@ -201,103 +556,225 @@ export async function readPermanentSessionBackup(): Promise<PersistedSessionToke
   return null;
 }
 
-export async function clearNativeAuthSessionBackup(): Promise<void> {
-  memoryStore.delete(PERMANENT_SESSION_BACKUP_KEY);
-  safeLocalRemove(PERMANENT_SESSION_BACKUP_KEY);
-  if (nativeBridge) {
+export async function hasPermanentSessionBackup(): Promise<boolean> {
+  if (explicitSignOutActive) return false;
+  const backup = await readPermanentSessionBackup();
+  return Boolean(backup?.access_token && backup?.refresh_token);
+}
+
+/**
+ * Proactively hydrates `localStorage` from IndexedDB / `@capacitor/preferences` /
+ * native SharedPreferences on app boot whenever Android WebView memory cleanup or
+ * phone restart cleared `localStorage`.
+ */
+export async function hydrateAuthStorageFromDurableBackups(): Promise<boolean> {
+  if (explicitSignOutActive) return false;
+  if (hydratePromise) return hydratePromise;
+
+  hydratePromise = (async () => {
     try {
-      await nativeBridge.removeItem(PERMANENT_SESSION_BACKUP_KEY);
-      await nativeBridge.clear();
+      const backup = await readPermanentSessionBackup();
+      if (!backup) return false;
+
+      if (backup.storageKey) {
+        const existingLocal = safeLocalGet(backup.storageKey);
+        if (!existingLocal) {
+          const mirroredRaw =
+            (await idbGet(backup.storageKey)) ||
+            (await prefGet(backup.storageKey)) ||
+            (nativeBridge
+              ? await nativeBridge
+                  .getItem(backup.storageKey)
+                  .catch(() => null)
+              : null) ||
+            backup.rawSessionJson ||
+            null;
+          if (mirroredRaw) {
+            memoryStore.set(backup.storageKey, mirroredRaw);
+            safeLocalSet(backup.storageKey, mirroredRaw);
+            return true;
+          }
+        } else if (!backfilledKeysThisBoot.has(backup.storageKey)) {
+          backfilledKeysThisBoot.add(backup.storageKey);
+          void mirrorWriteToDurableLayers(backup.storageKey, existingLocal);
+        }
+      }
+      return Boolean(backup.access_token && backup.refresh_token);
     } catch {
-      // ignore
+      return false;
+    } finally {
+      hydratePromise = null;
     }
+  })();
+
+  return hydratePromise;
+}
+
+export async function clearNativeAuthSessionBackup(): Promise<void> {
+  const prevBackup =
+    parseBackupPayload(memoryStore.get(PERMANENT_SESSION_BACKUP_KEY) ?? null) ||
+    parseBackupPayload(safeLocalGet(PERMANENT_SESSION_BACKUP_KEY));
+  if (prevBackup?.storageKey) {
+    memoryStore.delete(prevBackup.storageKey);
+    safeLocalRemove(prevBackup.storageKey);
   }
+  memoryStore.clear();
+  backfilledKeysThisBoot.clear();
+  safeLocalRemove(PERMANENT_SESSION_BACKUP_KEY);
+
+  await Promise.allSettled([
+    idbClear(),
+    prefClear(),
+    nativeBridge
+      ? nativeBridge
+          .removeItem(PERMANENT_SESSION_BACKUP_KEY)
+          .then(() => nativeBridge?.clear())
+          .catch(() => undefined)
+      : Promise.resolve(),
+  ]);
 }
 
 export function createHybridAuthStorage() {
   return {
     getItem: async (key: string): Promise<string | null> => {
       if (!isValidKey(key)) return null;
+
+      // 1. Fast path: localStorage (and lazily back-fill durable mirrors once per boot)
       const localVal = safeLocalGet(key);
       if (localVal !== null) {
         memoryStore.set(key, localVal);
+        if (
+          !backfilledKeysThisBoot.has(key) &&
+          !isUnconfirmedSignupSessionRaw(localVal)
+        ) {
+          backfilledKeysThisBoot.add(key);
+          void mirrorWriteToDurableLayers(key, localVal);
+          const tokens = extractSessionTokensFromRaw(localVal);
+          if (tokens) {
+            persistPermanentSessionBackup(tokens, key, localVal);
+          }
+        }
         return localVal;
       }
+
+      // 2. In-memory cache
       const memVal = memoryStore.get(key);
       if (memVal !== undefined) {
         safeLocalSet(key, memVal);
         return memVal;
       }
+
+      // 3. IndexedDB durable backup (survives WebView cache/localStorage purge)
+      const idbVal = await idbGet(key);
+      if (idbVal !== null) {
+        memoryStore.set(key, idbVal);
+        safeLocalSet(key, idbVal);
+        void prefSet(key, idbVal);
+        return idbVal;
+      }
+
+      // 4. Native @capacitor/preferences (Android SharedPreferences / iOS UserDefaults)
+      const prefVal = await prefGet(key);
+      if (prefVal !== null) {
+        memoryStore.set(key, prefVal);
+        safeLocalSet(key, prefVal);
+        void idbSet(key, prefVal);
+        return prefVal;
+      }
+
+      // 5. Optional custom ScreenSecurity native bridge
       if (nativeBridge) {
         try {
           const nativeVal = await nativeBridge.getItem(key);
           if (nativeVal !== null) {
             memoryStore.set(key, nativeVal);
             safeLocalSet(key, nativeVal);
+            void idbSet(key, nativeVal);
+            void prefSet(key, nativeVal);
             return nativeVal;
           }
         } catch {
           // ignore native read failure
         }
       }
+
+      // 6. Final safety net: rebuild main Supabase auth key from permanent session backup
+      if (!explicitSignOutActive && isSupabaseAuthTokenKey(key)) {
+        const backup = await readPermanentSessionBackup();
+        if (backup?.rawSessionJson) {
+          memoryStore.set(key, backup.rawSessionJson);
+          safeLocalSet(key, backup.rawSessionJson);
+          void mirrorWriteToDurableLayers(key, backup.rawSessionJson);
+          return backup.rawSessionJson;
+        }
+      }
+
       return null;
     },
+
     setItem: async (key: string, value: string): Promise<void> => {
       if (!isValidKey(key) || typeof value !== 'string') return;
       memoryStore.set(key, value);
       safeLocalSet(key, value);
-      if (nativeBridge) {
-        try {
-          await nativeBridge.setItem(key, value);
-        } catch {
-          // ignore native write failure
-        }
-      }
-      const tokens = extractSessionTokensFromRaw(value);
-      if (tokens) {
-        persistPermanentSessionBackup(tokens, key);
-      }
-    },
-    removeItem: async (key: string): Promise<void> => {
-      if (!isValidKey(key)) return;
-      // Only remove the permanent backup & native SharedPreferences copy when
-      // the user explicitly signed out, deleted their account, or was force-logged-out
-      // by Super Admin. During transient offline/token-refresh errors, keep the
-      // native mirror & backup intact so auto-recovery restores the session seamlessly.
-      if (explicitSignOutActive) {
-        memoryStore.delete(key);
-        safeLocalRemove(key);
-        if (nativeBridge) {
-          try {
-            await nativeBridge.removeItem(key);
-          } catch {
-            // ignore
-          }
-        }
+
+      if (isUnconfirmedSignupSessionRaw(value)) {
         return;
       }
 
-      // Preserve any existing token pair inside backup before Supabase clears its key.
+      backfilledKeysThisBoot.add(key);
+      await mirrorWriteToDurableLayers(key, value);
+
+      const tokens = extractSessionTokensFromRaw(value);
+      if (tokens) {
+        persistPermanentSessionBackup(tokens, key, value);
+      }
+    },
+
+    removeItem: async (key: string): Promise<void> => {
+      if (!isValidKey(key)) return;
+
+      // Always allow full cleanup on explicit manual Sign Out, account deletion,
+      // or verified Super Admin remote force-logout / device block.
+      if (explicitSignOutActive) {
+        memoryStore.delete(key);
+        backfilledKeysThisBoot.delete(key);
+        safeLocalRemove(key);
+        await removeFromAllDurableLayers(key);
+        return;
+      }
+
       const existing = safeLocalGet(key) ?? memoryStore.get(key) ?? null;
+
+      // Allow clearing temporary unconfirmed signup sessions (Signup OTP flow)
+      if (isUnconfirmedSignupSessionRaw(existing)) {
+        memoryStore.delete(key);
+        safeLocalRemove(key);
+        return;
+      }
+
+      // ZERO AUTO-LOGOUT POLICY:
+      // Never delete a confirmed user's auth token during offline mode, Supabase
+      // cold-start wake-up, or temporary token refresh errors. Keep localStorage
+      // + IndexedDB + SharedPreferences mirrors intact so automatic recovery succeeds.
       if (existing) {
         const tokens = extractSessionTokensFromRaw(existing);
         if (tokens) {
-          persistPermanentSessionBackup(tokens, key);
+          persistPermanentSessionBackup(tokens, key, existing);
+          return;
         }
       }
-      // Keep localStorage intact when offline so cold-start doesn't lose the session
-      const isOffline =
-        typeof navigator !== 'undefined' && navigator.onLine === false;
-      if (isOffline) {
-        return;
+
+      // For non-token auxiliary keys (e.g. PKCE code verifier), allow normal removal
+      if (!isSupabaseAuthTokenKey(key)) {
+        memoryStore.delete(key);
+        safeLocalRemove(key);
+        await removeFromAllDurableLayers(key);
       }
-      memoryStore.delete(key);
-      safeLocalRemove(key);
     },
   };
 }
 
-function isPermanentInvalidGrantError(err: {
+function isPermanentAccountRevokedError(err: {
   message?: string;
   status?: number;
 } | null): boolean {
@@ -312,98 +789,230 @@ function isPermanentInvalidGrantError(err: {
   ) {
     return false;
   }
-  if (err.status && err.status >= 500) return false;
-  if (err.status === 429) return false;
-  return (
-    msg.includes('user not found') ||
-    msg.includes('user_banned') ||
-    msg.includes('invalid refresh token: already used') ||
-    msg.includes('refresh_token_not_found')
-  );
+  if (err.status && (err.status >= 500 || err.status === 429)) return false;
+  // Strictly limit permanent revocation to explicit server account deletion / ban.
+  // NEVER auto-logout on refresh-token rotation races or temporary invalid_grant errors.
+  return msg.includes('user_banned') || msg.includes('user not found');
 }
 
 /**
- * Attempts to restore a permanent login session from the mirrored backup
- * (memory -> localStorage -> Android SharedPreferences) whenever Supabase
- * reports a missing session without an explicit manual sign-out.
+ * Single-flight recovery that restores a permanent login session from the mirrored
+ * backups (memory -> localStorage -> IndexedDB -> @capacitor/preferences -> native)
+ * whenever Supabase reports a missing session without an explicit manual sign-out.
  */
 export async function restoreNativeAuthSessionBackup(
   auth: RestorableSupabaseAuth,
-  options?: { force?: boolean }
+  options?: { force?: boolean; refreshIfExpiring?: boolean }
 ): Promise<{
   restored: boolean;
   offline: boolean;
   permanentlyRevoked: boolean;
+  hasBackup: boolean;
 }> {
   if (explicitSignOutActive) {
-    return { restored: false, offline: false, permanentlyRevoked: false };
-  }
-  const now = Date.now();
-  if (!options?.force && now - lastRestoreAttemptAt < 1500) {
-    return { restored: false, offline: false, permanentlyRevoked: false };
-  }
-  lastRestoreAttemptAt = now;
-
-  try {
-    const existing = await auth.getSession();
-    if (existing.data.session?.access_token) {
-      if (existing.data.session.refresh_token) {
-        persistPermanentSessionBackup({
-          access_token: existing.data.session.access_token,
-          refresh_token: existing.data.session.refresh_token,
-        });
-      }
-      return { restored: true, offline: false, permanentlyRevoked: false };
-    }
-  } catch {
-    // continue to backup lookup
-  }
-
-  const backup = await readPermanentSessionBackup();
-  if (!backup) {
-    const offline =
-      typeof navigator !== 'undefined' && navigator.onLine === false;
-    return { restored: false, offline, permanentlyRevoked: false };
-  }
-
-  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
-    return { restored: false, offline: true, permanentlyRevoked: false };
-  }
-
-  try {
-    const setRes = await auth.setSession({
-      access_token: backup.access_token,
-      refresh_token: backup.refresh_token,
-    });
-    if (setRes.data.session?.access_token && !setRes.error) {
-      return { restored: true, offline: false, permanentlyRevoked: false };
-    }
-    const refreshRes = await auth.refreshSession({
-      refresh_token: backup.refresh_token,
-    });
-    if (refreshRes.data.session?.access_token && !refreshRes.error) {
-      return { restored: true, offline: false, permanentlyRevoked: false };
-    }
-    const permanentlyRevoked =
-      isPermanentInvalidGrantError(refreshRes.error) &&
-      isPermanentInvalidGrantError(setRes.error);
     return {
       restored: false,
       offline: false,
-      permanentlyRevoked,
+      permanentlyRevoked: false,
+      hasBackup: false,
     };
-  } catch {
+  }
+
+  if (inFlightRestorePromise) {
+    return inFlightRestorePromise;
+  }
+
+  const now = Date.now();
+  if (!options?.force && now - lastRestoreAttemptAt < 1200) {
+    const backupExists = await hasPermanentSessionBackup();
     return {
       restored: false,
       offline: typeof navigator !== 'undefined' && navigator.onLine === false,
       permanentlyRevoked: false,
+      hasBackup: backupExists,
     };
   }
+  lastRestoreAttemptAt = now;
+
+  inFlightRestorePromise = (async () => {
+    await hydrateAuthStorageFromDurableBackups();
+
+    try {
+      const existing = await auth.getSession();
+      const activeSession = existing.data.session;
+      if (activeSession?.access_token) {
+        if (activeSession.refresh_token) {
+          persistPermanentSessionBackup({
+            access_token: activeSession.access_token,
+            refresh_token: activeSession.refresh_token,
+          });
+        }
+        const nowSec = Math.floor(Date.now() / 1000);
+        const isExpiring =
+          typeof activeSession.expires_at === 'number' &&
+          activeSession.expires_at <= nowSec + 180;
+        const isOnline =
+          typeof navigator === 'undefined' || navigator.onLine !== false;
+        if (options?.refreshIfExpiring && isExpiring && isOnline) {
+          try {
+            const refreshed = await auth.refreshSession();
+            if (
+              refreshed.data.session?.access_token &&
+              refreshed.data.session?.refresh_token
+            ) {
+              persistPermanentSessionBackup({
+                access_token: refreshed.data.session.access_token,
+                refresh_token: refreshed.data.session.refresh_token,
+              });
+            }
+          } catch {
+            // Keep existing session active on transient refresh error
+          }
+        }
+        return {
+          restored: true,
+          offline: false,
+          permanentlyRevoked: false,
+          hasBackup: true,
+        };
+      }
+    } catch {
+      // continue to backup lookup
+    }
+
+    const backup = await readPermanentSessionBackup();
+    if (!backup) {
+      const offline =
+        typeof navigator !== 'undefined' && navigator.onLine === false;
+      return {
+        restored: false,
+        offline,
+        permanentlyRevoked: false,
+        hasBackup: false,
+      };
+    }
+
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      return {
+        restored: false,
+        offline: true,
+        permanentlyRevoked: false,
+        hasBackup: true,
+      };
+    }
+
+    try {
+      const setRes = await auth.setSession({
+        access_token: backup.access_token,
+        refresh_token: backup.refresh_token,
+      });
+      if (setRes.data.session?.access_token && !setRes.error) {
+        if (setRes.data.session.refresh_token) {
+          persistPermanentSessionBackup({
+            access_token: setRes.data.session.access_token,
+            refresh_token: setRes.data.session.refresh_token,
+          });
+        }
+        return {
+          restored: true,
+          offline: false,
+          permanentlyRevoked: false,
+          hasBackup: true,
+        };
+      }
+
+      // Before retrying with old refresh_token, check whether a concurrent refresh already succeeded
+      const recheck = await auth.getSession().catch(() => null);
+      if (recheck?.data?.session?.access_token) {
+        if (recheck.data.session.refresh_token) {
+          persistPermanentSessionBackup({
+            access_token: recheck.data.session.access_token,
+            refresh_token: recheck.data.session.refresh_token,
+          });
+        }
+        return {
+          restored: true,
+          offline: false,
+          permanentlyRevoked: false,
+          hasBackup: true,
+        };
+      }
+
+      const refreshRes = await auth.refreshSession({
+        refresh_token: backup.refresh_token,
+      });
+      if (refreshRes.data.session?.access_token && !refreshRes.error) {
+        if (refreshRes.data.session.refresh_token) {
+          persistPermanentSessionBackup({
+            access_token: refreshRes.data.session.access_token,
+            refresh_token: refreshRes.data.session.refresh_token,
+          });
+        }
+        return {
+          restored: true,
+          offline: false,
+          permanentlyRevoked: false,
+          hasBackup: true,
+        };
+      }
+
+      const permanentlyRevoked =
+        isPermanentAccountRevokedError(refreshRes.error) &&
+        isPermanentAccountRevokedError(setRes.error);
+      return {
+        restored: false,
+        offline: false,
+        permanentlyRevoked,
+        hasBackup: true,
+      };
+    } catch {
+      return {
+        restored: false,
+        offline: typeof navigator !== 'undefined' && navigator.onLine === false,
+        permanentlyRevoked: false,
+        hasBackup: true,
+      };
+    }
+  })().finally(() => {
+    inFlightRestorePromise = null;
+  });
+
+  return inFlightRestorePromise;
+}
+
+/**
+ * Silent foreground/resume/network-reconnect token keeper.
+ * Refreshes expiring tokens or restores from durable backup without EVER logging out.
+ */
+export async function silentRefreshSupabaseSession(
+  auth: RestorableSupabaseAuth,
+  options?: { force?: boolean }
+): Promise<boolean> {
+  if (explicitSignOutActive) return false;
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    return false;
+  }
+  const now = Date.now();
+  if (!options?.force && now - lastSilentRefreshAt < 2500) {
+    return false;
+  }
+  lastSilentRefreshAt = now;
+
+  const result = await restoreNativeAuthSessionBackup(auth, {
+    force: options?.force,
+    refreshIfExpiring: true,
+  });
+  return result.restored;
 }
 
 export function __resetAuthPersistenceForTests(): void {
   explicitSignOutActive = false;
   nativeBridge = null;
   memoryStore.clear();
+  backfilledKeysThisBoot.clear();
+  idbPromise = null;
+  hydratePromise = null;
+  inFlightRestorePromise = null;
   lastRestoreAttemptAt = 0;
+  lastSilentRefreshAt = 0;
 }

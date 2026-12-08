@@ -196,6 +196,24 @@ const LONG_PRESS_MS = 450;
 const REACTION_EMOJIS = ['👍', '❤️', '😂', '😮', '😢', '🙏'] as const;
 const APPEAL_RULE_LABEL = 'User Appeal / Maafinama';
 
+async function warmOrRefreshSupabaseSession(
+  forceRefresh = false
+): Promise<void> {
+  try {
+    const { data } = await supabase.auth.getSession();
+    const session = data?.session;
+    const nowSec = Math.floor(Date.now() / 1000);
+    const isExpiringSoon =
+      typeof session?.expires_at === 'number' &&
+      session.expires_at <= nowSec + 90;
+    if (forceRefresh || !session?.access_token || isExpiringSoon) {
+      await supabase.auth.refreshSession();
+    }
+  } catch {
+    // Best-effort silent refresh for cold-start wake-up recovery
+  }
+}
+
 async function readVideoDurationSecondsSafe(file: File): Promise<number | null> {
   if (typeof document === 'undefined' || typeof URL === 'undefined') {
     return null;
@@ -3003,6 +3021,7 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
             );
           }
           const previewUrl = URL.createObjectURL(item.file);
+          await warmOrRefreshSupabaseSession(false);
           await onSendMessage(finalContent, {
             videoBlob: item.file,
             videoDataUrl: previewUrl,
@@ -3013,6 +3032,7 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
 
         const compressed = await compressChatPhotoFile(item.file);
 
+        await warmOrRefreshSupabaseSession(false);
         await onSendMessage(finalContent, {
           photoBlob: compressed.blob,
           photoDataUrl: compressed.dataUrl,
@@ -3065,6 +3085,7 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
         return;
       }
       const mapsUrl = `https://www.google.com/maps?q=${gps.location.latitude.toFixed(6)},${gps.location.longitude.toFixed(6)}`;
+      await warmOrRefreshSupabaseSession(false);
       await onSendMessage(`📍 Shared Location Pin\n${mapsUrl}`);
     } catch (err) {
       setMediaError(
@@ -3197,6 +3218,7 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
             currentUser.id,
             audioBlob
           );
+          await warmOrRefreshSupabaseSession(false);
           await onSendMessage('', {
             mediaUrl: uploaded.publicUrl,
             mediaPath: uploaded.storagePath,
@@ -3332,6 +3354,7 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
         };
       }
 
+      await warmOrRefreshSupabaseSession(false);
       await onSendMessage(finalContent, mediaPayload);
     } catch (err) {
       setDraft((curr) => (curr ? curr : prevDraft));
@@ -3389,6 +3412,7 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
     setShowAttachMenu(false);
 
     try {
+      await warmOrRefreshSupabaseSession(false);
       await onSendMessage(finalContent);
     } catch (err) {
       if (prevReply) {
@@ -3764,28 +3788,56 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
             insertPayload.media_expires_at = sourceMsg.media_expires_at ?? null;
           }
 
-          let { data, error } = await supabase
-            .from('messages')
-            .insert(insertPayload)
-            .select('*')
-            .single();
-
-          // Backward-compatible fallback if status receipt column is missing
-          if (
-            error &&
-            (error.code === '42703' ||
-              error.code === 'PGRST204' ||
-              error.message?.toLowerCase().includes('status'))
-          ) {
-            const legacyPayload = { ...insertPayload };
-            delete legacyPayload.status;
-            const retry = await supabase
+          const performForwardInsert = async () => {
+            const res = await supabase
               .from('messages')
-              .insert(legacyPayload)
+              .insert(insertPayload)
               .select('*')
               .single();
-            data = retry.data;
-            error = retry.error;
+            // Backward-compatible fallback if status receipt column is missing
+            if (
+              res.error &&
+              (res.error.code === '42703' ||
+                res.error.code === 'PGRST204' ||
+                res.error.message?.toLowerCase().includes('status'))
+            ) {
+              const legacyPayload = { ...insertPayload };
+              delete legacyPayload.status;
+              return supabase
+                .from('messages')
+                .insert(legacyPayload)
+                .select('*')
+                .single();
+            }
+            return res;
+          };
+
+          await warmOrRefreshSupabaseSession(false);
+          let data: unknown = null;
+          let error: { code?: string; message?: string } | null = null;
+          const retryDelays = [0, 800, 1500];
+
+          for (let attempt = 0; attempt < retryDelays.length; attempt += 1) {
+            if (attempt > 0) {
+              await warmOrRefreshSupabaseSession(true);
+              await new Promise((resolve) =>
+                window.setTimeout(resolve, retryDelays[attempt])
+              );
+            }
+            try {
+              const res = await performForwardInsert();
+              data = res.data;
+              error = res.error;
+            } catch (thrown) {
+              data = null;
+              error =
+                typeof thrown === 'object' && thrown !== null
+                  ? (thrown as { code?: string; message?: string })
+                  : { message: String(thrown) };
+            }
+            if (!error && data) {
+              break;
+            }
           }
 
           if (error || !data) {
@@ -3858,7 +3910,9 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
         );
       } else {
         notifyUser(
-          'Could not forward message. Make sure the chat request is accepted.'
+          isProtectedSuperAdmin(currentUser)
+            ? 'Connection was waking up. Please tap Forward again in a moment.'
+            : 'Could not forward message right now. Please try again in a moment.'
         );
       }
     } finally {
