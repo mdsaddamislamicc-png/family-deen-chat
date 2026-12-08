@@ -2771,13 +2771,13 @@ export const SafetyShieldModal: React.FC<SafetyShieldModalProps> = ({
                             className="min-h-[38px] px-3 py-1.5 rounded-xl border border-emerald-200 bg-emerald-50 hover:bg-emerald-100 text-emerald-900 text-xs font-semibold flex items-center justify-center gap-1.5 disabled:opacity-55 transition-colors cursor-pointer"
                           >
                             <span
-                              className="text-sm leading-none"
+                              className="text-sm leading-none shrink-0"
                               aria-hidden="true"
                             >
                               📞
                             </span>
-                            <span className="truncate">
-                              Open *#06# Dialer
+                            <span className="leading-tight text-center">
+                              Open Phone Keypad (Type *#06#)
                             </span>
                           </button>
                         </div>
@@ -2815,10 +2815,11 @@ export const SafetyShieldModal: React.FC<SafetyShieldModalProps> = ({
                           >
                             <div className="flex items-start justify-between gap-2">
                               <p className="leading-relaxed font-medium">
-                                📞 Screen par dikhe IMEI ka{' '}
-                                <strong>Screenshot</strong> lein ya{' '}
-                                <strong>Number Copy</strong> karein, phir wapas
-                                aayein — dono boxes khud bhar jayenge!
+                                📞 Keypad khulte hi <strong>*#06#</strong> type
+                                karein (Call mat dabayein — <strong>#</strong>{' '}
+                                dabate hi IMEI dikhega), phir{' '}
+                                <strong>Screenshot</strong> le kar{' '}
+                                <strong>Select Screenshot</strong> dabayein.
                               </p>
                               <button
                                 type="button"
