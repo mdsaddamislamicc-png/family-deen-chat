@@ -5,6 +5,7 @@ import {
   Check,
   CheckCircle2,
   ChevronDown,
+  Clock,
   Copy,
   Download,
   Gauge,
@@ -22,6 +23,8 @@ import {
   SkipForward,
   Smartphone,
   Square,
+  Sun,
+  Timer,
   Trash2,
   Volume2,
   WifiOff,
@@ -239,6 +242,237 @@ const QuranEqualizerBars: React.FC<{ active: boolean }> = ({ active }) => (
   </span>
 );
 
+type SleepTimerTab = 'duration' | 'clock';
+type SleepMeridiemMode = 'auto' | 'AM' | 'PM';
+
+const SLEEP_QUICK_CHIPS: readonly { label: string; seconds: number }[] = [
+  { label: '15m', seconds: 15 * 60 },
+  { label: '30m', seconds: 30 * 60 },
+  { label: '45m', seconds: 45 * 60 },
+  { label: '1h', seconds: 60 * 60 },
+];
+
+const SLEEP_CLOCK_PRESETS: readonly {
+  label: string;
+  input: string;
+  meridiem: SleepMeridiemMode;
+}[] = [
+  { label: '10:00 PM', input: '10:00', meridiem: 'PM' },
+  { label: '11:00 PM', input: '11:00', meridiem: 'PM' },
+  { label: '11:30 PM', input: '11:30', meridiem: 'PM' },
+  { label: '5:00 AM', input: '05:00', meridiem: 'AM' },
+];
+
+const MAX_SLEEP_TIMER_SECONDS = 23 * 3600 + 59 * 60 + 59;
+const SLEEP_FADE_DURATION_MS = 3000;
+
+function formatSleepCountdownPill(totalSec: number): string {
+  const safe = Math.max(0, Math.floor(totalSec));
+  const hrs = Math.floor(safe / 3600);
+  const mins = Math.floor((safe % 3600) / 60);
+  const secs = safe % 60;
+  const mm = String(mins).padStart(2, '0');
+  const ss = String(secs).padStart(2, '0');
+  return hrs > 0 ? `${hrs}:${mm}:${ss}` : `${mm}:${ss}`;
+}
+
+function formatSleepCountdownFull(totalSec: number): string {
+  const safe = Math.max(0, Math.floor(totalSec));
+  const hrs = Math.floor(safe / 3600);
+  const mins = Math.floor((safe % 3600) / 60);
+  const secs = safe % 60;
+  return `${String(hrs).padStart(2, '0')}:${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+}
+
+function formatDurationDigitsMask(digits: string): string {
+  const padded = digits.replace(/\D/g, '').slice(-6).padStart(6, '0');
+  return `${padded.slice(0, 2)}:${padded.slice(2, 4)}:${padded.slice(4, 6)}`;
+}
+
+function parseDurationDigitsToSeconds(digits: string): number {
+  const padded = digits.replace(/\D/g, '').slice(-6).padStart(6, '0');
+  const hh = Number.parseInt(padded.slice(0, 2), 10) || 0;
+  const mm = Number.parseInt(padded.slice(2, 4), 10) || 0;
+  const ss = Number.parseInt(padded.slice(4, 6), 10) || 0;
+  return hh * 3600 + mm * 60 + ss;
+}
+
+function formatRelativeHinglishDuration(totalSec: number): string {
+  const safe = Math.max(1, Math.floor(totalSec));
+  if (safe < 60) {
+    return `${safe} sec`;
+  }
+  const roundedMinutes = Math.max(1, Math.round(safe / 60));
+  const hrs = Math.floor(roundedMinutes / 60);
+  const mins = roundedMinutes % 60;
+  if (hrs === 0) return `${mins} min`;
+  if (mins === 0) return `${hrs} hr`;
+  return `${hrs} hr ${mins} min`;
+}
+
+function getHinglishDayPeriod(hour24: number): 'Subah' | 'Dopahar' | 'Shaam' | 'Raat' {
+  if (hour24 >= 4 && hour24 < 12) return 'Subah';
+  if (hour24 >= 12 && hour24 < 16) return 'Dopahar';
+  if (hour24 >= 16 && hour24 < 19) return 'Shaam';
+  return 'Raat';
+}
+
+function formatClock12Hour(hour24: number, minute: number): string {
+  const meridiem = hour24 >= 12 ? 'PM' : 'AM';
+  const h12 = hour24 % 12 === 0 ? 12 : hour24 % 12;
+  return `${h12}:${String(minute).padStart(2, '0')} ${meridiem}`;
+}
+
+function formatStopAtHinglishLabel(targetMs: number, nowMs: number): string {
+  const nowDate = new Date(nowMs);
+  const targetDate = new Date(targetMs);
+  const isSameDay =
+    nowDate.getFullYear() === targetDate.getFullYear() &&
+    nowDate.getMonth() === targetDate.getMonth() &&
+    nowDate.getDate() === targetDate.getDate();
+  const dayWord = isSameDay ? 'Aaj' : 'Kal';
+  const period = getHinglishDayPeriod(targetDate.getHours());
+  const clock12 = formatClock12Hour(
+    targetDate.getHours(),
+    targetDate.getMinutes()
+  );
+  return `${dayWord} ${period} ${clock12}`;
+}
+
+function formatClockInputValue(raw: string): string {
+  const trimmed = raw.replace(/[^0-9:]/g, '');
+  if (trimmed.includes(':')) {
+    const [hRaw = '', ...rest] = trimmed.split(':');
+    const h = hRaw.replace(/\D/g, '').slice(0, 2);
+    const m = rest.join('').replace(/\D/g, '').slice(0, 2);
+    return `${h}:${m}`;
+  }
+  const digits = trimmed.replace(/\D/g, '').slice(0, 4);
+  if (digits.length <= 2) return digits;
+  return `${digits.slice(0, 2)}:${digits.slice(2)}`;
+}
+
+type SmartClockResolution =
+  | { status: 'incomplete' }
+  | { status: 'invalid'; message: string }
+  | {
+      status: 'valid';
+      hourRaw: number;
+      minute: number;
+      resolvedHour24: number;
+      resolvedMeridiem: 'AM' | 'PM';
+      is24HourDetected: boolean;
+      targetMs: number;
+      diffSeconds: number;
+      clock12Label: string;
+      periodLabel: 'Subah' | 'Dopahar' | 'Shaam' | 'Raat';
+      stopAtLabel: string;
+      relativeLabel: string;
+      previewText: string;
+    };
+
+function resolveSmartClockTarget(
+  input: string,
+  meridiemMode: SleepMeridiemMode,
+  nowMs: number
+): SmartClockResolution {
+  const clean = input.trim();
+  if (!clean) return { status: 'incomplete' };
+
+  let hStr = '';
+  let mStr = '';
+  if (clean.includes(':')) {
+    const parts = clean.split(':');
+    hStr = (parts[0] || '').replace(/\D/g, '');
+    mStr = (parts[1] || '').replace(/\D/g, '');
+    if (hStr.length === 0 || mStr.length < 2) {
+      return { status: 'incomplete' };
+    }
+  } else {
+    const digits = clean.replace(/\D/g, '');
+    if (digits.length < 4) {
+      return { status: 'incomplete' };
+    }
+    hStr = digits.slice(0, 2);
+    mStr = digits.slice(2, 4);
+  }
+
+  const hh = Number.parseInt(hStr, 10);
+  const mm = Number.parseInt(mStr, 10);
+  if (Number.isNaN(hh) || Number.isNaN(mm) || hh > 23 || mm > 59) {
+    return {
+      status: 'invalid',
+      message: 'Valid time daalein (Hour: 00–23, Minute: 00–59).',
+    };
+  }
+
+  const nextOccurrenceMs = (hour24: number): number => {
+    const d = new Date(nowMs);
+    d.setHours(hour24, mm, 0, 0);
+    if (d.getTime() <= nowMs) {
+      d.setDate(d.getDate() + 1);
+    }
+    return d.getTime();
+  };
+
+  const is24HourDetected = hh >= 13 || hh === 0;
+  let resolvedHour24: number;
+  let resolvedMeridiem: 'AM' | 'PM';
+  let targetMs: number;
+
+  if (is24HourDetected) {
+    resolvedHour24 = hh;
+    resolvedMeridiem = hh >= 12 ? 'PM' : 'AM';
+    targetMs = nextOccurrenceMs(hh);
+  } else {
+    const amH24 = hh === 12 ? 0 : hh;
+    const pmH24 = hh === 12 ? 12 : hh + 12;
+    if (meridiemMode === 'AM') {
+      resolvedHour24 = amH24;
+      resolvedMeridiem = 'AM';
+      targetMs = nextOccurrenceMs(amH24);
+    } else if (meridiemMode === 'PM') {
+      resolvedHour24 = pmH24;
+      resolvedMeridiem = 'PM';
+      targetMs = nextOccurrenceMs(pmH24);
+    } else {
+      const amMs = nextOccurrenceMs(amH24);
+      const pmMs = nextOccurrenceMs(pmH24);
+      if (amMs <= pmMs) {
+        resolvedHour24 = amH24;
+        resolvedMeridiem = 'AM';
+        targetMs = amMs;
+      } else {
+        resolvedHour24 = pmH24;
+        resolvedMeridiem = 'PM';
+        targetMs = pmMs;
+      }
+    }
+  }
+
+  const diffSeconds = Math.max(1, Math.ceil((targetMs - nowMs) / 1000));
+  const periodLabel = getHinglishDayPeriod(resolvedHour24);
+  const clock12Label = formatClock12Hour(resolvedHour24, mm);
+  const stopAtLabel = formatStopAtHinglishLabel(targetMs, nowMs);
+  const relativeLabel = formatRelativeHinglishDuration(diffSeconds);
+
+  return {
+    status: 'valid',
+    hourRaw: hh,
+    minute: mm,
+    resolvedHour24,
+    resolvedMeridiem,
+    is24HourDetected,
+    targetMs,
+    diffSeconds,
+    clock12Label,
+    periodLabel,
+    stopAtLabel,
+    relativeLabel,
+    previewText: `${stopAtLabel} par Quran audio ruk jayega (${relativeLabel} baad)`,
+  };
+}
+
 export const QuranReaderModal: React.FC<QuranReaderModalProps> = ({
   isOpen,
   onClose,
@@ -298,6 +532,22 @@ export const QuranReaderModal: React.FC<QuranReaderModalProps> = ({
     () => readNotificationPermission()
   );
   const [bgPlayTipOpen, setBgPlayTipOpen] = useState<boolean>(false);
+
+  // Quran Sleep Timer states
+  const [sleepModalOpen, setSleepModalOpen] = useState<boolean>(false);
+  const [sleepTab, setSleepTab] = useState<SleepTimerTab>('duration');
+  const [sleepDurationDigits, setSleepDurationDigits] = useState<string>('');
+  const [sleepClockInput, setSleepClockInput] = useState<string>('');
+  const [sleepMeridiemMode, setSleepMeridiemMode] =
+    useState<SleepMeridiemMode>('auto');
+  const [sleepTimerEndAt, setSleepTimerEndAt] = useState<number | null>(null);
+  const [sleepRemainingSec, setSleepRemainingSec] = useState<number>(0);
+  const [sleepStopLabel, setSleepStopLabel] = useState<string>('');
+  const [isSleepFading, setIsSleepFading] = useState<boolean>(false);
+  const [sleepPreviewNowMs, setSleepPreviewNowMs] = useState<number>(() =>
+    Date.now()
+  );
+  const sleepCompletedRef = useRef<boolean>(false);
 
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const keepAliveAudioRef = useRef<HTMLAudioElement | null>(null);
@@ -440,6 +690,11 @@ export const QuranReaderModal: React.FC<QuranReaderModalProps> = ({
     setSurahDrawerOpen(false);
     setSearchFocused(false);
     setBgPlayTipOpen(false);
+    setSleepModalOpen(false);
+    setSleepTimerEndAt(null);
+    setSleepRemainingSec(0);
+    setSleepStopLabel('');
+    setIsSleepFading(false);
     onClose();
   }, [onClose, stopAllAudio]);
 
@@ -478,6 +733,11 @@ export const QuranReaderModal: React.FC<QuranReaderModalProps> = ({
   }, [handleCloseModal, selectedSurahNum, stopAllAudio]);
 
   // Back Navigation Integration: Surah Detail -> Surah List / previous Surah -> caller modal (zero loop)
+  useBackHandler(
+    isOpen && sleepModalOpen,
+    () => setSleepModalOpen(false),
+    33
+  );
   useBackHandler(isOpen && surahDrawerOpen, handleStepBack, 32);
   useBackHandler(
     isOpen && bgPlayTipOpen,
@@ -1657,6 +1917,286 @@ export const QuranReaderModal: React.FC<QuranReaderModalProps> = ({
     [onNotifyToast]
   );
 
+  // ── Smart Quran Sleep Timer Engine (wall-clock accurate + 3s gentle fade-out) ──
+  const cancelSleepTimer = useCallback(
+    (showToast = false) => {
+      sleepCompletedRef.current = false;
+      setSleepTimerEndAt(null);
+      setSleepRemainingSec(0);
+      setSleepStopLabel('');
+      setIsSleepFading(false);
+      if (audioRef.current) {
+        try {
+          audioRef.current.volume = 1.0;
+        } catch {
+          // ignore volume restore error
+        }
+      }
+      if (showToast) {
+        onNotifyToast?.('🌙 Sleep Timer cancelled.');
+      }
+    },
+    [onNotifyToast]
+  );
+
+  const startSleepTimerAt = useCallback(
+    (targetMs: number, toastLabel?: string) => {
+      const now = Date.now();
+      const diffMs = targetMs - now;
+      if (diffMs <= 0) return;
+      const clampedMs = Math.min(diffMs, MAX_SLEEP_TIMER_SECONDS * 1000);
+      const finalEndAt = now + clampedMs;
+      const diffSec = Math.max(1, Math.ceil(clampedMs / 1000));
+      const stopLabel = formatStopAtHinglishLabel(finalEndAt, now);
+
+      sleepCompletedRef.current = false;
+      setIsSleepFading(false);
+      if (audioRef.current) {
+        try {
+          audioRef.current.volume = 1.0;
+        } catch {
+          // ignore volume restore error
+        }
+      }
+      setSleepTimerEndAt(finalEndAt);
+      setSleepRemainingSec(diffSec);
+      setSleepStopLabel(stopLabel);
+      setSleepModalOpen(false);
+      onNotifyToast?.(
+        toastLabel ||
+          `🌙 Sleep Timer set — ${stopLabel} (${formatRelativeHinglishDuration(diffSec)})`
+      );
+    },
+    [onNotifyToast]
+  );
+
+  const extendSleepTimerBySeconds = useCallback(
+    (extraSec: number) => {
+      const now = Date.now();
+      const base =
+        sleepTimerEndAt && sleepTimerEndAt > now ? sleepTimerEndAt : now;
+      const nextEnd = Math.min(
+        base + extraSec * 1000,
+        now + MAX_SLEEP_TIMER_SECONDS * 1000
+      );
+      sleepCompletedRef.current = false;
+      setIsSleepFading(false);
+      if (audioRef.current) {
+        try {
+          audioRef.current.volume = 1.0;
+        } catch {
+          // ignore volume restore error
+        }
+      }
+      setSleepTimerEndAt(nextEnd);
+      setSleepRemainingSec(Math.max(1, Math.ceil((nextEnd - now) / 1000)));
+      setSleepStopLabel(formatStopAtHinglishLabel(nextEnd, now));
+      onNotifyToast?.(
+        `🌙 Sleep Timer extended (+${Math.round(extraSec / 60)}m).`
+      );
+    },
+    [onNotifyToast, sleepTimerEndAt]
+  );
+
+  const finishSleepTimerAndPause = useCallback(() => {
+    if (sleepCompletedRef.current) return;
+    sleepCompletedRef.current = true;
+    setSleepTimerEndAt(null);
+    setSleepRemainingSec(0);
+    setSleepStopLabel('');
+    setIsSleepFading(false);
+
+    const currentStatus = playbackStatusRef.current;
+    const wasPlaying =
+      currentStatus === 'playing_arabic' ||
+      currentStatus === 'pausing_between' ||
+      currentStatus === 'playing_hindi';
+
+    if (wasPlaying) {
+      const resumeStep =
+        currentStatus === 'playing_arabic' ? 'arabic' : 'hindi';
+      // stopAllAudio halts Arabic + Hindi audio, TTS, silent keep-alive, and native BgPlay playlist loop,
+      // and restores audioRef.current.volume = 1.0 for clean next playback.
+      stopAllAudio();
+      setPausedStep(resumeStep);
+      setPlaybackStatus('paused');
+    } else if (audioRef.current) {
+      try {
+        audioRef.current.volume = 1.0;
+      } catch {
+        // ignore volume restore error
+      }
+    }
+
+    onNotifyToast?.('🌙 Sleep Timer complete — Quran recitation paused.');
+  }, [onNotifyToast, stopAllAudio]);
+
+  // Keep live preview clock fresh while Sleep Timer modal is open
+  useEffect(() => {
+    if (!sleepModalOpen) return;
+    setSleepPreviewNowMs(Date.now());
+    const id = window.setInterval(() => {
+      setSleepPreviewNowMs(Date.now());
+    }, 1000);
+    const handleKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.stopPropagation();
+        setSleepModalOpen(false);
+      }
+    };
+    window.addEventListener('keydown', handleKey);
+    return () => {
+      window.clearInterval(id);
+      window.removeEventListener('keydown', handleKey);
+    };
+  }, [sleepModalOpen]);
+
+  // Active Sleep Timer ticker + 3-second gentle volume fade-out + exact end timeout + foreground sync
+  useEffect(() => {
+    if (sleepTimerEndAt === null) return;
+
+    const tick = () => {
+      const remainingMs = sleepTimerEndAt - Date.now();
+      if (remainingMs <= 0) {
+        finishSleepTimerAndPause();
+        return;
+      }
+
+      setSleepRemainingSec(Math.ceil(remainingMs / 1000));
+
+      if (remainingMs <= SLEEP_FADE_DURATION_MS) {
+        setIsSleepFading(true);
+        if (audioRef.current && !audioRef.current.paused) {
+          const factor = Math.max(
+            0.02,
+            Math.min(1, remainingMs / SLEEP_FADE_DURATION_MS)
+          );
+          try {
+            audioRef.current.volume = Number(factor.toFixed(3));
+          } catch {
+            // some mobile webviews expose read-only volume
+          }
+        }
+      } else {
+        setIsSleepFading(false);
+      }
+    };
+
+    tick();
+    // 200ms polling makes the 3-second fade silky smooth while staying lightweight
+    const intervalId = window.setInterval(tick, 200);
+    const exactEndTimeoutId = window.setTimeout(
+      tick,
+      Math.max(0, sleepTimerEndAt - Date.now()) + 40
+    );
+    const handleVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        tick();
+      }
+    };
+    document.addEventListener('visibilitychange', handleVisibility);
+
+    return () => {
+      window.clearInterval(intervalId);
+      window.clearTimeout(exactEndTimeoutId);
+      document.removeEventListener('visibilitychange', handleVisibility);
+    };
+  }, [finishSleepTimerAndPause, sleepTimerEndAt]);
+
+  const parsedDurationSeconds = useMemo(
+    () => parseDurationDigitsToSeconds(sleepDurationDigits),
+    [sleepDurationDigits]
+  );
+
+  const clampedDurationSeconds = Math.min(
+    parsedDurationSeconds,
+    MAX_SLEEP_TIMER_SECONDS
+  );
+
+  const smartClockResolution = useMemo(
+    () =>
+      resolveSmartClockTarget(
+        sleepClockInput,
+        sleepMeridiemMode,
+        sleepPreviewNowMs
+      ),
+    [sleepClockInput, sleepMeridiemMode, sleepPreviewNowMs]
+  );
+
+  const handleDurationKeyDown = useCallback(
+    (e: React.KeyboardEvent<HTMLInputElement>) => {
+      if (/^[0-9]$/.test(e.key)) {
+        e.preventDefault();
+        setSleepDurationDigits((prev) => `${prev}${e.key}`.slice(-6));
+        return;
+      }
+      if (e.key === 'Backspace') {
+        e.preventDefault();
+        setSleepDurationDigits((prev) => prev.slice(0, -1));
+        return;
+      }
+      if (e.key === 'Delete') {
+        e.preventDefault();
+        setSleepDurationDigits('');
+        return;
+      }
+      if (e.key === 'Enter' && clampedDurationSeconds > 0) {
+        e.preventDefault();
+        startSleepTimerAt(Date.now() + clampedDurationSeconds * 1000);
+      }
+    },
+    [clampedDurationSeconds, startSleepTimerAt]
+  );
+
+  const handleDurationChange = useCallback(
+    (e: React.ChangeEvent<HTMLInputElement>) => {
+      // Fallback for Android virtual keyboard IME where keyDown reports 'Unidentified'
+      const raw = e.target.value.replace(/\D/g, '');
+      setSleepDurationDigits((prev) => {
+        const prevPadded = prev.padStart(6, '0');
+        if (raw.length === 0) return '';
+        if (raw.length < 6) {
+          return prev.slice(0, -1);
+        }
+        if (raw.length > 6 && raw.startsWith(prevPadded)) {
+          const added = raw.slice(prevPadded.length);
+          return `${prev}${added}`.slice(-6);
+        }
+        return raw.slice(-6);
+      });
+    },
+    []
+  );
+
+  const handleSelectClockMeridiem = useCallback(
+    (choice: 'AM' | 'PM') => {
+      setSleepMeridiemMode(choice);
+      // If user already entered a 24-hour value like 22:30 or 00:30, convert cleanly to 12h so toggle takes effect
+      setSleepClockInput((prev) => {
+        const clean = prev.trim();
+        if (!clean) return prev;
+        const parts = clean.includes(':')
+          ? clean.split(':')
+          : clean.length === 4
+            ? [clean.slice(0, 2), clean.slice(2, 4)]
+            : null;
+        if (!parts) return prev;
+        const hh = Number.parseInt(parts[0], 10);
+        const mmStr = (parts[1] || '').replace(/\D/g, '').slice(0, 2);
+        if (Number.isNaN(hh)) return prev;
+        if (hh >= 13 && hh <= 23) {
+          const h12 = String(hh - 12).padStart(2, '0');
+          return mmStr ? `${h12}:${mmStr}` : h12;
+        }
+        if (hh === 0) {
+          return mmStr ? `12:${mmStr}` : '12';
+        }
+        return prev;
+      });
+    },
+    []
+  );
+
   const copyTextWithFallback = useCallback(async (text: string): Promise<boolean> => {
     if (typeof window === 'undefined') return false;
     try {
@@ -2236,6 +2776,41 @@ export const QuranReaderModal: React.FC<QuranReaderModalProps> = ({
             <Radio className="w-3.5 h-3.5 text-[#15803D]" />
             <span className="hidden sm:inline">Background Play</span>
             <span className="sm:hidden">Bg Play</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setSleepModalOpen(true)}
+            title={
+              sleepTimerEndAt !== null
+                ? `Quran Sleep Timer active — stops ${sleepStopLabel}`
+                : 'Set Quran Sleep Timer (duration or Raat/Subah clock time)'
+            }
+            aria-label={
+              sleepTimerEndAt !== null
+                ? `Sleep timer active, ${formatSleepCountdownPill(sleepRemainingSec)} remaining`
+                : 'Open Quran Sleep Timer'
+            }
+            className={`min-h-[40px] px-2 sm:px-2.5 py-1.5 rounded-full text-[11px] sm:text-xs font-semibold flex items-center gap-1 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+              sleepTimerEndAt !== null
+                ? 'bg-[#DCFCE7] border border-[#15803D]/45 text-[#14532D] shadow-2xs'
+                : 'border border-[#E2EBE4] bg-white hover:bg-[#F2F6F3] text-[#0F2419]'
+            }`}
+          >
+            <span className="text-xs sm:text-sm leading-none" aria-hidden="true">
+              🌙
+            </span>
+            {sleepTimerEndAt !== null ? (
+              <span
+                className={`font-mono tabular-nums ${
+                  isSleepFading ? 'animate-pulse text-[#15803D]' : ''
+                }`}
+              >
+                {formatSleepCountdownPill(sleepRemainingSec)}
+              </span>
+            ) : (
+              <span>Sleep</span>
+            )}
           </button>
 
           <button
@@ -3078,6 +3653,385 @@ export const QuranReaderModal: React.FC<QuranReaderModalProps> = ({
                   </button>
                 );
               })}
+            </div>
+          </div>
+        </div>
+      )}
+      {/* Dual-Mode Smart Quran Sleep Timer Modal / Sheet */}
+      {sleepModalOpen && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="Quran Sleep Timer"
+          className="fixed inset-0 z-[90] bg-[#0F2419]/60 backdrop-blur-xs flex items-end sm:items-center justify-center p-0 pt-safe-header sm:p-4"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) {
+              setSleepModalOpen(false);
+            }
+          }}
+        >
+          <div className="w-full sm:max-w-md max-h-[90dvh] bg-white rounded-t-3xl sm:rounded-3xl border border-[#E2EBE4] shadow-2xl flex flex-col overflow-hidden">
+            {/* Sheet Header */}
+            <div className="px-4 sm:px-5 py-3.5 bg-[#FAFBF9] border-b border-[#E2EBE4] flex items-center justify-between gap-3 shrink-0">
+              <div className="flex items-center gap-2.5 min-w-0">
+                <div className="w-9 h-9 rounded-xl bg-[#DCFCE7] border border-[#15803D]/25 flex items-center justify-center text-lg leading-none shrink-0">
+                  <span aria-hidden="true">🌙</span>
+                </div>
+                <div className="min-w-0">
+                  <h2 className="font-serif text-base font-semibold text-[#0F2419] truncate">
+                    Quran Sleep Timer
+                  </h2>
+                  <p className="text-[11px] text-[#4A6355] truncate">
+                    Audio gentle fade-out ke saath auto-pause hoga
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setSleepModalOpen(false)}
+                aria-label="Close Sleep Timer"
+                className="min-h-[38px] min-w-[38px] rounded-xl border border-[#E2EBE4] bg-white hover:bg-[#F2F6F3] text-[#4A6355] flex items-center justify-center shrink-0 transition-colors cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="flex-1 overflow-y-auto p-4 sm:p-5 space-y-4 pb-safe">
+              {/* Active Timer Banner */}
+              {sleepTimerEndAt !== null && (
+                <div className="rounded-2xl border border-[#15803D]/35 bg-[#F2F6F3] p-3.5 space-y-2.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[11px] font-bold uppercase tracking-wider text-[#15803D]">
+                      {isSleepFading
+                        ? 'Fading out gently...'
+                        : 'Timer Active'}
+                    </span>
+                    <span className="text-[11px] font-medium text-[#2E523A] truncate">
+                      {sleepStopLabel}
+                    </span>
+                  </div>
+                  <p className="font-mono text-3xl font-bold text-[#0F2419] tabular-nums tracking-wider text-center py-0.5">
+                    {formatSleepCountdownFull(sleepRemainingSec)}
+                  </p>
+                  <div className="flex items-center justify-center gap-2 pt-0.5">
+                    <button
+                      type="button"
+                      onClick={() => extendSleepTimerBySeconds(5 * 60)}
+                      className="min-h-[34px] px-3 rounded-lg bg-white border border-[#D4E2D7] hover:border-[#15803D] text-xs font-semibold text-[#14532D] transition-colors cursor-pointer"
+                    >
+                      +5m
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => extendSleepTimerBySeconds(15 * 60)}
+                      className="min-h-[34px] px-3 rounded-lg bg-white border border-[#D4E2D7] hover:border-[#15803D] text-xs font-semibold text-[#14532D] transition-colors cursor-pointer"
+                    >
+                      +15m
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => cancelSleepTimer(true)}
+                      className="min-h-[34px] px-3.5 rounded-lg bg-red-50 border border-red-200 hover:bg-red-100 text-xs font-semibold text-red-700 transition-colors cursor-pointer"
+                    >
+                      Cancel Timer
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              {/* Dual-Mode Tabs */}
+              <div
+                role="tablist"
+                aria-label="Sleep timer mode"
+                className="grid grid-cols-2 gap-1 p-1 rounded-xl bg-[#F2F6F3] border border-[#E2EBE4]"
+              >
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={sleepTab === 'duration'}
+                  onClick={() => setSleepTab('duration')}
+                  className={`min-h-[38px] px-2.5 py-1.5 rounded-lg text-xs font-semibold flex items-center justify-center gap-1.5 transition-colors cursor-pointer ${
+                    sleepTab === 'duration'
+                      ? 'bg-white text-[#14532D] shadow-2xs border border-[#D4E2D7]'
+                      : 'text-[#4A6355] hover:text-[#0F2419]'
+                  }`}
+                >
+                  <Timer className="w-3.5 h-3.5 shrink-0" />
+                  <span>Duration</span>
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={sleepTab === 'clock'}
+                  onClick={() => setSleepTab('clock')}
+                  className={`min-h-[38px] px-2.5 py-1.5 rounded-lg text-xs font-semibold flex items-center justify-center gap-1.5 transition-colors cursor-pointer ${
+                    sleepTab === 'clock'
+                      ? 'bg-white text-[#14532D] shadow-2xs border border-[#D4E2D7]'
+                      : 'text-[#4A6355] hover:text-[#0F2419]'
+                  }`}
+                >
+                  <Clock className="w-3.5 h-3.5 shrink-0" />
+                  <span>Clock (Raat / Subah)</span>
+                </button>
+              </div>
+
+              {/* TAB 1: Duration Countdown (HH : MM : SS) */}
+              {sleepTab === 'duration' ? (
+                <div className="space-y-4">
+                  <div className="space-y-1.5">
+                    <div className="flex items-center justify-between text-[11px] font-medium text-[#4A6355]">
+                      <span>Digits type karein (e.g. 010000 &rarr; 01:00:00)</span>
+                      {sleepDurationDigits.length > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => setSleepDurationDigits('')}
+                          className="text-[#15803D] font-semibold hover:underline cursor-pointer"
+                        >
+                          Clear
+                        </button>
+                      )}
+                    </div>
+                    <div className="rounded-2xl border border-[#D4E2D7] focus-within:border-[#15803D] focus-within:ring-2 focus-within:ring-[#15803D]/15 bg-[#FAFBF9] px-4 py-3 text-center">
+                      <input
+                        type="text"
+                        inputMode="numeric"
+                        autoComplete="off"
+                        value={formatDurationDigitsMask(sleepDurationDigits)}
+                        onKeyDown={handleDurationKeyDown}
+                        onChange={handleDurationChange}
+                        aria-label="Sleep timer duration HH:MM:SS"
+                        className="w-full bg-transparent text-center font-mono text-3xl sm:text-4xl font-bold text-[#0F2419] tabular-nums tracking-[0.12em] focus:outline-none caret-[#15803D]"
+                      />
+                      <div className="mt-1 grid grid-cols-3 text-[10px] font-semibold uppercase tracking-widest text-[#6B8274] max-w-[220px] mx-auto">
+                        <span>HH</span>
+                        <span>MM</span>
+                        <span>SS</span>
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Quick One-Tap Chips */}
+                  <div className="space-y-1.5">
+                    <p className="text-[11px] font-semibold text-[#4A6355]">
+                      Quick start (1-tap):
+                    </p>
+                    <div className="grid grid-cols-4 gap-2">
+                      {SLEEP_QUICK_CHIPS.map((chip) => (
+                        <button
+                          key={chip.label}
+                          type="button"
+                          onClick={() =>
+                            startSleepTimerAt(
+                              Date.now() + chip.seconds * 1000,
+                              `🌙 Sleep Timer started for ${chip.label}.`
+                            )
+                          }
+                          className="min-h-[42px] rounded-xl border border-[#D4E2D7] bg-white hover:bg-[#F2F6F3] hover:border-[#15803D] active:scale-95 text-xs font-bold text-[#14532D] transition-all cursor-pointer"
+                        >
+                          {chip.label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  {/* Live Preview */}
+                  {clampedDurationSeconds > 0 && (
+                    <div className="rounded-xl bg-[#F2F6F3] border border-[#15803D]/20 px-3.5 py-2.5 text-xs text-[#14532D] text-center leading-relaxed">
+                      <strong>
+                        {formatStopAtHinglishLabel(
+                          sleepPreviewNowMs + clampedDurationSeconds * 1000,
+                          sleepPreviewNowMs
+                        )}
+                      </strong>{' '}
+                      par Quran audio ruk jayega (
+                      {formatRelativeHinglishDuration(clampedDurationSeconds)}{' '}
+                      baad)
+                      {parsedDurationSeconds > MAX_SLEEP_TIMER_SECONDS && (
+                        <span className="block text-[10px] text-[#4A6355] mt-0.5">
+                          Max limit 23:59:59 applied.
+                        </span>
+                      )}
+                    </div>
+                  )}
+
+                  <button
+                    type="button"
+                    disabled={clampedDurationSeconds <= 0}
+                    onClick={() =>
+                      startSleepTimerAt(
+                        Date.now() + clampedDurationSeconds * 1000
+                      )
+                    }
+                    className="w-full min-h-[46px] rounded-xl bg-[#15803D] hover:bg-[#14532D] disabled:bg-[#D4E2D7] disabled:text-[#6B8274] text-white text-sm font-semibold transition-colors cursor-pointer disabled:cursor-not-allowed"
+                  >
+                    🌙 Start Sleep Timer
+                  </button>
+                </div>
+              ) : (
+                /* TAB 2: Clock Time (Raat / Subah) — Smart 12h & 24h Auto-Interpreter */
+                <div className="space-y-4">
+                  <div className="space-y-1.5">
+                    <div className="flex items-center justify-between text-[11px] font-medium text-[#4A6355]">
+                      <span>Time daalein (10:30 ya 22:30 dono chalega)</span>
+                      {sleepClockInput && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setSleepClockInput('');
+                            setSleepMeridiemMode('auto');
+                          }}
+                          className="text-[#15803D] font-semibold hover:underline cursor-pointer"
+                        >
+                          Clear
+                        </button>
+                      )}
+                    </div>
+
+                    <div className="flex flex-col sm:flex-row items-stretch gap-2">
+                      <div className="flex-1 rounded-2xl border border-[#D4E2D7] focus-within:border-[#15803D] focus-within:ring-2 focus-within:ring-[#15803D]/15 bg-[#FAFBF9] px-3 py-2.5 flex items-center justify-center">
+                        <input
+                          type="text"
+                          inputMode="numeric"
+                          autoComplete="off"
+                          placeholder="10:30"
+                          value={sleepClockInput}
+                          onChange={(e) => {
+                            setSleepClockInput(
+                              formatClockInputValue(e.target.value)
+                            );
+                            setSleepMeridiemMode('auto');
+                          }}
+                          onKeyDown={(e) => {
+                            if (
+                              e.key === 'Enter' &&
+                              smartClockResolution.status === 'valid'
+                            ) {
+                              e.preventDefault();
+                              startSleepTimerAt(smartClockResolution.targetMs);
+                            }
+                          }}
+                          aria-label="Stop clock time HH:MM"
+                          className="w-full bg-transparent text-center font-mono text-3xl font-bold text-[#0F2419] placeholder:text-[#9DB2A5] tabular-nums tracking-[0.1em] focus:outline-none caret-[#15803D]"
+                        />
+                      </div>
+
+                      {/* Clear Subah (AM) / Raat (PM) Toggle */}
+                      <div className="grid grid-cols-2 sm:grid-cols-1 gap-1.5 sm:w-[132px] shrink-0">
+                        {(() => {
+                          const activeMeridiem =
+                            smartClockResolution.status === 'valid'
+                              ? smartClockResolution.resolvedMeridiem
+                              : sleepMeridiemMode === 'auto'
+                                ? null
+                                : sleepMeridiemMode;
+                          return (
+                            <>
+                              <button
+                                type="button"
+                                onClick={() => handleSelectClockMeridiem('AM')}
+                                className={`min-h-[38px] px-2.5 rounded-xl border text-xs font-semibold flex items-center justify-center gap-1.5 transition-colors cursor-pointer ${
+                                  activeMeridiem === 'AM'
+                                    ? 'bg-amber-50 border-amber-400 text-amber-900'
+                                    : 'bg-white border-[#D4E2D7] text-[#4A6355] hover:bg-[#F2F6F3]'
+                                }`}
+                              >
+                                <Sun className="w-3.5 h-3.5 text-amber-500 shrink-0" />
+                                <span>Subah (AM)</span>
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => handleSelectClockMeridiem('PM')}
+                                className={`min-h-[38px] px-2.5 rounded-xl border text-xs font-semibold flex items-center justify-center gap-1.5 transition-colors cursor-pointer ${
+                                  activeMeridiem === 'PM'
+                                    ? 'bg-[#DCFCE7] border-[#15803D] text-[#14532D]'
+                                    : 'bg-white border-[#D4E2D7] text-[#4A6355] hover:bg-[#F2F6F3]'
+                                }`}
+                              >
+                                <span
+                                  className="text-xs leading-none"
+                                  aria-hidden="true"
+                                >
+                                  🌙
+                                </span>
+                                <span>Raat (PM)</span>
+                              </button>
+                            </>
+                          );
+                        })()}
+                      </div>
+                    </div>
+
+                    {/* Smart 24h / Auto-Pick Helper Badge */}
+                    {smartClockResolution.status === 'valid' && (
+                      <p className="text-[11px] text-[#4A6355] flex items-center justify-between gap-2 px-0.5">
+                        <span>
+                          {smartClockResolution.is24HourDetected
+                            ? `24-hour detected → ${smartClockResolution.clock12Label} (${smartClockResolution.periodLabel})`
+                            : sleepMeridiemMode === 'auto'
+                              ? `Auto-picked next upcoming: ${smartClockResolution.clock12Label}`
+                              : `Manual selected: ${smartClockResolution.clock12Label}`}
+                        </span>
+                      </p>
+                    )}
+                  </div>
+
+                  {/* Quick Clock Presets */}
+                  <div className="space-y-1.5">
+                    <p className="text-[11px] font-semibold text-[#4A6355]">
+                      Common sleep times:
+                    </p>
+                    <div className="grid grid-cols-4 gap-1.5">
+                      {SLEEP_CLOCK_PRESETS.map((preset) => (
+                        <button
+                          key={preset.label}
+                          type="button"
+                          onClick={() => {
+                            setSleepClockInput(preset.input);
+                            setSleepMeridiemMode(preset.meridiem);
+                          }}
+                          className="min-h-[36px] px-1 rounded-xl border border-[#D4E2D7] bg-white hover:bg-[#F2F6F3] hover:border-[#15803D] text-[11px] font-semibold text-[#14532D] tabular-nums transition-colors cursor-pointer"
+                        >
+                          {preset.label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  {/* Live Preview / Validation */}
+                  {smartClockResolution.status === 'invalid' && (
+                    <div className="rounded-xl bg-amber-50 border border-amber-200 px-3.5 py-2.5 text-xs text-amber-900 text-center">
+                      {smartClockResolution.message}
+                    </div>
+                  )}
+                  {smartClockResolution.status === 'valid' && (
+                    <div className="rounded-xl bg-[#F2F6F3] border border-[#15803D]/25 px-3.5 py-2.5 text-xs text-[#14532D] text-center leading-relaxed font-medium">
+                      🌙 {smartClockResolution.previewText}
+                    </div>
+                  )}
+                  {smartClockResolution.status === 'incomplete' && (
+                    <div className="rounded-xl bg-[#FAFBF9] border border-[#E2EBE4] px-3.5 py-2.5 text-[11px] text-[#5A7263] text-center leading-relaxed">
+                      Jaise <strong>10:30</strong> (agle upcoming time ke liye)
+                      ya <strong>22:30</strong> (seedha 10:30 PM Raat) type
+                      karein.
+                    </div>
+                  )}
+
+                  <button
+                    type="button"
+                    disabled={smartClockResolution.status !== 'valid'}
+                    onClick={() => {
+                      if (smartClockResolution.status === 'valid') {
+                        startSleepTimerAt(smartClockResolution.targetMs);
+                      }
+                    }}
+                    className="w-full min-h-[46px] rounded-xl bg-[#15803D] hover:bg-[#14532D] disabled:bg-[#D4E2D7] disabled:text-[#6B8274] text-white text-sm font-semibold transition-colors cursor-pointer disabled:cursor-not-allowed"
+                  >
+                    {smartClockResolution.status === 'valid'
+                      ? `🌙 Stop at ${smartClockResolution.clock12Label}`
+                      : '🌙 Set Sleep Clock Time'}
+                  </button>
+                </div>
+              )}
             </div>
           </div>
         </div>

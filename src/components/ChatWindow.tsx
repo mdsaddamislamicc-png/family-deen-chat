@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
   AlertTriangle,
@@ -130,6 +130,16 @@ import { extractCoordinatesFromText } from '../lib/safeCheckIn';
 import { captureCurrentGpsLocation } from '../lib/sosEmergency';
 import { triggerServerPushNotification } from '../lib/pushNotifications';
 import { detectSuspiciousInjection } from '../lib/securityVault';
+import {
+  DEFAULT_QUICK_RECENT_EMOJIS,
+  EMOJI_CATALOG_BY_CATEGORY,
+  EMOJI_CATEGORY_META,
+  type EmojiCategoryId,
+  readRecentEmojis,
+  recordRecentEmoji,
+  searchEmojiCatalog,
+  TOTAL_EMOJI_COUNT,
+} from '../lib/emojiCatalog';
 
 export interface ChatMediaPayload {
   mediaUrl?: string;
@@ -326,78 +336,6 @@ function readCachedLastAppeal(
   }
 }
 
-interface EmojiCategory {
-  id: string;
-  label: string;
-  icon: string;
-  emojis: readonly string[];
-}
-
-const EMOJI_CATEGORIES: readonly EmojiCategory[] = [
-  {
-    id: 'islamic',
-    label: 'Islamic & Dua',
-    icon: '🤲',
-    emojis: [
-      '🤲', '🕌', '🕋', '📿', '🌙', '✨', '☪️', '🤍',
-      '🕊️', '🌹', '💐', '📖', '🌿', '🕯️', '⭐', '🌺',
-      '🌸', '🌷', '🌻', '🌴', '💧', '🌈', '☀️', '🌄',
-    ],
-  },
-  {
-    id: 'smileys',
-    label: 'Smileys & Emotions',
-    icon: '😊',
-    emojis: [
-      '😀', '😃', '😄', '😁', '😅', '😂', '🤣', '😊',
-      '😇', '🙂', '😉', '😌', '😍', '🥰', '😘', '😗',
-      '😙', '😋', '😛', '😜', '🤪', '🤗', '🤭', '🤫',
-      '🤔', '🫡', '🤐', '😐', '😑', '😶', '😏', '😒',
-      '🙄', '😬', '😮\u200D💨', '😔', '😪', '😴', '😷', '🤒',
-      '🤕', '🤢', '🥵', '🥶', '🥴', '😵', '🤯', '🥳',
-      '😎', '🤓', '🧐', '😕', '😟', '🙁', '😮', '😯',
-      '😲', '😳', '🥺', '😦', '😧', '😨', '😰', '😥',
-      '😢', '😭', '😱', '😖', '😣', '😞', '😓', '😩',
-      '😫', '😤', '😡', '😠',
-    ],
-  },
-  {
-    id: 'hearts',
-    label: 'Hearts & Family Love',
-    icon: '❤️',
-    emojis: [
-      '❤️', '🩷', '🧡', '💛', '💚', '💙', '🩵', '💜',
-      '🤎', '🖤', '🩶', '🤍', '💔', '❤️\u200D🔥', '❤️\u200D🩹', '❣️',
-      '💕', '💞', '💓', '💗', '💖', '💘', '💝', '🫶',
-      '🫂', '👨\u200D👩\u200D👧\u200D👦', '👨\u200D👩\u200D👧', '👶', '👵', '👴',
-    ],
-  },
-  {
-    id: 'gestures',
-    label: 'Gestures & Blessings',
-    icon: '👍',
-    emojis: [
-      '👍', '👎', '👌', '🤌', '🤏', '✌️', '🤞', '🫰',
-      '🤟', '🤘', '🤙', '👈', '👉', '👆', '👇', '☝️',
-      '👋', '🤚', '🖐️', '✋', '🖖', '👏', '🙌', '👐',
-      '🤲', '🤝', '🙏', '💪', '✍️',
-    ],
-  },
-  {
-    id: 'food',
-    label: 'Food, Tea & Celebrations',
-    icon: '☕',
-    emojis: [
-      '☕', '🫖', '🍵', '🥛', '🍯', '🌴', '🍇', '🍉',
-      '🍊', '🍋', '🍌', '🥭', '🍎', '🍓', '🍒', '🍑',
-      '🥥', '🍛', '🍚', '🍲', '🥘', '🫓', '🥗', '🍰',
-      '🎂', '🧁', '🍫', '🍬', '🎉', '🎊', '🎈', '🎁',
-      '🏆', '🥇', '🚗', '✈️', '🚂', '🏠', '📱', '📸',
-      '✅', '💯', '🔥', '⚡',
-    ],
-  },
-];
-
 interface EmojiPickerPanelProps {
   onSelectEmoji: (emoji: string) => void;
   onClose: () => void;
@@ -415,9 +353,63 @@ const EmojiPickerPanel: React.FC<EmojiPickerPanelProps> = ({
   className = '',
   hideHeader = false,
 }) => {
-  const [activeCatId, setActiveCatId] = useState<string>(EMOJI_CATEGORIES[0].id);
-  const currentCategory =
-    EMOJI_CATEGORIES.find((c) => c.id === activeCatId) || EMOJI_CATEGORIES[0];
+  const [recentEmojis, setRecentEmojis] = useState<string[]>(() =>
+    readRecentEmojis()
+  );
+  const [activeCatId, setActiveCatId] = useState<EmojiCategoryId>(() =>
+    readRecentEmojis().length > 0 ? 'recent' : 'smileys'
+  );
+  const [searchQuery, setSearchQuery] = useState('');
+  const gridRef = useRef<HTMLDivElement | null>(null);
+
+  const trimmedQuery = searchQuery.trim();
+  const isSearching = trimmedQuery.length > 0;
+
+  const currentCategory = useMemo(
+    () =>
+      EMOJI_CATEGORY_META.find((c) => c.id === activeCatId) ||
+      EMOJI_CATEGORY_META[1],
+    [activeCatId]
+  );
+
+  const searchResults = useMemo(
+    () => (isSearching ? searchEmojiCatalog(trimmedQuery, 240) : []),
+    [isSearching, trimmedQuery]
+  );
+
+  const displayedEmojis = useMemo(() => {
+    if (isSearching) {
+      return searchResults.map((entry) => entry.emoji);
+    }
+    if (activeCatId === 'recent') {
+      return recentEmojis.length > 0
+        ? recentEmojis
+        : Array.from(DEFAULT_QUICK_RECENT_EMOJIS);
+    }
+    return EMOJI_CATALOG_BY_CATEGORY[activeCatId].map((entry) => entry.emoji);
+  }, [activeCatId, isSearching, recentEmojis, searchResults]);
+
+  useEffect(() => {
+    if (gridRef.current) {
+      gridRef.current.scrollTop = 0;
+    }
+  }, [activeCatId, trimmedQuery]);
+
+  const handlePickEmoji = useCallback(
+    (emoji: string) => {
+      setRecentEmojis(recordRecentEmoji(emoji));
+      onSelectEmoji(emoji);
+    },
+    [onSelectEmoji]
+  );
+
+  const handleSelectCategory = useCallback((catId: EmojiCategoryId) => {
+    setSearchQuery('');
+    setActiveCatId(catId);
+  }, []);
+
+  const isRecentEmptyFallback =
+    !isSearching && activeCatId === 'recent' && recentEmojis.length === 0;
 
   return (
     <div className={`bg-white flex flex-col select-none ${className}`}>
@@ -425,10 +417,10 @@ const EmojiPickerPanel: React.FC<EmojiPickerPanelProps> = ({
         <div className="px-3 py-2 border-b border-[#E2EBE4] flex items-center justify-between gap-2 bg-[#FAFBF9]">
           <div className="flex items-center gap-1.5 min-w-0">
             <span className="text-sm leading-none" aria-hidden="true">
-              {currentCategory.icon}
+              {isSearching ? '🔍' : currentCategory.icon}
             </span>
             <span className="text-xs font-semibold text-[#0F2419] truncate">
-              {currentCategory.label}
+              {isSearching ? 'Search results' : currentCategory.label}
             </span>
             {headerHint && (
               <span className="text-[11px] text-[#4A6355] truncate">
@@ -447,34 +439,121 @@ const EmojiPickerPanel: React.FC<EmojiPickerPanelProps> = ({
         </div>
       )}
 
-      <div className="grid grid-cols-8 gap-1 px-2.5 py-2 h-[196px] overflow-y-auto overscroll-contain content-start">
-        {currentCategory.emojis.map((emoji, idx) => {
-          const isActive = activeReactionEmoji === emoji;
-          return (
+      {/* Instant English / Hinglish Search Bar */}
+      <div className="px-2.5 pt-2 pb-1.5 border-b border-[#E2EBE4]/80 bg-[#FAFBF9]">
+        <div className="relative flex items-center">
+          <Search
+            className="w-3.5 h-3.5 text-[#5A7263] absolute left-2.5 pointer-events-none"
+            aria-hidden="true"
+          />
+          <input
+            type="text"
+            value={searchQuery}
+            onChange={(e) => setSearchQuery(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'Escape' && searchQuery) {
+                e.preventDefault();
+                e.stopPropagation();
+                setSearchQuery('');
+              }
+            }}
+            placeholder="Search emojis... (dua, heart, tea, rose)"
+            aria-label="Search emojis"
+            autoComplete="off"
+            spellCheck={false}
+            className="w-full h-8 pl-8 pr-16 rounded-lg bg-white border border-[#D4E2D7] focus:border-[#15803D] focus:outline-none focus:ring-2 focus:ring-[#15803D]/15 text-xs text-[#0F2419] placeholder:text-[#6B8274]"
+          />
+          {searchQuery ? (
             <button
-              key={`${currentCategory.id}-${idx}`}
               type="button"
-              onClick={() => onSelectEmoji(emoji)}
-              aria-label={`Select emoji ${emoji}`}
-              className={`h-9 rounded-lg text-[21px] leading-none flex items-center justify-center transition-transform active:scale-90 ${
-                isActive
-                  ? 'bg-[#DCFCE7] ring-1 ring-[#15803D]/50'
-                  : 'hover:bg-[#F2F6F3]'
-              }`}
+              onClick={() => setSearchQuery('')}
+              aria-label="Clear emoji search"
+              className="absolute right-1.5 w-6 h-6 rounded-full hover:bg-[#E2EBE4]/70 text-[#4A6355] hover:text-[#0F2419] flex items-center justify-center transition-colors"
             >
-              {emoji}
+              <X className="w-3.5 h-3.5" />
             </button>
-          );
-        })}
+          ) : (
+            <span className="absolute right-2.5 text-[10px] font-medium text-[#6B8274] pointer-events-none tabular-nums">
+              {TOTAL_EMOJI_COUNT.toLocaleString()}+
+            </span>
+          )}
+        </div>
       </div>
 
+      {/* Category Label Strip */}
+      <div className="px-3 py-1 bg-white flex items-center justify-between gap-2 text-[10px] font-semibold uppercase tracking-wide text-[#5A7263]">
+        <span className="truncate">
+          {isSearching
+            ? `Matches for "${trimmedQuery}"`
+            : isRecentEmptyFallback
+              ? 'Recent · Quick picks'
+              : currentCategory.label}
+        </span>
+        <span className="shrink-0 tabular-nums text-[#6B8274]">
+          {displayedEmojis.length}
+        </span>
+      </div>
+
+      {/* Scrollable Emoji Grid */}
+      <div
+        ref={gridRef}
+        className="px-2 pb-2 h-[212px] overflow-y-auto overscroll-contain"
+      >
+        {isSearching && displayedEmojis.length === 0 ? (
+          <div className="h-full flex flex-col items-center justify-center gap-2 text-center px-4">
+            <span className="text-2xl leading-none" aria-hidden="true">
+              🔍
+            </span>
+            <p className="text-xs text-[#4A6355]">
+              No emojis found for &ldquo;{trimmedQuery}&rdquo;
+            </p>
+            <button
+              type="button"
+              onClick={() => setSearchQuery('')}
+              className="px-3 py-1 rounded-md text-[11px] font-semibold text-[#15803D] bg-[#DCFCE7]/80 hover:bg-[#DCFCE7] transition-colors"
+            >
+              Clear search
+            </button>
+          </div>
+        ) : (
+          <>
+            {isRecentEmptyFallback && (
+              <p className="px-1 pb-1.5 text-[11px] text-[#5A7263]">
+                Recently used emojis appear here automatically.
+              </p>
+            )}
+            <div className="grid grid-cols-8 sm:grid-cols-9 gap-0.5 content-start">
+              {displayedEmojis.map((emoji, idx) => {
+                const isActive = activeReactionEmoji === emoji;
+                return (
+                  <button
+                    key={`${isSearching ? 's' : activeCatId}-${emoji}-${idx}`}
+                    type="button"
+                    onClick={() => handlePickEmoji(emoji)}
+                    aria-label={`Select emoji ${emoji}`}
+                    className={`h-9 rounded-lg text-[21px] leading-none flex items-center justify-center transition-transform active:scale-90 ${
+                      isActive
+                        ? 'bg-[#DCFCE7] ring-1 ring-[#15803D]/50'
+                        : 'hover:bg-[#F2F6F3]'
+                    }`}
+                  >
+                    {emoji}
+                  </button>
+                );
+              })}
+            </div>
+          </>
+        )}
+      </div>
+
+      {/* 8-Category Tab Bar */}
       <div
         role="tablist"
         aria-label="Emoji categories"
-        className="px-2 py-1.5 border-t border-[#E2EBE4] bg-[#FAFBF9] grid grid-cols-5 gap-1"
+        className="px-1.5 py-1 border-t border-[#E2EBE4] bg-[#FAFBF9] grid grid-cols-8 gap-0.5"
       >
-        {EMOJI_CATEGORIES.map((cat) => {
-          const isSelected = cat.id === currentCategory.id;
+        {EMOJI_CATEGORY_META.map((cat) => {
+          const isSelected = !isSearching && cat.id === currentCategory.id;
           return (
             <button
               key={cat.id}
@@ -483,16 +562,16 @@ const EmojiPickerPanel: React.FC<EmojiPickerPanelProps> = ({
               aria-selected={isSelected}
               aria-label={cat.label}
               title={cat.label}
-              onClick={() => setActiveCatId(cat.id)}
-              className={`relative h-8 rounded-lg text-lg flex items-center justify-center transition-colors ${
+              onClick={() => handleSelectCategory(cat.id)}
+              className={`relative h-9 rounded-lg text-[17px] leading-none flex items-center justify-center transition-colors ${
                 isSelected
-                  ? 'bg-[#DCFCE7]/80 text-[#14532D]'
-                  : 'hover:bg-[#E2EBE4]/50 opacity-75 hover:opacity-100'
+                  ? 'bg-[#DCFCE7]/85 text-[#14532D]'
+                  : 'hover:bg-[#E2EBE4]/55 opacity-70 hover:opacity-100'
               }`}
             >
-              <span>{cat.icon}</span>
+              <span aria-hidden="true">{cat.icon}</span>
               {isSelected && (
-                <span className="absolute bottom-0.5 inset-x-3 h-0.5 rounded-full bg-[#15803D]" />
+                <span className="absolute bottom-0.5 inset-x-2 h-0.5 rounded-full bg-[#15803D]" />
               )}
             </button>
           );

@@ -63,7 +63,7 @@ import {
 } from '../lib/countryCodes';
 import { CountryCodePickerModal } from './CountryCodePickerModal';
 import { ForgotPasswordModal } from './ForgotPasswordModal';
-import { SecurityAuditCard } from './SecurityAuditCard';
+import { SecurityAuditCompactPill } from './SecurityAuditCard';
 
 interface AuthScreenProps {
   onAuthSuccess: () => Promise<void>;
@@ -1697,7 +1697,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
         </section>
       </div>
 
-      <SecurityAuditCard isAuthenticated={false} />
+      <SecurityAuditCompactPill isAuthenticated={false} />
 
       <CountryCodePickerModal
         open={countryPickerOpen}

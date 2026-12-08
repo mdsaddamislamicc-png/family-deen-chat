@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   AlertCircle,
   Award,
@@ -94,6 +94,12 @@ import {
   loadCurrentDeviceEmergencyImei,
   saveCurrentDeviceEmergencyImei,
 } from '../lib/deviceTelemetry';
+import {
+  extractImeisFromText,
+  launchStarHash06Dialer,
+  notifyDeviceImeiVaultUpdated,
+  scanImeiScreenshot,
+} from '../lib/imeiScanner';
 import { Avatar } from './Avatar';
 import { VerificationVideoPlayer } from './VerificationVideoPlayer';
 
@@ -162,6 +168,13 @@ interface SafetyShieldModalProps {
   onToggleAutoCacheMedia?: (enabled: boolean) => void;
   autoDownloadNetworkMode?: AutoDownloadNetworkMode;
   onChangeAutoDownloadNetworkMode?: (mode: AutoDownloadNetworkMode) => void;
+  chatFreezeEnabled?: boolean;
+  onEnableChatFreeze?: (
+    pin: string
+  ) => Promise<{ ok: boolean; error?: string }>;
+  onDisableChatFreeze?: (
+    pin: string
+  ) => Promise<{ ok: boolean; error?: string }>;
   onExportEncryptedBackup?: (options: {
     passphrase: string;
     includeMedia: boolean;
@@ -219,6 +232,9 @@ export const SafetyShieldModal: React.FC<SafetyShieldModalProps> = ({
   onToggleAutoCacheMedia,
   autoDownloadNetworkMode = 'wifi_and_mobile',
   onChangeAutoDownloadNetworkMode,
+  chatFreezeEnabled = false,
+  onEnableChatFreeze,
+  onDisableChatFreeze,
   onExportEncryptedBackup,
   onRestoreEncryptedBackup,
   declinedOrBlockedRequests = [],
@@ -232,6 +248,25 @@ export const SafetyShieldModal: React.FC<SafetyShieldModalProps> = ({
 
   const [copiedSql, setCopiedSql] = useState<'full' | 'rls' | null>(null);
   const [showSql, setShowSql] = useState(schemaMissing || Boolean(rlsError));
+  const [freezePinFlow, setFreezePinFlow] = useState<
+    'idle' | 'setup' | 'unlock'
+  >('idle');
+  const [freezePinInput, setFreezePinInput] = useState('');
+  const [freezeShowPin, setFreezeShowPin] = useState(false);
+  const [freezeBusy, setFreezeBusy] = useState(false);
+  const [freezeError, setFreezeError] = useState<string | null>(null);
+  const [freezeSuccess, setFreezeSuccess] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!isOpen) {
+      setFreezePinFlow('idle');
+      setFreezePinInput('');
+      setFreezeShowPin(false);
+      setFreezeBusy(false);
+      setFreezeError(null);
+      setFreezeSuccess(null);
+    }
+  }, [isOpen]);
   const [busyId, setBusyId] = useState<string | null>(null);
 
   // Edit Profile states
@@ -275,6 +310,19 @@ export const SafetyShieldModal: React.FC<SafetyShieldModalProps> = ({
   const [savingImei, setSavingImei] = useState(false);
   const [imeiError, setImeiError] = useState<string | null>(null);
   const [imeiFeedback, setImeiFeedback] = useState<string | null>(null);
+  const [dialerHelperVisible, setDialerHelperVisible] = useState(false);
+  const [scanningImeiScreenshot, setScanningImeiScreenshot] = useState(false);
+  const [imeiScanProgress, setImeiScanProgress] = useState<{
+    pct: number;
+    label: string;
+  } | null>(null);
+  const imeiScreenshotInputRef = useRef<HTMLInputElement | null>(null);
+  const awaitingDialerReturnRef = useRef(false);
+  const lastAutoClipboardTextRef = useRef<string>('');
+  const imeiDraftRef = useRef(imeiDraft);
+  imeiDraftRef.current = imeiDraft;
+  const imei2DraftRef = useRef(imei2Draft);
+  imei2DraftRef.current = imei2Draft;
   const [showDeleteAccountConfirm, setShowDeleteAccountConfirm] =
     useState(false);
   const [deleteConsentChecked, setDeleteConsentChecked] = useState(false);
@@ -458,10 +506,254 @@ export const SafetyShieldModal: React.FC<SafetyShieldModalProps> = ({
     if (!isOpen) {
       setShowSavedImei(false);
       setImeiDraft('');
+      setImei2Draft('');
       setImeiError(null);
       setImeiFeedback(null);
+      setDialerHelperVisible(false);
+      setImeiScanProgress(null);
+      awaitingDialerReturnRef.current = false;
     }
   }, [isOpen]);
+
+  const applyDetectedImeis = useCallback(
+    (
+      detected1: string | null,
+      detected2: string | null,
+      sourceLabel: 'clipboard' | 'screenshot' | 'paste'
+    ): boolean => {
+      if (!detected1 && !detected2) return false;
+      const cur1 = imeiDraftRef.current.replace(/\D/g, '');
+      const cur2 = imei2DraftRef.current.replace(/\D/g, '');
+      let next1 = imeiDraftRef.current;
+      let next2 = imei2DraftRef.current;
+      let filledCount = 0;
+
+      if (detected1 && detected2) {
+        next1 = detected1;
+        next2 = detected2;
+        filledCount = 2;
+      } else {
+        const single = detected1 || detected2 || '';
+        if (!single) return false;
+        if (cur1.length === 15 && cur1 !== single && cur2.length < 15) {
+          next2 = single;
+          filledCount = 1;
+        } else if (cur1 !== single) {
+          next1 = single;
+          filledCount = 1;
+        } else {
+          return false;
+        }
+      }
+
+      setImeiDraft(next1);
+      setImei2Draft(next2);
+      setImeiError(null);
+
+      const viaText =
+        sourceLabel === 'screenshot'
+          ? 'screenshot se'
+          : sourceLabel === 'paste'
+            ? 'paste se'
+            : 'clipboard se';
+
+      if (filledCount === 2) {
+        setImeiFeedback(
+          `IMEI 1 aur IMEI 2 dono ${viaText} auto-fill ho gaye! Ab "Save to Vault" dabayein.`
+        );
+      } else if (next2 && next2 !== imei2DraftRef.current) {
+        setImeiFeedback(
+          `IMEI 2 ${viaText} auto-fill ho gaya! Ab "Save to Vault" dabayein.`
+        );
+      } else {
+        setImeiFeedback(
+          `IMEI 1 ${viaText} auto-fill ho gaya! Dual-SIM ke liye IMEI 2 copy karein ya "Save to Vault" dabayein.`
+        );
+      }
+      return true;
+    },
+    []
+  );
+
+  const handleOpenStarHash06Dialer = useCallback(() => {
+    setImeiError(null);
+    setImeiFeedback(null);
+    setDialerHelperVisible(true);
+    awaitingDialerReturnRef.current = true;
+    launchStarHash06Dialer();
+  }, []);
+
+  const checkClipboardForImeis = useCallback(
+    async (manualTrigger = false) => {
+      if (
+        typeof navigator === 'undefined' ||
+        !navigator.clipboard ||
+        typeof navigator.clipboard.readText !== 'function'
+      ) {
+        if (manualTrigger) {
+          setImeiError(
+            'Clipboard auto-read is browser mein supported nahi hai — direct box mein paste karein ya Screenshot scan karein.'
+          );
+        }
+        return;
+      }
+      try {
+        const text = await navigator.clipboard.readText();
+        const trimmed = (text || '').trim();
+        if (!trimmed) {
+          if (manualTrigger) {
+            setImeiError(
+              'Clipboard mein koi 15-digit IMEI number nahi mila. Pehle *#06# se number copy karein ya screenshot scan karein.'
+            );
+          }
+          return;
+        }
+        if (!manualTrigger && trimmed === lastAutoClipboardTextRef.current) {
+          return;
+        }
+        const extracted = extractImeisFromText(trimmed);
+        if (!extracted.imei1 && !extracted.imei2) {
+          if (manualTrigger) {
+            setImeiError(
+              'Clipboard mein valid 15-digit IMEI nahi mila. *#06# ka Screenshot le kar "Scan *#06# Screenshot" use karein.'
+            );
+          }
+          return;
+        }
+        lastAutoClipboardTextRef.current = trimmed;
+        awaitingDialerReturnRef.current = false;
+        const applied = applyDetectedImeis(
+          extracted.imei1,
+          extracted.imei2,
+          'clipboard'
+        );
+        if (!applied && manualTrigger) {
+          setImeiFeedback('Yeh IMEI number pehle se box mein bhara hua hai.');
+        }
+      } catch {
+        if (manualTrigger) {
+          setImeiError(
+            'Clipboard permission deny hui — direct IMEI box mein long-press karke Paste karein ya Screenshot scan karein.'
+          );
+        }
+      }
+    },
+    [applyDetectedImeis]
+  );
+
+  const handleScanImeiScreenshotFile = useCallback(
+    async (file: File) => {
+      if (scanningImeiScreenshot) return;
+      if (!file.type.startsWith('image/')) {
+        setImeiError('Please select a valid *#06# screenshot image (PNG/JPG).');
+        return;
+      }
+      setImeiError(null);
+      setImeiFeedback(null);
+      setScanningImeiScreenshot(true);
+      setImeiScanProgress({ pct: 10, label: 'Loading screenshot...' });
+
+      try {
+        const result = await scanImeiScreenshot(file, (pct, label) => {
+          setImeiScanProgress({ pct, label });
+        });
+        if (!result.imei1 && !result.imei2) {
+          setImeiError(
+            'Screenshot mein 15-digit IMEI saaf nahi padha ja saka. Clear *#06# screenshot select karein ya number copy karke wapas aayein.'
+          );
+          return;
+        }
+        awaitingDialerReturnRef.current = false;
+        const filled = applyDetectedImeis(
+          result.imei1,
+          result.imei2,
+          'screenshot'
+        );
+        if (!filled) {
+          setImeiFeedback('Detected IMEI pehle se box mein bhara hua hai.');
+        }
+      } catch (err) {
+        setImeiError(
+          err instanceof Error
+            ? `Screenshot scan error: ${err.message}`
+            : 'Screenshot scan nahi ho saka. Dobara try karein ya number copy karein.'
+        );
+      } finally {
+        setScanningImeiScreenshot(false);
+        setImeiScanProgress(null);
+        if (imeiScreenshotInputRef.current) {
+          imeiScreenshotInputRef.current.value = '';
+        }
+      }
+    },
+    [applyDetectedImeis, scanningImeiScreenshot]
+  );
+
+  // Auto-Clipboard Detector when returning from *#06# native dialer (window focus / tab visible / Capacitor app resume)
+  useEffect(() => {
+    if (!isOpen || !deviceVaultOpen) return;
+
+    const triggerCheck = () => {
+      if (savingImei || scanningImeiScreenshot) return;
+      const cur1 = imeiDraftRef.current.replace(/\D/g, '');
+      const cur2 = imei2DraftRef.current.replace(/\D/g, '');
+      const needsAutoFill =
+        awaitingDialerReturnRef.current ||
+        cur1.length < 15 ||
+        cur2.length < 15;
+      if (!needsAutoFill) return;
+      window.setTimeout(() => {
+        void checkClipboardForImeis(false);
+      }, 280);
+    };
+
+    const onWindowFocus = () => triggerCheck();
+    const onVisibilityChange = () => {
+      if (document.visibilityState === 'visible') {
+        triggerCheck();
+      }
+    };
+
+    window.addEventListener('focus', onWindowFocus);
+    document.addEventListener('visibilitychange', onVisibilityChange);
+
+    let removeCapListener: (() => void) | null = null;
+    let active = true;
+    void import('@capacitor/app')
+      .then(async ({ App }) => {
+        if (!active || !App?.addListener) return;
+        const handle = await App.addListener('appStateChange', (state) => {
+          if (state.isActive) {
+            triggerCheck();
+          }
+        });
+        if (!active) {
+          void handle.remove();
+        } else {
+          removeCapListener = () => {
+            void handle.remove();
+          };
+        }
+      })
+      .catch(() => {
+        // Web browser environment without Capacitor native bridge
+      });
+
+    return () => {
+      active = false;
+      window.removeEventListener('focus', onWindowFocus);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+      if (removeCapListener) {
+        removeCapListener();
+      }
+    };
+  }, [
+    checkClipboardForImeis,
+    deviceVaultOpen,
+    isOpen,
+    savingImei,
+    scanningImeiScreenshot,
+  ]);
 
   useEffect(() => {
     if (!isOpen || !currentUser?.id) return;
@@ -1399,6 +1691,234 @@ export const SafetyShieldModal: React.FC<SafetyShieldModalProps> = ({
                 </div>
               )}
 
+              {/* Family Chat List Lock (Transparent Bubble Guard · 6-Digit PIN Inside Safety Shield Only) */}
+              {onEnableChatFreeze && onDisableChatFreeze && (
+                <div
+                  className={`rounded-xl border p-3 space-y-2.5 ${activeTheme.floatingBorderClass} ${
+                    chatFreezeEnabled
+                      ? 'bg-[#15803D]/[0.07]'
+                      : activeTheme.floatingSurfaceClass
+                  }`}
+                >
+                  <div className="flex items-start justify-between gap-3">
+                    <div className="flex items-start gap-2.5 min-w-0">
+                      <Lock
+                        className={`w-4 h-4 shrink-0 mt-0.5 ${activeTheme.headerAccentTextClass}`}
+                      />
+                      <div className="min-w-0">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <p
+                            className={`text-xs font-semibold ${activeTheme.sidebarPrimaryTextClass}`}
+                          >
+                            🔒 Family Chat List Lock (Transparent Bubble Guard)
+                          </p>
+                          <span
+                            className={`px-1.5 py-0.5 rounded text-[10px] font-bold uppercase tracking-wide ${
+                              chatFreezeEnabled
+                                ? 'bg-[#15803D] text-white'
+                                : 'bg-[#E2EBE4] text-[#4A6355]'
+                            }`}
+                          >
+                            {chatFreezeEnabled ? 'LOCKED' : 'OFF'}
+                          </span>
+                        </div>
+                        <p
+                          className={`text-[11px] leading-snug mt-0.5 ${activeTheme.sidebarMutedTextClass}`}
+                        >
+                          Sirf user list par 100% transparent colorful bubble
+                          touch-guard lagata hai (chat list par koi PIN popup
+                          nahi). Quran Reader aur Safety Shield bilkul normal
+                          khule rehte hain.
+                        </p>
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      role="switch"
+                      aria-checked={chatFreezeEnabled}
+                      aria-label="Toggle Family Chat List Lock (Transparent Bubble Guard)"
+                      disabled={freezeBusy}
+                      onClick={() => {
+                        setFreezeError(null);
+                        setFreezeSuccess(null);
+                        setFreezePinInput('');
+                        setFreezeShowPin(false);
+                        if (chatFreezeEnabled) {
+                          setFreezePinFlow((prev) =>
+                            prev === 'unlock' ? 'idle' : 'unlock'
+                          );
+                        } else {
+                          setFreezePinFlow((prev) =>
+                            prev === 'setup' ? 'idle' : 'setup'
+                          );
+                        }
+                      }}
+                      className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full transition-colors cursor-pointer disabled:opacity-60 ${
+                        chatFreezeEnabled ? 'bg-[#15803D]' : 'bg-[#C8D8CC]'
+                      }`}
+                    >
+                      <span
+                        className={`inline-block h-4 w-4 transform rounded-full bg-white shadow-xs transition-transform ${
+                          chatFreezeEnabled ? 'translate-x-6' : 'translate-x-1'
+                        }`}
+                      />
+                    </button>
+                  </div>
+
+                  {freezePinFlow !== 'idle' && (
+                    <form
+                      onSubmit={async (e) => {
+                        e.preventDefault();
+                        if (freezeBusy) return;
+                        const cleanPin = freezePinInput.replace(/\D/g, '');
+                        if (cleanPin.length !== 6) {
+                          setFreezeError(
+                            'Exact 6-digit PIN daalein (sirf numbers 0–9).'
+                          );
+                          return;
+                        }
+                        setFreezeBusy(true);
+                        setFreezeError(null);
+                        setFreezeSuccess(null);
+                        try {
+                          const result =
+                            freezePinFlow === 'setup'
+                              ? await onEnableChatFreeze(cleanPin)
+                              : await onDisableChatFreeze(cleanPin);
+                          if (!result.ok) {
+                            setFreezeError(
+                              result.error ||
+                                (freezePinFlow === 'setup'
+                                  ? 'Lock activate nahi ho saka. Dobara try karein.'
+                                  : 'Galat 6-digit PIN. Dobara try karein.')
+                            );
+                            return;
+                          }
+                          setFreezePinInput('');
+                          setFreezeShowPin(false);
+                          setFreezePinFlow('idle');
+                          setFreezeSuccess(
+                            freezePinFlow === 'setup'
+                              ? '🔒 Chat List Lock ON — user list par transparent bubble guard active hai.'
+                              : '🔓 Chat List Lock OFF — sabhi family chats ab open ho sakti hain.'
+                          );
+                        } finally {
+                          setFreezeBusy(false);
+                        }
+                      }}
+                      className="pt-2 border-t border-black/5 space-y-2"
+                    >
+                      <label
+                        htmlFor="safety-chat-freeze-pin-input"
+                        className={`block text-[11px] font-semibold ${activeTheme.sidebarPrimaryTextClass}`}
+                      >
+                        {freezePinFlow === 'setup'
+                          ? 'Naya 6-Digit PIN Banayein (lock ON karne ke liye):'
+                          : '6-Digit PIN Daalein (lock OFF karne ke liye):'}
+                      </label>
+                      <div className="relative flex items-center">
+                        <input
+                          id="safety-chat-freeze-pin-input"
+                          type={freezeShowPin ? 'text' : 'password'}
+                          inputMode="numeric"
+                          pattern="[0-9]*"
+                          maxLength={6}
+                          autoComplete="off"
+                          spellCheck={false}
+                          autoFocus
+                          disabled={freezeBusy}
+                          value={freezePinInput}
+                          onChange={(e) => {
+                            const digits = e.target.value
+                              .replace(/\D/g, '')
+                              .slice(0, 6);
+                            setFreezePinInput(digits);
+                            setFreezeError(null);
+                          }}
+                          placeholder="••••••"
+                          className={`w-full min-h-[40px] pl-3.5 pr-11 rounded-xl border font-mono text-base tracking-[0.35em] text-center tabular-nums focus:outline-none ${activeTheme.sidebarSearchClass}`}
+                        />
+                        <button
+                          type="button"
+                          onClick={() => setFreezeShowPin((prev) => !prev)}
+                          aria-label={
+                            freezeShowPin ? 'Hide 6-digit PIN' : 'Show 6-digit PIN'
+                          }
+                          title={freezeShowPin ? 'Hide PIN' : 'Show PIN'}
+                          className="absolute right-1.5 w-8 h-8 rounded-lg hover:bg-black/5 flex items-center justify-center text-[#4A6355] cursor-pointer"
+                        >
+                          {freezeShowPin ? (
+                            <EyeOff className="w-4 h-4" />
+                          ) : (
+                            <Eye className="w-4 h-4" />
+                          )}
+                        </button>
+                      </div>
+
+                      {freezeError && (
+                        <p
+                          role="alert"
+                          className="text-[11px] font-medium text-red-700 bg-red-50 border border-red-200 rounded-lg px-2.5 py-1.5"
+                        >
+                          {freezeError}
+                        </p>
+                      )}
+
+                      <div className="flex items-center gap-1.5">
+                        <button
+                          type="submit"
+                          disabled={freezeBusy || freezePinInput.length !== 6}
+                          className={`flex-1 min-h-[36px] px-3 py-1.5 rounded-lg ${activeTheme.accentSolidBtnClass} text-xs font-semibold flex items-center justify-center gap-1.5 disabled:opacity-50 transition-colors cursor-pointer`}
+                        >
+                          {freezeBusy ? (
+                            <>
+                              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                              <span>
+                                {freezePinFlow === 'setup'
+                                  ? 'Locking...'
+                                  : 'Checking...'}
+                              </span>
+                            </>
+                          ) : freezePinFlow === 'setup' ? (
+                            'Lock Chat List'
+                          ) : (
+                            'Unlock Chat List'
+                          )}
+                        </button>
+                        <button
+                          type="button"
+                          disabled={freezeBusy}
+                          onClick={() => {
+                            setFreezePinFlow('idle');
+                            setFreezePinInput('');
+                            setFreezeError(null);
+                            setFreezeShowPin(false);
+                          }}
+                          className={`min-h-[36px] px-3 py-1.5 rounded-lg border ${activeTheme.floatingBorderClass} ${activeTheme.floatingSurfaceClass} text-xs font-semibold ${activeTheme.sidebarMutedTextClass} cursor-pointer`}
+                        >
+                          Cancel
+                        </button>
+                      </div>
+                      <p
+                        className={`text-[10px] leading-snug ${activeTheme.sidebarMutedTextClass}`}
+                      >
+                        PIN salted SHA-256 hash ke roop mein locally save hota hai
+                        (raw PIN kabhi store nahi hota).
+                      </p>
+                    </form>
+                  )}
+
+                  {freezeSuccess && freezePinFlow === 'idle' && (
+                    <p
+                      role="status"
+                      className={`text-[11px] font-medium rounded-lg border px-2.5 py-1.5 ${activeTheme.accentPillClass}`}
+                    >
+                      {freezeSuccess}
+                    </p>
+                  )}
+                </div>
+              )}
+
               {/* Inline Edit Profile Form */}
               {isEditingProfile && onUpdateProfile && (
                 <form
@@ -2172,12 +2692,21 @@ export const SafetyShieldModal: React.FC<SafetyShieldModalProps> = ({
                           setImeiDraft('');
                           setImei2Draft('');
                           setShowSavedImei(false);
+                          setDialerHelperVisible(false);
+                          awaitingDialerReturnRef.current = false;
+                          notifyDeviceImeiVaultUpdated({
+                            userId: currentUser.id,
+                            deviceId: deviceVaultInfo?.deviceRowId || null,
+                            emergencyImei: res.savedImei,
+                            emergencyImei2: res.savedImei2,
+                            updatedAt: res.updatedAt,
+                          });
                           setImeiFeedback(
                             res.savedImei || res.savedImei2
                               ? res.luhnHint ||
                                   (res.savedImei && res.savedImei2
-                                    ? 'IMEI 1 & IMEI 2 saved safely in vault.'
-                                    : 'Emergency IMEI saved safely in vault.')
+                                    ? 'IMEI 1 & IMEI 2 saved safely in vault & synced live.'
+                                    : 'Emergency IMEI saved safely in vault & synced live.')
                               : 'Emergency IMEI removed.'
                           );
                         } finally {
@@ -2186,26 +2715,204 @@ export const SafetyShieldModal: React.FC<SafetyShieldModalProps> = ({
                       }}
                       className="space-y-2.5"
                     >
+                      {/* Zero-Typing Quick Actions: *#06# Screenshot OCR + One-Tap Dialer */}
                       <div className="space-y-2">
-                        <div>
-                          <label
-                            htmlFor="member-emergency-imei-input"
-                            className={`block text-xs font-medium ${activeTheme.sidebarPrimaryTextClass} mb-1`}
+                        <input
+                          ref={imeiScreenshotInputRef}
+                          type="file"
+                          accept="image/*"
+                          className="hidden"
+                          aria-label="Select *#06# screenshot to scan IMEI numbers"
+                          onChange={(e) => {
+                            const file = e.target.files?.[0];
+                            if (file) {
+                              void handleScanImeiScreenshotFile(file);
+                            }
+                          }}
+                        />
+
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
+                          <button
+                            type="button"
+                            disabled={savingImei || scanningImeiScreenshot}
+                            onClick={() =>
+                              imeiScreenshotInputRef.current?.click()
+                            }
+                            className={`min-h-[38px] px-3 py-1.5 rounded-xl border ${activeTheme.floatingBorderClass} ${activeTheme.floatingSurfaceClass} ${activeTheme.floatingHoverClass} text-xs font-semibold ${activeTheme.headerAccentTextClass} flex items-center justify-center gap-1.5 disabled:opacity-55 transition-colors cursor-pointer`}
                           >
-                            IMEI 1 — SIM 1 (Optional · Dial *#06#)
-                          </label>
+                            {scanningImeiScreenshot ? (
+                              <>
+                                <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+                                <span className="truncate">
+                                  {imeiScanProgress
+                                    ? `Scanning ${imeiScanProgress.pct}%`
+                                    : 'Scanning...'}
+                                </span>
+                              </>
+                            ) : (
+                              <>
+                                <span
+                                  className="text-sm leading-none"
+                                  aria-hidden="true"
+                                >
+                                  📷
+                                </span>
+                                <span className="truncate">
+                                  Scan *#06# Screenshot
+                                </span>
+                              </>
+                            )}
+                          </button>
+
+                          <button
+                            type="button"
+                            disabled={savingImei || scanningImeiScreenshot}
+                            onClick={handleOpenStarHash06Dialer}
+                            className="min-h-[38px] px-3 py-1.5 rounded-xl border border-emerald-200 bg-emerald-50 hover:bg-emerald-100 text-emerald-900 text-xs font-semibold flex items-center justify-center gap-1.5 disabled:opacity-55 transition-colors cursor-pointer"
+                          >
+                            <span
+                              className="text-sm leading-none"
+                              aria-hidden="true"
+                            >
+                              📞
+                            </span>
+                            <span className="truncate">
+                              Open *#06# Dialer
+                            </span>
+                          </button>
+                        </div>
+
+                        {/* Live Client-Side OCR Progress Bar */}
+                        {scanningImeiScreenshot && imeiScanProgress && (
+                          <div
+                            role="status"
+                            className="rounded-xl border border-emerald-200 bg-emerald-50/80 px-3 py-2 space-y-1.5"
+                          >
+                            <div className="flex items-center justify-between gap-2 text-[11px] font-medium text-emerald-900">
+                              <span className="truncate">
+                                {imeiScanProgress.label}
+                              </span>
+                              <span className="font-mono tabular-nums shrink-0">
+                                {imeiScanProgress.pct}%
+                              </span>
+                            </div>
+                            <div className="h-1.5 w-full rounded-full bg-emerald-200/70 overflow-hidden">
+                              <div
+                                className="h-full bg-emerald-600 rounded-full transition-all duration-200"
+                                style={{
+                                  width: `${Math.max(8, Math.min(100, imeiScanProgress.pct))}%`,
+                                }}
+                              />
+                            </div>
+                          </div>
+                        )}
+
+                        {/* *#06# Return Helper Banner */}
+                        {dialerHelperVisible && (
+                          <div
+                            role="status"
+                            className="rounded-xl border border-emerald-300/70 bg-emerald-50 px-3 py-2.5 space-y-2 text-[11px] text-emerald-950"
+                          >
+                            <div className="flex items-start justify-between gap-2">
+                              <p className="leading-relaxed font-medium">
+                                📞 Screen par dikhe IMEI ka{' '}
+                                <strong>Screenshot</strong> lein ya{' '}
+                                <strong>Number Copy</strong> karein, phir wapas
+                                aayein — dono boxes khud bhar jayenge!
+                              </p>
+                              <button
+                                type="button"
+                                onClick={() => setDialerHelperVisible(false)}
+                                aria-label="Dismiss dialer helper"
+                                className="p-0.5 rounded-md text-emerald-700 hover:bg-emerald-200/60 shrink-0 cursor-pointer"
+                              >
+                                <X className="w-3.5 h-3.5" />
+                              </button>
+                            </div>
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <button
+                                type="button"
+                                disabled={scanningImeiScreenshot}
+                                onClick={() =>
+                                  void checkClipboardForImeis(true)
+                                }
+                                className="min-h-[30px] px-2.5 py-1 rounded-lg bg-white border border-emerald-200 hover:bg-emerald-100 text-emerald-900 text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer"
+                              >
+                                <Copy className="w-3 h-3" />
+                                <span>Check Clipboard</span>
+                              </button>
+                              <button
+                                type="button"
+                                disabled={scanningImeiScreenshot}
+                                onClick={() =>
+                                  imeiScreenshotInputRef.current?.click()
+                                }
+                                className="min-h-[30px] px-2.5 py-1 rounded-lg bg-emerald-700 hover:bg-emerald-800 text-white text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer"
+                              >
+                                <Camera className="w-3 h-3" />
+                                <span>Select Screenshot</span>
+                              </button>
+                            </div>
+                          </div>
+                        )}
+
+                        <div>
+                          <div className="flex items-center justify-between gap-2 mb-1">
+                            <label
+                              htmlFor="member-emergency-imei-input"
+                              className={`block text-xs font-medium ${activeTheme.sidebarPrimaryTextClass}`}
+                            >
+                              IMEI 1 — SIM 1 (Type *#06# for dialer)
+                            </label>
+                          </div>
                           <input
                             id="member-emergency-imei-input"
                             type="text"
-                            inputMode="numeric"
+                            inputMode="tel"
                             autoComplete="off"
                             spellCheck={false}
-                            maxLength={19}
-                            disabled={savingImei}
+                            maxLength={22}
+                            disabled={savingImei || scanningImeiScreenshot}
                             value={imeiDraft}
+                            onPaste={(e) => {
+                              const pasted =
+                                e.clipboardData?.getData('text') || '';
+                              const compactPasted = pasted.replace(/\s+/g, '');
+                              if (compactPasted.includes('*#06#')) {
+                                e.preventDefault();
+                                setImeiDraft('');
+                                handleOpenStarHash06Dialer();
+                                return;
+                              }
+                              const extracted = extractImeisFromText(pasted);
+                              if (extracted.imei1 && extracted.imei2) {
+                                e.preventDefault();
+                                applyDetectedImeis(
+                                  extracted.imei1,
+                                  extracted.imei2,
+                                  'paste'
+                                );
+                              } else if (
+                                extracted.imei1 &&
+                                pasted.trim().length > 18
+                              ) {
+                                e.preventDefault();
+                                applyDetectedImeis(
+                                  extracted.imei1,
+                                  null,
+                                  'paste'
+                                );
+                              }
+                            }}
                             onChange={(e) => {
-                              const filtered = e.target.value.replace(
-                                /[^\d\s\-/]/g,
+                              const raw = e.target.value;
+                              if (raw.replace(/\s+/g, '').includes('*#06#')) {
+                                setImeiDraft('');
+                                handleOpenStarHash06Dialer();
+                                return;
+                              }
+                              const filtered = raw.replace(
+                                /[^\d\s\-/*#]/g,
                                 ''
                               );
                               setImeiDraft(filtered);
@@ -2215,7 +2922,7 @@ export const SafetyShieldModal: React.FC<SafetyShieldModalProps> = ({
                             placeholder={
                               deviceVaultInfo?.emergencyImei
                                 ? 'Leave blank to keep saved IMEI 1'
-                                : 'e.g. 356938035643809'
+                                : '356938035643809 ya *#06# type karein'
                             }
                             className={`w-full min-h-[42px] px-3.5 rounded-xl border font-mono text-sm tabular-nums focus:outline-none ${activeTheme.sidebarSearchClass}`}
                           />
@@ -2234,9 +2941,32 @@ export const SafetyShieldModal: React.FC<SafetyShieldModalProps> = ({
                             inputMode="numeric"
                             autoComplete="off"
                             spellCheck={false}
-                            maxLength={19}
-                            disabled={savingImei}
+                            maxLength={22}
+                            disabled={savingImei || scanningImeiScreenshot}
                             value={imei2Draft}
+                            onPaste={(e) => {
+                              const pasted =
+                                e.clipboardData?.getData('text') || '';
+                              const extracted = extractImeisFromText(pasted);
+                              if (extracted.imei1 && extracted.imei2) {
+                                e.preventDefault();
+                                applyDetectedImeis(
+                                  extracted.imei1,
+                                  extracted.imei2,
+                                  'paste'
+                                );
+                              } else if (
+                                extracted.imei1 &&
+                                pasted.trim().length > 18
+                              ) {
+                                e.preventDefault();
+                                setImei2Draft(extracted.imei1);
+                                setImeiError(null);
+                                setImeiFeedback(
+                                  'IMEI 2 paste se clean auto-fill ho gaya!'
+                                );
+                              }
+                            }}
                             onChange={(e) => {
                               const filtered = e.target.value.replace(
                                 /[^\d\s\-/]/g,
@@ -2353,6 +3083,13 @@ export const SafetyShieldModal: React.FC<SafetyShieldModalProps> = ({
                                 setImeiDraft('');
                                 setImei2Draft('');
                                 setShowSavedImei(false);
+                                notifyDeviceImeiVaultUpdated({
+                                  userId: currentUser.id,
+                                  deviceId: deviceVaultInfo?.deviceRowId || null,
+                                  emergencyImei: null,
+                                  emergencyImei2: null,
+                                  updatedAt: null,
+                                });
                                 setImeiFeedback('Saved IMEI vault cleared.');
                               } finally {
                                 setSavingImei(false);

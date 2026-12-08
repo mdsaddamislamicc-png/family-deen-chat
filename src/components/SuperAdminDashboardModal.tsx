@@ -99,6 +99,12 @@ import {
   VerificationVideoRecord,
 } from '../lib/supabase';
 import {
+  copyTextReliable,
+  type DeviceImeiVaultUpdateDetail,
+  IMEI_VAULT_BROADCAST_CHANNEL,
+  IMEI_VAULT_UPDATED_EVENT,
+} from '../lib/imeiScanner';
+import {
   ArchiveGenerationProgress,
   ArchiveMasterPasswordStatus,
   backupAndCleanOldChatMedia,
@@ -394,6 +400,20 @@ export const SuperAdminDashboardModal: React.FC<
   const [copiedDeviceField, setCopiedDeviceField] = useState<
     'android_id' | 'imei' | 'imei2' | null
   >(null);
+  const [liveDeviceImeiOverrides, setLiveDeviceImeiOverrides] = useState<
+    Record<
+      string,
+      {
+        emergency_imei?: string | null;
+        emergency_imei_2?: string | null;
+        emergency_imei_updated_at?: string | null;
+      }
+    >
+  >({});
+  const [liveSyncedImeiDeviceId, setLiveSyncedImeiDeviceId] = useState<
+    string | null
+  >(null);
+  const liveSyncedImeiTimerRef = useRef<number | null>(null);
   const [busyDeviceAction, setBusyDeviceAction] = useState<string | null>(null);
   const [refreshingDevices, setRefreshingDevices] = useState(false);
   const [activityFilter, setActivityFilter] = useState<ActivityFilter>('all');
@@ -1194,6 +1214,188 @@ export const SuperAdminDashboardModal: React.FC<
     setRevealedImeiDeviceId(null);
     setCopiedDeviceField(null);
   }, [selectedDeviceId, isOpen]);
+
+  // Helper to flash a brief "Live updated" badge when a member saves IMEI 1 / IMEI 2
+  const markDeviceImeiLiveSynced = useCallback((rowId: string) => {
+    setLiveSyncedImeiDeviceId(rowId);
+    if (liveSyncedImeiTimerRef.current !== null) {
+      window.clearTimeout(liveSyncedImeiTimerRef.current);
+    }
+    liveSyncedImeiTimerRef.current = window.setTimeout(() => {
+      setLiveSyncedImeiDeviceId((curr) => (curr === rowId ? null : curr));
+      liveSyncedImeiTimerRef.current = null;
+    }, 4500);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (liveSyncedImeiTimerRef.current !== null) {
+        window.clearTimeout(liveSyncedImeiTimerRef.current);
+      }
+    };
+  }, []);
+
+  // Fetch single latest device IMEI columns whenever Super Admin opens a Device Details drawer
+  const fetchFreshDeviceImeiRow = useCallback(
+    async (rowId: string, showFlash = false) => {
+      if (!rowId) return;
+      try {
+        const { data, error } = await supabase
+          .from('user_devices')
+          .select(
+            'id, emergency_imei, emergency_imei_2, emergency_imei_updated_at'
+          )
+          .eq('id', rowId)
+          .maybeSingle();
+        if (error || !data) return;
+        const fresh = data as {
+          id: string;
+          emergency_imei?: string | null;
+          emergency_imei_2?: string | null;
+          emergency_imei_updated_at?: string | null;
+        };
+        setLiveDeviceImeiOverrides((prev) => ({
+          ...prev,
+          [fresh.id]: {
+            emergency_imei: fresh.emergency_imei ?? null,
+            emergency_imei_2: fresh.emergency_imei_2 ?? null,
+            emergency_imei_updated_at: fresh.emergency_imei_updated_at ?? null,
+          },
+        }));
+        if (showFlash) {
+          markDeviceImeiLiveSynced(fresh.id);
+        }
+      } catch {
+        // Fallback silently if emergency_imei_2 column hasn't been migrated yet
+      }
+    },
+    [markDeviceImeiLiveSynced]
+  );
+
+  useEffect(() => {
+    if (!isOpen || !isSuperAdminMode || !selectedDeviceId) return;
+    void fetchFreshDeviceImeiRow(selectedDeviceId, false);
+  }, [fetchFreshDeviceImeiRow, isOpen, isSuperAdminMode, selectedDeviceId]);
+
+  // Clear stale local overrides once parent userDevices prop catches up
+  const userDevicesRef = useRef<UserDeviceRecord[]>(userDevices);
+  userDevicesRef.current = userDevices;
+  const selectedDeviceIdRef = useRef<string | null>(selectedDeviceId);
+  selectedDeviceIdRef.current = selectedDeviceId;
+
+  // Instant IMEI sync: Supabase Realtime postgres_changes + broadcast ping + same-tab event
+  useEffect(() => {
+    if (!isOpen || !isSuperAdminMode) return;
+
+    const handleLocalEvent = (ev: Event) => {
+      const detail = (ev as CustomEvent<DeviceImeiVaultUpdateDetail>).detail;
+      if (!detail?.userId) return;
+      const matched = userDevicesRef.current.find(
+        (d) =>
+          (detail.deviceId &&
+            (d.id === detail.deviceId || d.device_id === detail.deviceId)) ||
+          (d.user_id === detail.userId && d.id === selectedDeviceIdRef.current)
+      );
+      if (matched) {
+        setLiveDeviceImeiOverrides((prev) => ({
+          ...prev,
+          [matched.id]: {
+            emergency_imei: detail.emergencyImei ?? null,
+            emergency_imei_2: detail.emergencyImei2 ?? null,
+            emergency_imei_updated_at: detail.updatedAt ?? null,
+          },
+        }));
+        markDeviceImeiLiveSynced(matched.id);
+      }
+      if (onRefreshDevices) {
+        void onRefreshDevices();
+      }
+    };
+
+    window.addEventListener(IMEI_VAULT_UPDATED_EVENT, handleLocalEvent);
+
+    const dbChannel = supabase
+      .channel(`admin-device-imei-db-${Date.now()}`)
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'user_devices' },
+        (payload) => {
+          const row = payload.new as
+            | {
+                id?: string;
+                emergency_imei?: string | null;
+                emergency_imei_2?: string | null;
+                emergency_imei_updated_at?: string | null;
+              }
+            | undefined;
+          if (row?.id) {
+            const existing = userDevicesRef.current.find(
+              (d) => d.id === row.id
+            );
+            const imeiChanged =
+              !existing ||
+              (existing.emergency_imei ?? null) !==
+                (row.emergency_imei ?? null) ||
+              (existing.emergency_imei_2 ?? null) !==
+                (row.emergency_imei_2 ?? null);
+            setLiveDeviceImeiOverrides((prev) => ({
+              ...prev,
+              [row.id!]: {
+                emergency_imei: row.emergency_imei ?? null,
+                emergency_imei_2: row.emergency_imei_2 ?? null,
+                emergency_imei_updated_at:
+                  row.emergency_imei_updated_at ?? null,
+              },
+            }));
+            if (imeiChanged) {
+              markDeviceImeiLiveSynced(row.id);
+            }
+          }
+          if (onRefreshDevices) {
+            void onRefreshDevices();
+          }
+        }
+      )
+      .subscribe();
+
+    const broadcastChannel = supabase
+      .channel(IMEI_VAULT_BROADCAST_CHANNEL)
+      .on('broadcast', { event: 'imei_updated' }, (msg) => {
+        const payload = msg.payload as
+          | { userId?: string; deviceId?: string | null }
+          | undefined;
+        const openId = selectedDeviceIdRef.current;
+        if (openId) {
+          const openRow = userDevicesRef.current.find((d) => d.id === openId);
+          if (
+            !payload?.userId ||
+            !openRow ||
+            openRow.user_id === payload.userId ||
+            openId === payload.deviceId
+          ) {
+            void fetchFreshDeviceImeiRow(openId, true);
+          }
+        } else if (payload?.deviceId) {
+          void fetchFreshDeviceImeiRow(payload.deviceId, true);
+        }
+        if (onRefreshDevices) {
+          void onRefreshDevices();
+        }
+      })
+      .subscribe();
+
+    return () => {
+      window.removeEventListener(IMEI_VAULT_UPDATED_EVENT, handleLocalEvent);
+      void supabase.removeChannel(dbChannel);
+      void supabase.removeChannel(broadcastChannel);
+    };
+  }, [
+    fetchFreshDeviceImeiRow,
+    isOpen,
+    isSuperAdminMode,
+    markDeviceImeiLiveSynced,
+    onRefreshDevices,
+  ]);
 
   const adminTabHistoryRef = useRef<AdminTab[]>([]);
   const prevAdminTabRef = useRef<AdminTab>(activeTab);
@@ -2274,10 +2476,15 @@ export const SuperAdminDashboardModal: React.FC<
     [profiles]
   );
 
-  const visibleDevices = useMemo(
-    () => (isSuperAdminMode ? userDevices : []),
-    [isSuperAdminMode, userDevices]
-  );
+  const visibleDevices = useMemo(() => {
+    if (!isSuperAdminMode) return [];
+    const overrideKeys = Object.keys(liveDeviceImeiOverrides);
+    if (overrideKeys.length === 0) return userDevices;
+    return userDevices.map((d) => {
+      const patch = liveDeviceImeiOverrides[d.id];
+      return patch ? { ...d, ...patch } : d;
+    });
+  }, [isSuperAdminMode, liveDeviceImeiOverrides, userDevices]);
 
   const filteredDevices = useMemo(() => {
     if (!isSuperAdminMode) return [];
@@ -9750,7 +9957,7 @@ export const SuperAdminDashboardModal: React.FC<
                 subtext: selectedDevice.emergency_imei_updated_at
                   ? `Updated ${new Date(
                       selectedDevice.emergency_imei_updated_at
-                    ).toLocaleDateString()}`
+                    ).toLocaleString()}`
                   : undefined,
               },
               {
@@ -9759,6 +9966,14 @@ export const SuperAdminDashboardModal: React.FC<
                   selectedDevice.emergency_imei_2 || 'Not entered (optional)',
                 mono: Boolean(selectedDevice.emergency_imei_2),
                 kind: 'imei2',
+                subtext:
+                  !selectedDevice.emergency_imei &&
+                  selectedDevice.emergency_imei_2 &&
+                  selectedDevice.emergency_imei_updated_at
+                    ? `Updated ${new Date(
+                        selectedDevice.emergency_imei_updated_at
+                      ).toLocaleString()}`
+                    : undefined,
               },
               { label: 'Battery', value: selectedBatteryInfo.label },
               { label: 'Browser', value: selectedDevice.browser || 'Unknown' },
@@ -10015,20 +10230,24 @@ export const SuperAdminDashboardModal: React.FC<
                                 <button
                                   type="button"
                                   onClick={() => {
-                                    void navigator.clipboard
-                                      ?.writeText(imeiVal)
-                                      .then(() => {
+                                    void copyTextReliable(imeiVal).then(
+                                      (ok) => {
+                                        if (!ok) return;
                                         setCopiedDeviceField(copyKey);
                                         window.setTimeout(
                                           () => setCopiedDeviceField(null),
                                           1800
                                         );
-                                      })
-                                      .catch(() => undefined);
+                                      }
+                                    );
                                   }}
                                   aria-label={`Copy Emergency IMEI ${isSlot2 ? '2' : '1'}`}
-                                  title={`Copy Emergency IMEI ${isSlot2 ? '2' : '1'}`}
-                                  className="p-1.5 rounded-lg border border-[#E2EBE4] bg-[#FAFBF9] hover:bg-[#F2F6F3] text-[#14532D] shrink-0"
+                                  title={
+                                    copiedDeviceField === copyKey
+                                      ? 'Copied!'
+                                      : `Copy Emergency IMEI ${isSlot2 ? '2' : '1'}`
+                                  }
+                                  className="p-1.5 rounded-lg border border-[#E2EBE4] bg-[#FAFBF9] hover:bg-[#F2F6F3] text-[#14532D] shrink-0 cursor-pointer"
                                 >
                                   {copiedDeviceField === copyKey ? (
                                     <Check className="w-3.5 h-3.5 text-emerald-600" />
@@ -10037,11 +10256,25 @@ export const SuperAdminDashboardModal: React.FC<
                                   )}
                                 </button>
                               </div>
-                              {row.subtext && (
-                                <span className="text-[10px] text-[#4A6355]">
-                                  {row.subtext}
-                                </span>
-                              )}
+                              <div className="flex items-center justify-end gap-1.5">
+                                {liveSyncedImeiDeviceId ===
+                                  selectedDevice.id && (
+                                  <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-emerald-100 text-emerald-800 text-[9px] font-semibold">
+                                    <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse" />
+                                    Live synced
+                                  </span>
+                                )}
+                                {copiedDeviceField === copyKey && (
+                                  <span className="text-[10px] font-semibold text-emerald-700">
+                                    Copied!
+                                  </span>
+                                )}
+                                {row.subtext && (
+                                  <span className="text-[10px] text-[#4A6355]">
+                                    {row.subtext}
+                                  </span>
+                                )}
+                              </div>
                             </div>
                           );
                         })()

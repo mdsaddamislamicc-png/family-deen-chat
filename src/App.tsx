@@ -388,6 +388,13 @@ import {
   HadithReaderModal,
 } from './components/HadithReaderModal';
 import { QasasUlAmbiyaModal } from './components/QasasUlAmbiyaModal';
+import {
+  enableChatFreezeWithPin,
+  loadChatFreezeRecord,
+  playGentleBubbleMarimbaSound,
+  readChatFreezeEnabledSync,
+  verifyAndDisableChatFreeze,
+} from './lib/chatFreeze';
 import { AppGuideModal } from './components/AppGuideModal';
 import { AppUpdateBanner } from './components/AppUpdateBanner';
 import { AndroidCallPermissionBanner } from './components/AndroidCallPermissionBanner';
@@ -434,6 +441,460 @@ interface VideoTarget {
 }
 
 const NAV_UID_KEY = 'fdc_active_uid';
+
+interface BubbleGuardParticle {
+  kind: 'bubble' | 'star' | 'ring';
+  x: number;
+  y: number;
+  vx: number;
+  vy: number;
+  size: number;
+  maxSize: number;
+  rotation: number;
+  vr: number;
+  color: string;
+  glow: string;
+  bornAt: number;
+  lifeMs: number;
+  points: number;
+}
+
+const BUBBLE_GUARD_PALETTE: readonly { color: string; glow: string }[] = [
+  { color: '#38BDF8', glow: 'rgba(56, 189, 248, 0.72)' }, // sky
+  { color: '#34D399', glow: 'rgba(52, 211, 153, 0.72)' }, // emerald
+  { color: '#F472B6', glow: 'rgba(244, 114, 182, 0.74)' }, // pink
+  { color: '#FBBF24', glow: 'rgba(251, 191, 36, 0.76)' }, // gold
+  { color: '#A78BFA', glow: 'rgba(167, 139, 250, 0.74)' }, // violet
+  { color: '#2DD4BF', glow: 'rgba(45, 212, 191, 0.72)' }, // teal
+  { color: '#FB7185', glow: 'rgba(251, 113, 133, 0.74)' }, // coral
+  { color: '#60A5FA', glow: 'rgba(96, 165, 250, 0.72)' }, // azure
+];
+
+function drawBubbleGuardStar(
+  ctx: CanvasRenderingContext2D,
+  cx: number,
+  cy: number,
+  spikes: number,
+  outerR: number,
+  innerR: number,
+  rotation: number
+): void {
+  let rot = rotation - Math.PI / 2;
+  const step = Math.PI / spikes;
+  ctx.beginPath();
+  for (let i = 0; i < spikes; i += 1) {
+    ctx.lineTo(cx + Math.cos(rot) * outerR, cy + Math.sin(rot) * outerR);
+    rot += step;
+    ctx.lineTo(cx + Math.cos(rot) * innerR, cy + Math.sin(rot) * innerR);
+    rot += step;
+  }
+  ctx.closePath();
+}
+
+/**
+ * 100% transparent pointer-capturing overlay scoped strictly to the Home User List area.
+ * Keeps the underlying family chat list completely visible without darkening, intercepts
+ * every tap/drag silently (zero PIN popup), and spawns MX-Player style glowing bubbles,
+ * rotating stars, expanding ripple rings, and gentle bubble/marimba audio fading out in ~1.2s.
+ */
+const TransparentBubbleGuardOverlay: React.FC = React.memo(() => {
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const particlesRef = useRef<BubbleGuardParticle[]>([]);
+  const rafIdRef = useRef<number | null>(null);
+  const lastFrameRef = useRef<number>(0);
+  const activePointersRef = useRef<Map<number, { x: number; y: number }>>(
+    new Map()
+  );
+
+  const startLoop = useCallback(() => {
+    if (rafIdRef.current !== null) return;
+    lastFrameRef.current = performance.now();
+
+    const step = (now: number) => {
+      const canvas = canvasRef.current;
+      if (!canvas) {
+        rafIdRef.current = null;
+        return;
+      }
+      const ctx = canvas.getContext('2d');
+      if (!ctx) {
+        rafIdRef.current = null;
+        return;
+      }
+
+      const dpr = Math.min(window.devicePixelRatio || 1, 2);
+      const cssW = canvas.width / dpr;
+      const cssH = canvas.height / dpr;
+      const dt = Math.min(0.05, Math.max(0.001, (now - lastFrameRef.current) / 1000));
+      lastFrameRef.current = now;
+
+      ctx.save();
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      ctx.clearRect(0, 0, cssW, cssH);
+
+      const list = particlesRef.current;
+      const survivors: BubbleGuardParticle[] = [];
+
+      for (let i = 0; i < list.length; i += 1) {
+        const p = list[i];
+        const age = now - p.bornAt;
+        if (age >= p.lifeMs) continue;
+        const progress = age / p.lifeMs;
+        // Smooth cubic ease-out fade over ~1.2s
+        const alpha = Math.max(0, Math.pow(1 - progress, 1.55));
+
+        if (p.kind === 'ring') {
+          const ease = 1 - Math.pow(1 - progress, 3);
+          const radius = p.size + (p.maxSize - p.size) * ease;
+          ctx.save();
+          ctx.globalAlpha = alpha * 0.85;
+          ctx.strokeStyle = p.color;
+          ctx.shadowColor = p.glow;
+          ctx.shadowBlur = 12;
+          ctx.lineWidth = Math.max(1, 3.2 * (1 - progress * 0.65));
+          ctx.beginPath();
+          ctx.arc(p.x, p.y, radius, 0, Math.PI * 2);
+          ctx.stroke();
+          ctx.restore();
+        } else if (p.kind === 'bubble') {
+          p.x += p.vx * dt;
+          p.y += p.vy * dt;
+          p.vx *= 0.975;
+          p.vy = p.vy * 0.975 - 18 * dt; // gentle buoyant upward float
+          const popScale =
+            progress < 0.14
+              ? 0.5 + (progress / 0.14) * 0.62
+              : 1.12 - progress * 0.14;
+          const r = Math.max(2, p.size * popScale);
+
+          ctx.save();
+          ctx.globalAlpha = alpha * 0.9;
+          ctx.shadowColor = p.glow;
+          ctx.shadowBlur = 14;
+
+          const grad = ctx.createRadialGradient(
+            p.x - r * 0.32,
+            p.y - r * 0.32,
+            r * 0.08,
+            p.x,
+            p.y,
+            r
+          );
+          grad.addColorStop(0, 'rgba(255, 255, 255, 0.85)');
+          grad.addColorStop(0.45, `${p.color}55`);
+          grad.addColorStop(1, `${p.color}CC`);
+          ctx.fillStyle = grad;
+          ctx.beginPath();
+          ctx.arc(p.x, p.y, r, 0, Math.PI * 2);
+          ctx.fill();
+
+          ctx.lineWidth = 1.6;
+          ctx.strokeStyle = p.color;
+          ctx.stroke();
+
+          // Glossy soap-bubble specular highlight
+          ctx.shadowBlur = 0;
+          ctx.globalAlpha = alpha * 0.95;
+          ctx.fillStyle = 'rgba(255, 255, 255, 0.92)';
+          ctx.beginPath();
+          ctx.arc(
+            p.x - r * 0.34,
+            p.y - r * 0.34,
+            Math.max(1.4, r * 0.22),
+            0,
+            Math.PI * 2
+          );
+          ctx.fill();
+          ctx.restore();
+        } else {
+          // Twinkling rotating star
+          p.x += p.vx * dt;
+          p.y += p.vy * dt;
+          p.vx *= 0.96;
+          p.vy = p.vy * 0.96 - 10 * dt;
+          p.rotation += p.vr * dt;
+          const twinkle =
+            (progress < 0.16 ? progress / 0.16 : 1) *
+            (0.88 + 0.12 * Math.sin(age * 0.025));
+          const outerR = Math.max(2, p.size * twinkle);
+          const innerR = outerR * (p.points === 4 ? 0.38 : 0.48);
+
+          ctx.save();
+          ctx.globalAlpha = alpha;
+          ctx.shadowColor = p.glow;
+          ctx.shadowBlur = 12;
+          ctx.fillStyle = p.color;
+          drawBubbleGuardStar(
+            ctx,
+            p.x,
+            p.y,
+            p.points,
+            outerR,
+            innerR,
+            p.rotation
+          );
+          ctx.fill();
+          ctx.fillStyle = 'rgba(255, 255, 255, 0.72)';
+          drawBubbleGuardStar(
+            ctx,
+            p.x,
+            p.y,
+            p.points,
+            outerR * 0.45,
+            innerR * 0.45,
+            p.rotation
+          );
+          ctx.fill();
+          ctx.restore();
+        }
+
+        survivors.push(p);
+      }
+
+      particlesRef.current = survivors;
+      ctx.restore();
+
+      if (survivors.length > 0) {
+        rafIdRef.current = window.requestAnimationFrame(step);
+      } else {
+        rafIdRef.current = null;
+      }
+    };
+
+    rafIdRef.current = window.requestAnimationFrame(step);
+  }, []);
+
+  const spawnAt = useCallback(
+    (x: number, y: number, mode: 'tap' | 'drag') => {
+      const now = performance.now();
+      const list = particlesRef.current;
+      const pick = () =>
+        BUBBLE_GUARD_PALETTE[
+          Math.floor(Math.random() * BUBBLE_GUARD_PALETTE.length)
+        ];
+
+      if (mode === 'tap') {
+        const ringTheme = pick();
+        list.push({
+          kind: 'ring',
+          x,
+          y,
+          vx: 0,
+          vy: 0,
+          size: 8,
+          maxSize: 52 + Math.random() * 24,
+          rotation: 0,
+          vr: 0,
+          color: ringTheme.color,
+          glow: ringTheme.glow,
+          bornAt: now,
+          lifeMs: 1120,
+          points: 0,
+        });
+
+        const bubbleCount = 5;
+        for (let i = 0; i < bubbleCount; i += 1) {
+          const angle = (Math.PI * 2 * i) / bubbleCount + (Math.random() - 0.5) * 0.6;
+          const speed = 26 + Math.random() * 68;
+          const theme = pick();
+          list.push({
+            kind: 'bubble',
+            x: x + (Math.random() - 0.5) * 8,
+            y: y + (Math.random() - 0.5) * 8,
+            vx: Math.cos(angle) * speed,
+            vy: Math.sin(angle) * speed - 22,
+            size: 10 + Math.random() * 14,
+            maxSize: 0,
+            rotation: 0,
+            vr: 0,
+            color: theme.color,
+            glow: theme.glow,
+            bornAt: now,
+            lifeMs: 1050 + Math.random() * 220,
+            points: 0,
+          });
+        }
+
+        const starCount = 4;
+        for (let i = 0; i < starCount; i += 1) {
+          const angle = Math.random() * Math.PI * 2;
+          const speed = 38 + Math.random() * 82;
+          const theme = pick();
+          list.push({
+            kind: 'star',
+            x,
+            y,
+            vx: Math.cos(angle) * speed,
+            vy: Math.sin(angle) * speed - 18,
+            size: 7 + Math.random() * 7,
+            maxSize: 0,
+            rotation: Math.random() * Math.PI * 2,
+            vr: (Math.random() - 0.5) * 5.2,
+            color: theme.color,
+            glow: theme.glow,
+            bornAt: now,
+            lifeMs: 980 + Math.random() * 240,
+            points: i % 2 === 0 ? 5 : 4,
+          });
+        }
+      } else {
+        // Silky trail on finger drag
+        const bTheme = pick();
+        list.push({
+          kind: 'bubble',
+          x: x + (Math.random() - 0.5) * 10,
+          y: y + (Math.random() - 0.5) * 10,
+          vx: (Math.random() - 0.5) * 42,
+          vy: -16 - Math.random() * 38,
+          size: 7 + Math.random() * 12,
+          maxSize: 0,
+          rotation: 0,
+          vr: 0,
+          color: bTheme.color,
+          glow: bTheme.glow,
+          bornAt: now,
+          lifeMs: 1020 + Math.random() * 220,
+          points: 0,
+        });
+
+        if (Math.random() < 0.72) {
+          const sTheme = pick();
+          list.push({
+            kind: 'star',
+            x: x + (Math.random() - 0.5) * 14,
+            y: y + (Math.random() - 0.5) * 14,
+            vx: (Math.random() - 0.5) * 56,
+            vy: (Math.random() - 0.5) * 44 - 14,
+            size: 5 + Math.random() * 6,
+            maxSize: 0,
+            rotation: Math.random() * Math.PI * 2,
+            vr: (Math.random() - 0.5) * 6,
+            color: sTheme.color,
+            glow: sTheme.glow,
+            bornAt: now,
+            lifeMs: 950 + Math.random() * 250,
+            points: Math.random() < 0.5 ? 4 : 5,
+          });
+        }
+
+        if (Math.random() < 0.28) {
+          const rTheme = pick();
+          list.push({
+            kind: 'ring',
+            x,
+            y,
+            vx: 0,
+            vy: 0,
+            size: 5,
+            maxSize: 34 + Math.random() * 14,
+            rotation: 0,
+            vr: 0,
+            color: rTheme.color,
+            glow: rTheme.glow,
+            bornAt: now,
+            lifeMs: 980,
+            points: 0,
+          });
+        }
+      }
+
+      // Soft cap so rapid multi-finger dragging stays 60fps on budget Android devices
+      if (list.length > 180) {
+        list.splice(0, list.length - 180);
+      }
+      playGentleBubbleMarimbaSound(mode);
+      startLoop();
+    },
+    [startLoop]
+  );
+
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const syncSize = () => {
+      const parent = canvas.parentElement;
+      if (!parent) return;
+      const rect = parent.getBoundingClientRect();
+      const dpr = Math.min(window.devicePixelRatio || 1, 2);
+      const nextW = Math.max(1, Math.round(rect.width * dpr));
+      const nextH = Math.max(1, Math.round(rect.height * dpr));
+      if (canvas.width !== nextW || canvas.height !== nextH) {
+        canvas.width = nextW;
+        canvas.height = nextH;
+      }
+    };
+    syncSize();
+    const ro =
+      typeof ResizeObserver !== 'undefined'
+        ? new ResizeObserver(syncSize)
+        : null;
+    if (ro && canvas.parentElement) {
+      ro.observe(canvas.parentElement);
+    }
+    window.addEventListener('resize', syncSize);
+    return () => {
+      if (ro) ro.disconnect();
+      window.removeEventListener('resize', syncSize);
+      if (rafIdRef.current !== null) {
+        window.cancelAnimationFrame(rafIdRef.current);
+        rafIdRef.current = null;
+      }
+    };
+  }, []);
+
+  const toLocalCoords = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    const rect = e.currentTarget.getBoundingClientRect();
+    return { x: e.clientX - rect.left, y: e.clientY - rect.top };
+  };
+
+  return (
+    <canvas
+      ref={canvasRef}
+      aria-hidden="true"
+      onPointerDown={(e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        try {
+          e.currentTarget.setPointerCapture(e.pointerId);
+        } catch {
+          // ignore pointer capture error on older webviews
+        }
+        const pt = toLocalCoords(e);
+        activePointersRef.current.set(e.pointerId, pt);
+        spawnAt(pt.x, pt.y, 'tap');
+      }}
+      onPointerMove={(e) => {
+        const prev = activePointersRef.current.get(e.pointerId);
+        if (!prev) return;
+        e.preventDefault();
+        e.stopPropagation();
+        const pt = toLocalCoords(e);
+        const dx = pt.x - prev.x;
+        const dy = pt.y - prev.y;
+        if (dx * dx + dy * dy >= 18 * 18) {
+          activePointersRef.current.set(e.pointerId, pt);
+          spawnAt(pt.x, pt.y, 'drag');
+        }
+      }}
+      onPointerUp={(e) => {
+        e.stopPropagation();
+        activePointersRef.current.delete(e.pointerId);
+      }}
+      onPointerCancel={(e) => {
+        activePointersRef.current.delete(e.pointerId);
+      }}
+      onClick={(e) => {
+        e.preventDefault();
+        e.stopPropagation();
+      }}
+      onContextMenu={(e) => {
+        e.preventDefault();
+        e.stopPropagation();
+      }}
+      className="absolute inset-0 z-20 w-full h-full bg-transparent touch-none select-none cursor-pointer"
+    />
+  );
+});
 
 function syncNativeWatcherFromAuthSession(
   session:
@@ -1192,6 +1653,11 @@ export default function App() {
   const [emergencyKillSwitchActive, setEmergencyKillSwitchActive] =
     useState<boolean>(() => readCachedEmergencyKillSwitch());
   const [newRequestModalOpen, setNewRequestModalOpen] = useState(false);
+  const [chatFreezeEnabled, setChatFreezeEnabled] = useState<boolean>(() =>
+    readChatFreezeEnabledSync(initialBootstrap.uid)
+  );
+  const chatFreezeEnabledRef = useRef<boolean>(chatFreezeEnabled);
+  chatFreezeEnabledRef.current = chatFreezeEnabled;
   const [aiAssistantModalOpen, setAiAssistantModalOpen] = useState(false);
   const [videoModalTarget, setVideoModalTarget] = useState<VideoTarget | null>(
     null
@@ -3494,7 +3960,9 @@ export default function App() {
                         } catch {
                           // ignore
                         }
-                        setActiveChatPeerId(incoming.sender_id);
+                        if (!chatFreezeEnabledRef.current) {
+                          setActiveChatPeerId(incoming.sender_id);
+                        }
                       };
                     } catch {
                       // ignore restricted Notification API error
@@ -6079,7 +6547,7 @@ export default function App() {
 
       void dismissCallNotificationInSw(params.callId);
 
-      if (params.senderId) {
+      if (params.senderId && !chatFreezeEnabledRef.current) {
         setActiveTab('chats');
         setActiveChatPeerId(params.senderId);
       }
@@ -6418,7 +6886,9 @@ export default function App() {
             chatPeerId: resolvedPeerId,
             tab: resolvedTab,
           };
-          if (resolvedTab === 'requests') {
+          if (chatFreezeEnabledRef.current) {
+            pendingNavTargetRef.current = null;
+          } else if (resolvedTab === 'requests') {
             setActiveTab('requests');
             setActiveChatPeerId(null);
             pendingNavTargetRef.current = null;
@@ -6647,7 +7117,9 @@ export default function App() {
             return;
           }
 
-          if (data.tab === 'requests' || eventType === 'chat_request') {
+          if (chatFreezeEnabledRef.current) {
+            // Silent anti-tamper guard: keep chat list locked on message/request push tap
+          } else if (data.tab === 'requests' || eventType === 'chat_request') {
             setActiveTab('requests');
             setActiveChatPeerId(null);
           } else if (senderId) {
@@ -6789,6 +7261,10 @@ export default function App() {
     if (!currentUser || !isVerifiedForPresence) return;
     const pending = pendingNavTargetRef.current;
     if (!pending) return;
+    if (chatFreezeEnabledRef.current) {
+      pendingNavTargetRef.current = null;
+      return;
+    }
 
     if (pending.tab === 'requests') {
       setActiveTab('requests');
@@ -6806,6 +7282,31 @@ export default function App() {
       pendingNavTargetRef.current = null;
     }
   }, [currentUser, isVerifiedForPresence, acceptedChats]);
+
+  // Hydrate user-scoped Family Chat List Lock (localStorage + IndexedDB dual persistence)
+  useEffect(() => {
+    const uid = currentUser?.id;
+    if (!uid) {
+      setChatFreezeEnabled(false);
+      return;
+    }
+    let cancelled = false;
+    setChatFreezeEnabled(readChatFreezeEnabledSync(uid));
+    void loadChatFreezeRecord(uid).then((rec) => {
+      if (cancelled || !rec) return;
+      setChatFreezeEnabled(Boolean(rec.enabled));
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [currentUser?.id]);
+
+  // Whenever Family Chat List Lock turns ON, return silently to the Home user list
+  useEffect(() => {
+    if (!chatFreezeEnabled) return;
+    setActiveChatPeerId(null);
+    setNewRequestModalOpen(false);
+  }, [chatFreezeEnabled]);
 
   // Native Android IncomingCallActivity / CallStyle notification handoff (cold start + warm resume)
   useEffect(() => {
@@ -16745,7 +17246,11 @@ export default function App() {
                   <input
                     type="text"
                     value={searchQuery}
-                    onChange={(e) => setSearchQuery(e.target.value)}
+                    disabled={chatFreezeEnabled}
+                    onChange={(e) => {
+                      if (chatFreezeEnabled) return;
+                      setSearchQuery(e.target.value);
+                    }}
                     placeholder="Search family chats..."
                     className={`w-full min-h-[44px] pl-10 pr-3.5 rounded-xl border text-sm focus:outline-none transition-colors ${activeTheme.sidebarSearchClass}`}
                   />
@@ -16753,7 +17258,8 @@ export default function App() {
               )}
             </div>
 
-            {/* List Body */}
+            {/* List Body Wrapper (Scoped 100% Transparent Bubble Guard Overlay mounts ONLY here when locked) */}
+            <div className="relative flex-1 min-h-0 flex flex-col">
             <div className="flex-1 overflow-y-auto p-3 sm:p-4 pb-20 lg:pb-4 space-y-3">
 
               {/* Outgoing requests needing on-demand 5s live camera verification */}
@@ -16907,7 +17413,11 @@ export default function App() {
                         <div className="grid grid-cols-3 gap-1.5">
                           <button
                             type="button"
-                            onClick={() => void handleAcceptRequest(topReq)}
+                            tabIndex={chatFreezeEnabled ? -1 : undefined}
+                            onClick={() => {
+                              if (chatFreezeEnabled) return;
+                              void handleAcceptRequest(topReq);
+                            }}
                             className="min-h-[38px] px-2 py-1.5 rounded-xl bg-[#15803D] hover:bg-[#14532D] text-white text-[11px] font-semibold flex items-center justify-center gap-1"
                           >
                             <Check className="w-3.5 h-3.5 shrink-0" />
@@ -16915,10 +17425,12 @@ export default function App() {
                           </button>
                           <button
                             type="button"
+                            tabIndex={chatFreezeEnabled ? -1 : undefined}
                             disabled={isReqVideoRequested && !reqVideoValid}
-                            onClick={() =>
-                              void handleRequestVerifyVideo(topReq)
-                            }
+                            onClick={() => {
+                              if (chatFreezeEnabled) return;
+                              void handleRequestVerifyVideo(topReq);
+                            }}
                             className="min-h-[38px] px-2 py-1.5 rounded-xl border border-[#15803D]/35 bg-white hover:bg-[#E5EFE7] text-[#14532D] text-[11px] font-semibold flex items-center justify-center gap-1 disabled:opacity-70"
                           >
                             <Video className="w-3.5 h-3.5 text-[#15803D] shrink-0" />
@@ -16930,8 +17442,12 @@ export default function App() {
                           </button>
                           <button
                             type="button"
+                            tabIndex={chatFreezeEnabled ? -1 : undefined}
                             disabled={isSenderAdmin}
-                            onClick={() => void handleRejectRequest(topReq)}
+                            onClick={() => {
+                              if (chatFreezeEnabled) return;
+                              void handleRejectRequest(topReq);
+                            }}
                             className="min-h-[38px] px-2 py-1.5 rounded-xl bg-red-600 hover:bg-red-700 text-white text-[11px] font-semibold flex items-center justify-center gap-1 disabled:opacity-45"
                           >
                             <X className="w-3.5 h-3.5 shrink-0" />
@@ -16962,7 +17478,11 @@ export default function App() {
                     </p>
                     <button
                       type="button"
-                      onClick={() => setNewRequestModalOpen(true)}
+                      tabIndex={chatFreezeEnabled ? -1 : undefined}
+                      onClick={() => {
+                        if (chatFreezeEnabled) return;
+                        setNewRequestModalOpen(true);
+                      }}
                       className={`min-h-[44px] px-5 py-2.5 rounded-xl ${activeTheme.accentSolidBtnClass} text-xs font-semibold inline-flex items-center gap-2`}
                     >
                       <UserPlus className="w-4 h-4" />
@@ -17032,7 +17552,12 @@ export default function App() {
                         <button
                           key={peer.id}
                           type="button"
-                          onClick={() => setActiveChatPeerId(peer.id)}
+                          tabIndex={chatFreezeEnabled ? -1 : undefined}
+                          aria-disabled={chatFreezeEnabled || undefined}
+                          onClick={() => {
+                            if (chatFreezeEnabled) return;
+                            setActiveChatPeerId(peer.id);
+                          }}
                           className={`w-full min-h-[64px] px-3 py-3 rounded-2xl flex items-center gap-3 text-left transition-colors ${
                             isActive
                               ? activeTheme.sidebarRowActiveClass
@@ -17137,9 +17662,21 @@ export default function App() {
                     <RequestCard
                       key={req.id}
                       request={req}
-                      onAccept={handleAcceptRequest}
-                      onReject={handleRejectRequest}
-                      onRequestVerifyVideo={handleRequestVerifyVideo}
+                      onAccept={(r) =>
+                        chatFreezeEnabled
+                          ? Promise.resolve()
+                          : handleAcceptRequest(r)
+                      }
+                      onReject={(r) =>
+                        chatFreezeEnabled
+                          ? Promise.resolve()
+                          : handleRejectRequest(r)
+                      }
+                      onRequestVerifyVideo={(r) =>
+                        chatFreezeEnabled
+                          ? Promise.resolve()
+                          : handleRequestVerifyVideo(r)
+                      }
                       onOpenSafetyShield={() => setSafetyModalOpen(true)}
                     />
                   ))}
@@ -17267,6 +17804,8 @@ export default function App() {
                   </div>
                 )}
             </div>
+            {chatFreezeEnabled && <TransparentBubbleGuardOverlay />}
+            </div>
           </section>
 
           {/* Right Column: Active 1-to-1 Chat Window (Full screen on mobile when selected, always visible split pane on desktop) */}
@@ -17360,7 +17899,11 @@ export default function App() {
                 <div className="flex items-center gap-3 pt-2">
                   <button
                     type="button"
-                    onClick={() => setNewRequestModalOpen(true)}
+                    aria-disabled={chatFreezeEnabled || undefined}
+                    onClick={() => {
+                      if (chatFreezeEnabled) return;
+                      setNewRequestModalOpen(true);
+                    }}
                     className={`min-h-[44px] px-5 py-2.5 rounded-xl ${activeTheme.composerSendBtnClass} text-sm font-semibold flex items-center gap-2`}
                   >
                     <UserPlus className="w-4 h-4" />
@@ -17432,7 +17975,11 @@ export default function App() {
 
           <button
             type="button"
-            onClick={() => setNewRequestModalOpen(true)}
+            aria-disabled={chatFreezeEnabled || undefined}
+            onClick={() => {
+              if (chatFreezeEnabled) return;
+              setNewRequestModalOpen(true);
+            }}
             className={`h-full flex flex-col items-center justify-center gap-0.5 ${activeTheme.bottomNavInactiveClass}`}
           >
             <UserPlus className="w-5 h-5" />
@@ -17534,6 +18081,34 @@ export default function App() {
               : 'Auto-Download set to Wi-Fi + Mobile Data.'
           );
         }}
+        chatFreezeEnabled={chatFreezeEnabled}
+        onEnableChatFreeze={
+          currentUser
+            ? async (pin) => {
+                const res = await enableChatFreezeWithPin(currentUser.id, pin);
+                if (res.ok) {
+                  setChatFreezeEnabled(true);
+                  setActiveChatPeerId(null);
+                  setNewRequestModalOpen(false);
+                }
+                return res;
+              }
+            : undefined
+        }
+        onDisableChatFreeze={
+          currentUser
+            ? async (pin) => {
+                const res = await verifyAndDisableChatFreeze(
+                  currentUser.id,
+                  pin
+                );
+                if (res.ok) {
+                  setChatFreezeEnabled(false);
+                }
+                return res;
+              }
+            : undefined
+        }
         onExportEncryptedBackup={
           currentUser
             ? async ({ passphrase, includeMedia, onProgress }) =>
@@ -17787,7 +18362,7 @@ export default function App() {
         !isRegularMemberBlocked &&
         !isNewDeviceLocked && (
         <NewRequestModal
-          isOpen={newRequestModalOpen}
+          isOpen={newRequestModalOpen && !chatFreezeEnabled}
           onClose={() => closeModalStepBack('new_request')}
           currentUserId={currentUser.id}
           profiles={profiles}

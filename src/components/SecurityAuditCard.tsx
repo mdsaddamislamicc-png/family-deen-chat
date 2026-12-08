@@ -3,6 +3,7 @@ import {
   AlertTriangle,
   CheckCircle2,
   Clock,
+  EyeOff,
   FileCheck2,
   GlobeLock,
   Lock,
@@ -19,9 +20,34 @@ import {
 } from '../lib/securityAudit';
 import { useBackHandler } from '../lib/backNavigation';
 
+export const HIDE_SECURITY_AUDIT_BADGE_STORAGE_KEY =
+  'fdc_hide_security_audit_badge';
+
+function readSecurityAuditBadgeHidden(): boolean {
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) return false;
+    return (
+      window.localStorage.getItem(HIDE_SECURITY_AUDIT_BADGE_STORAGE_KEY) === '1'
+    );
+  } catch {
+    return false;
+  }
+}
+
+function persistSecurityAuditBadgeHidden(): void {
+  try {
+    if (typeof window !== 'undefined' && window.localStorage) {
+      window.localStorage.setItem(HIDE_SECURITY_AUDIT_BADGE_STORAGE_KEY, '1');
+    }
+  } catch {
+    // ignore storage quota or privacy mode errors
+  }
+}
+
 interface SecurityAuditCardProps extends SecurityAuditContext {
   compact?: boolean;
   className?: string;
+  onReportUpdated?: (report: LiveSecurityAuditReport) => void;
 }
 
 function getCheckIcon(id: SecurityCheckId): React.ReactNode {
@@ -46,6 +72,7 @@ export const SecurityAuditCard: React.FC<SecurityAuditCardProps> = ({
   dualVaultConfigured = false,
   compact = false,
   className = '',
+  onReportUpdated,
 }) => {
   const computeReport = useCallback(
     () =>
@@ -105,6 +132,7 @@ export const SecurityAuditCard: React.FC<SecurityAuditCardProps> = ({
     scanTimerRef.current = window.setTimeout(() => {
       const freshReport = computeReport();
       setReport(freshReport);
+      onReportUpdated?.(freshReport);
       setIsVerifying(false);
       setExpandedDetails(true);
       setJustVerifiedClean(true);
@@ -284,11 +312,15 @@ export const SecurityAuditCard: React.FC<SecurityAuditCardProps> = ({
 interface SecurityAuditModalProps extends SecurityAuditContext {
   isOpen: boolean;
   onClose: () => void;
+  onHidePermanently?: () => void;
+  onReportUpdated?: (report: LiveSecurityAuditReport) => void;
 }
 
 export const SecurityAuditModal: React.FC<SecurityAuditModalProps> = ({
   isOpen,
   onClose,
+  onHidePermanently,
+  onReportUpdated,
   isAuthenticated = false,
   verificationStatus = null,
   isSuperAdmin = false,
@@ -352,9 +384,121 @@ export const SecurityAuditModal: React.FC<SecurityAuditModalProps> = ({
             verificationStatus={verificationStatus}
             isSuperAdmin={isSuperAdmin}
             dualVaultConfigured={dualVaultConfigured}
+            onReportUpdated={onReportUpdated}
           />
         </div>
+
+        {onHidePermanently && (
+          <div className="px-4 sm:px-6 py-3 pb-safe bg-white border-t border-[#E2EBE4] flex items-center justify-between gap-3 shrink-0">
+            <button
+              type="button"
+              onClick={onHidePermanently}
+              className="inline-flex items-center gap-1.5 text-xs font-medium text-[#5A7263] hover:text-[#0F2419] px-2.5 py-2 rounded-lg hover:bg-[#F2F6F3] transition-colors cursor-pointer"
+            >
+              <EyeOff className="w-3.5 h-3.5 shrink-0" />
+              <span>Hide Permanently</span>
+            </button>
+            <button
+              type="button"
+              onClick={onClose}
+              className="px-4 py-2 rounded-xl bg-[#15803D] hover:bg-[#14532D] text-white text-xs font-semibold transition-colors cursor-pointer"
+            >
+              Done
+            </button>
+          </div>
+        )}
       </div>
     </div>
+  );
+};
+
+interface SecurityAuditCompactPillProps extends SecurityAuditContext {
+  className?: string;
+}
+
+export const SecurityAuditCompactPill: React.FC<
+  SecurityAuditCompactPillProps
+> = ({
+  isAuthenticated = false,
+  verificationStatus = null,
+  isSuperAdmin = false,
+  dualVaultConfigured = false,
+  className = '',
+}) => {
+  const [isHidden, setIsHidden] = useState<boolean>(() =>
+    readSecurityAuditBadgeHidden()
+  );
+  const [modalOpen, setModalOpen] = useState(false);
+  const [summaryReport, setSummaryReport] = useState<LiveSecurityAuditReport>(
+    () =>
+      runLiveSecurityAudit({
+        isAuthenticated,
+        verificationStatus,
+        isSuperAdmin,
+        dualVaultConfigured,
+      })
+  );
+
+  const handleHidePermanently = useCallback(() => {
+    persistSecurityAuditBadgeHidden();
+    setModalOpen(false);
+    setIsHidden(true);
+  }, []);
+
+  if (isHidden) return null;
+
+  return (
+    <>
+      <div className={`w-full flex justify-center ${className}`}>
+        <div
+          role="region"
+          aria-label="Live Security Audit summary"
+          className="inline-flex items-center max-w-full rounded-full border border-[#D4E2D7] bg-white/95 shadow-xs backdrop-blur-xs pl-3 pr-1 py-1 gap-1"
+        >
+          <button
+            type="button"
+            onClick={() => setModalOpen(true)}
+            className="inline-flex items-center gap-1.5 min-w-0 text-xs font-medium text-[#14532D] hover:text-[#0F2419] transition-colors cursor-pointer py-0.5 pr-1"
+          >
+            <span className="text-sm leading-none shrink-0" aria-hidden="true">
+              🛡️
+            </span>
+            <span className="truncate whitespace-nowrap tabular-nums">
+              <span className="font-semibold">
+                {summaryReport.passedCount}/{summaryReport.totalChecks} Safe
+                Shield Passed
+              </span>
+              <span className="mx-1.5 text-[#8AA092]" aria-hidden="true">
+                •
+              </span>
+              <span className="font-semibold text-[#15803D] underline-offset-2 hover:underline">
+                View
+              </span>
+            </span>
+          </button>
+
+          <button
+            type="button"
+            onClick={handleHidePermanently}
+            aria-label="Hide security audit badge permanently"
+            title="Hide permanently"
+            className="w-6 h-6 rounded-full text-[#6B8274] hover:text-[#0F2419] hover:bg-[#E2EBE4]/70 flex items-center justify-center shrink-0 transition-colors cursor-pointer"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      </div>
+
+      <SecurityAuditModal
+        isOpen={modalOpen}
+        onClose={() => setModalOpen(false)}
+        onHidePermanently={handleHidePermanently}
+        onReportUpdated={setSummaryReport}
+        isAuthenticated={isAuthenticated}
+        verificationStatus={verificationStatus}
+        isSuperAdmin={isSuperAdmin}
+        dualVaultConfigured={dualVaultConfigured}
+      />
+    </>
   );
 };
