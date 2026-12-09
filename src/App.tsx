@@ -316,6 +316,7 @@ import {
 import {
   buildBackendApiUrl,
   consumePendingNativeIncomingCall,
+  consumePendingNativeSafeCheckInDeepLink,
   disableNativeSecureScreen,
   exitCapacitorApp,
   getNativeAndroidPushPermissionStatus,
@@ -324,6 +325,7 @@ import {
   isNativeCapacitorPlatform,
   markNativeCallDismissed,
   type NativeIncomingCallPayload,
+  type NativeSafeCheckInDeepLinkPayload,
   registerCapacitorAppStateChange,
   registerCapacitorBackButton,
   registerNativeAppUrlOpenListener,
@@ -331,6 +333,7 @@ import {
   stopNativeEmergencySiren,
   subscribeNativeAndroidPushEvents,
   subscribeNativeIncomingCall,
+  subscribeNativeSafeCheckInDeepLink,
   syncNativeCallWatcherSession,
 } from './lib/capacitorBridge';
 import {
@@ -1868,6 +1871,12 @@ export default function App() {
   const sosAlertsRef = useRef<SosAlertRecord[]>(sosAlerts);
   const safeCheckInsRef = useRef<SafeCheckInRecord[]>(safeCheckIns);
   const safeCheckChimeFiredRef = useRef<Set<string>>(new Set());
+  const safeCheckChimeRecentAtRef = useRef<Map<string, number>>(new Map());
+  const pendingSafeCheckInDeepLinkRef =
+    useRef<NativeSafeCheckInDeepLinkPayload | null>(null);
+  const openSafeCheckInDeepLinkRef = useRef<
+    (rawUrlOrTab?: string | null) => void
+  >(() => undefined);
   const journeyOverdueAttemptRef = useRef<Map<string, number>>(new Map());
   const stopSosSirenRef = useRef<(() => void) | null>(null);
   const sosReringTimersRef = useRef<Map<string, number[]>>(new Map());
@@ -4218,7 +4227,9 @@ export default function App() {
         'postgres_changes',
         { event: '*', schema: 'public', table: 'safe_checkins' },
         (payload) => {
+          const eventName = (payload as { eventType?: string }).eventType;
           const nextRow = (payload as { new?: Partial<SafeCheckInRecord> | null }).new;
+          const prevRow = (payload as { old?: Partial<SafeCheckInRecord> | null }).old;
           if (nextRow && typeof nextRow.id === 'string') {
             setSafeCheckIns((prev) => {
               const idx = prev.findIndex((c) => c.id === nextRow.id);
@@ -4226,6 +4237,48 @@ export default function App() {
               const updated = { ...prev[idx], ...nextRow } as SafeCheckInRecord;
               return prev.map((c, i) => (i === idx ? updated : c));
             });
+
+            const actor = currentUserRef.current;
+            const isReceiverTarget =
+              actor &&
+              nextRow.sender_id &&
+              nextRow.sender_id !== actor.id &&
+              ((Array.isArray(nextRow.guardian_ids) &&
+                nextRow.guardian_ids.includes(actor.id)) ||
+                isSuperAdminMenuAuthorized(actor));
+
+            if (isReceiverTarget && isVerifiedForPresenceRef.current) {
+              const nowTs = Date.now();
+              const shouldChimeStage = (key: string, cooldownMs: number) => {
+                const lastTs = safeCheckChimeRecentAtRef.current.get(key) || 0;
+                if (nowTs - lastTs < cooldownMs) return false;
+                safeCheckChimeRecentAtRef.current.set(key, nowTs);
+                return true;
+              };
+
+              if (eventName === 'INSERT' && nextRow.status === 'active') {
+                if (shouldChimeStage(`start:${nextRow.id}`, 30_000)) {
+                  playSafeCheckChime('checkin');
+                }
+              } else if (
+                eventName === 'UPDATE' &&
+                nextRow.status === 'stopped' &&
+                (nextRow.safety_confirmed_at || nextRow.stopped_at)
+              ) {
+                if (shouldChimeStage(`done:${nextRow.id}`, 30_000)) {
+                  playSafeCheckChime('safe');
+                }
+              } else if (
+                eventName === 'UPDATE' &&
+                nextRow.status === 'active' &&
+                nextRow.safety_confirmed_at &&
+                nextRow.safety_confirmed_at !== prevRow?.safety_confirmed_at
+              ) {
+                if (shouldChimeStage(`safe:${nextRow.id}`, 12_000)) {
+                  playSafeCheckChime('safe');
+                }
+              }
+            }
           }
           void fetchSafeCheckIns();
         }
@@ -6716,6 +6769,7 @@ export default function App() {
       cleanSafeCheckInQueryParams();
       void fetchSafeCheckIns();
     };
+    openSafeCheckInDeepLinkRef.current = openSafeCheckInFromDeepLink;
 
     const params = new URLSearchParams(window.location.search);
     const chatParam = params.get('chat');
@@ -7045,6 +7099,24 @@ export default function App() {
           void fetchSafeCheckIns();
           if (data.urgentAlarm === 'true') {
             playSafeCheckChime('overdue');
+          } else {
+            const isReliefOutcome =
+              title.includes('Is Safe') ||
+              title.includes('Arrival') ||
+              title.includes('Reached Destination');
+            const stagePrefix = title.includes('Reached Destination') ||
+              title.includes('Arrival')
+              ? 'done'
+              : isReliefOutcome
+                ? 'safe'
+                : 'start';
+            const dedupKey = `${stagePrefix}:${data.alertId || senderId || 'check'}`;
+            const lastTs = safeCheckChimeRecentAtRef.current.get(dedupKey) || 0;
+            const nowTs = Date.now();
+            if (nowTs - lastTs >= 12_000) {
+              safeCheckChimeRecentAtRef.current.set(dedupKey, nowTs);
+              playSafeCheckChime(isReliefOutcome ? 'safe' : 'checkin');
+            }
           }
           showToast(`${title}: ${body}`);
           return;
@@ -7371,10 +7443,29 @@ export default function App() {
       };
     };
 
+    const routeNativeSafeCheckIn = (
+      payload: NativeSafeCheckInDeepLinkPayload
+    ) => {
+      if (disposed) return;
+      window.dispatchEvent(new Event('fdc:dismiss-splash'));
+      if (currentUserRef.current && isVerifiedForPresenceRef.current) {
+        openSafeCheckInDeepLinkRef.current(
+          payload.url || payload.tab || 'family'
+        );
+        return;
+      }
+      pendingSafeCheckInDeepLinkRef.current = payload;
+    };
+
     const pullPendingNativeCall = () => {
       void consumePendingNativeIncomingCall().then((payload) => {
         if (payload) {
           routeNativeCall(payload);
+        }
+      });
+      void consumePendingNativeSafeCheckInDeepLink().then((payload) => {
+        if (payload) {
+          routeNativeSafeCheckIn(payload);
         }
       });
     };
@@ -7389,6 +7480,17 @@ export default function App() {
         unsubNativeEvent = fn;
       }
     });
+
+    let unsubNativeSafeCheckInEvent: () => void = () => undefined;
+    void subscribeNativeSafeCheckInDeepLink(routeNativeSafeCheckIn).then(
+      (fn) => {
+        if (disposed) {
+          fn();
+        } else {
+          unsubNativeSafeCheckInEvent = fn;
+        }
+      }
+    );
 
     let unsubAppState: () => void = () => undefined;
     void registerCapacitorAppStateChange((isActive) => {
@@ -7405,6 +7507,7 @@ export default function App() {
     return () => {
       disposed = true;
       unsubNativeEvent();
+      unsubNativeSafeCheckInEvent();
       unsubAppState();
     };
   }, []);
@@ -7463,6 +7566,22 @@ export default function App() {
 
     if (isNativeAndroidApk()) {
       let cancelled = false;
+      const pendingSafeLink = pendingSafeCheckInDeepLinkRef.current;
+      if (pendingSafeLink) {
+        pendingSafeCheckInDeepLinkRef.current = null;
+        window.dispatchEvent(new Event('fdc:dismiss-splash'));
+        openSafeCheckInDeepLinkRef.current(
+          pendingSafeLink.url || pendingSafeLink.tab || 'family'
+        );
+      } else {
+        void consumePendingNativeSafeCheckInDeepLink().then((payload) => {
+          if (cancelled || !payload) return;
+          window.dispatchEvent(new Event('fdc:dismiss-splash'));
+          openSafeCheckInDeepLinkRef.current(
+            payload.url || payload.tab || 'family'
+          );
+        });
+      }
       void consumePendingNativeIncomingCall().then((payload) => {
         if (cancelled || !payload) return;
         window.dispatchEvent(new Event('fdc:dismiss-splash'));
@@ -10595,6 +10714,55 @@ export default function App() {
         ...prev,
         videoSubmitted: true,
       }));
+
+      let { error: newDevProfErr } = await retryOnNetworkError(
+        async () =>
+          supabase
+            .from('profiles')
+            .update({
+              verification_video_url: videoUrl,
+              verification_expires_at: expiresAt,
+              updated_at: nowIso,
+            })
+            .eq('id', currentUser.id),
+        1,
+        500
+      );
+
+      if (
+        newDevProfErr &&
+        (newDevProfErr.code === '42703' ||
+          newDevProfErr.code === 'PGRST204' ||
+          newDevProfErr.message.includes('verification_expires_at'))
+      ) {
+        const retryNewDevProf = await supabase
+          .from('profiles')
+          .update({
+            verification_video_url: videoUrl,
+            updated_at: nowIso,
+          })
+          .eq('id', currentUser.id);
+        newDevProfErr = retryNewDevProf.error;
+      }
+
+      if (!newDevProfErr) {
+        const updatedSelf = normalizeProfile({
+          ...currentUser,
+          verification_video_url: videoUrl,
+          verification_expires_at: expiresAt,
+          updated_at: nowIso,
+        });
+        setCurrentUser(updatedSelf);
+        setProfiles((prev) =>
+          prev.map((p) => (p.id === updatedSelf.id ? updatedSelf : p))
+        );
+      } else {
+        console.warn(
+          'new_device profile verification_video_url update note:',
+          newDevProfErr.message
+        );
+      }
+
       const adminTargets = profilesRef.current.filter((p) =>
         isProtectedSuperAdmin(p)
       );

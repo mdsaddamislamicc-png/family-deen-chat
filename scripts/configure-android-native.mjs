@@ -2387,7 +2387,12 @@ public class KeepAliveForegroundService extends Service {
         try {
             Intent launchIntent = new Intent(this, MainActivity.class);
             launchIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP);
-            launchIntent.putExtra("eventType", "sos".equals(safeKind) ? "sos_emergency" : "safe_checkin");
+            boolean isSosKind = "sos".equals(safeKind);
+            launchIntent.putExtra("eventType", isSosKind ? "sos_emergency" : "safe_checkin");
+            if (!isSosKind) {
+                launchIntent.putExtra("url", "/?openModal=safe-checkin&tab=family");
+                launchIntent.putExtra("tab", "family");
+            }
             launchIntent.putExtra("urgentAlarm", "true");
             int piFlags = PendingIntent.FLAG_UPDATE_CURRENT;
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
@@ -2900,6 +2905,7 @@ public final class CallSessionPrefs {
     private static final String KEY_EXPIRES_AT_MS = "expires_at_ms";
     private static final String KEY_DISMISSED_IDS = "dismissed_call_ids";
     private static final String KEY_PENDING_LAUNCH_JSON = "pending_launch_call_json";
+    private static final String KEY_PENDING_SAFE_CHECKIN_JSON = "pending_safe_checkin_json";
 
     private static final String KEY_RING_CALL_ID = "ring_call_id";
     private static final String KEY_RING_CALLER_ID = "ring_caller_id";
@@ -2977,6 +2983,7 @@ public final class CallSessionPrefs {
                 .remove(KEY_REFRESH_TOKEN)
                 .remove(KEY_EXPIRES_AT_MS)
                 .remove(KEY_PENDING_LAUNCH_JSON)
+                .remove(KEY_PENDING_SAFE_CHECKIN_JSON)
                 .apply();
         }
     }
@@ -3129,6 +3136,51 @@ public final class CallSessionPrefs {
                 }
                 String cid = obj.optString("callId", "").trim();
                 if (cid.isEmpty()) return null;
+                return obj;
+            } catch (Throwable ignored) {
+                return null;
+            }
+        }
+    }
+
+    public static void setPendingSafeCheckInDeepLink(
+        Context ctx,
+        @Nullable String url,
+        @Nullable String tab,
+        @Nullable String alertId
+    ) {
+        if (ctx == null) return;
+        try {
+            String safeTab = "mine".equalsIgnoreCase(tab) ? "mine" : "family";
+            String safeUrl = url != null && !url.trim().isEmpty()
+                ? url.trim()
+                : ("/?openModal=safe-checkin&tab=" + safeTab);
+            JSONObject obj = new JSONObject();
+            obj.put("url", safeUrl);
+            obj.put("tab", safeTab);
+            obj.put("alertId", alertId != null ? alertId.trim() : "");
+            obj.put("timestampMs", System.currentTimeMillis());
+            synchronized (LOCK) {
+                prefs(ctx).edit().putString(KEY_PENDING_SAFE_CHECKIN_JSON, obj.toString()).apply();
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    @Nullable
+    public static JSONObject consumePendingSafeCheckInDeepLink(Context ctx) {
+        if (ctx == null) return null;
+        synchronized (LOCK) {
+            SharedPreferences sp = prefs(ctx);
+            String raw = sp.getString(KEY_PENDING_SAFE_CHECKIN_JSON, null);
+            if (raw == null || raw.trim().isEmpty()) return null;
+            sp.edit().remove(KEY_PENDING_SAFE_CHECKIN_JSON).apply();
+            try {
+                JSONObject obj = new JSONObject(raw);
+                long ts = obj.optLong("timestampMs", 0L);
+                if (ts > 0L && (System.currentTimeMillis() - ts) > MAX_PENDING_LAUNCH_AGE_MS) {
+                    return null;
+                }
                 return obj;
             } catch (Throwable ignored) {
                 return null;
@@ -4530,21 +4582,36 @@ public class FamilyDeenMessagingService extends FirebaseMessagingService {
             }
             NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
             if (nm == null) return;
-            String channelId = "family_deen_messages";
+            String eventType = safeGet(data, "eventType");
+            String payloadType = safeGet(data, "type");
+            boolean isSafeCheckInEvent = "safe_checkin".equalsIgnoreCase(eventType)
+                || "safe_checkin".equalsIgnoreCase(payloadType);
+            String channelId = isSafeCheckInEvent
+                ? "family_deen_safe_checkin_v1"
+                : "family_deen_messages";
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && nm.getNotificationChannel(channelId) == null) {
                 NotificationChannel ch = new NotificationChannel(
                     channelId,
-                    "Family Messages & Alerts",
+                    isSafeCheckInEvent ? "Safe Check-In & Check-Out Alerts" : "Family Messages & Alerts",
                     NotificationManager.IMPORTANCE_HIGH
                 );
+                if (isSafeCheckInEvent) {
+                    ch.setDescription("Audible alerts when family members start Safe Check-In, Check-Out Journey, or confirm safety.");
+                }
                 ch.setLockscreenVisibility(Notification.VISIBILITY_PUBLIC);
                 ch.enableVibration(true);
+                if (isSafeCheckInEvent) {
+                    ch.setVibrationPattern(new long[]{0L, 260L, 120L, 260L, 120L, 320L});
+                }
                 ch.enableLights(true);
                 ch.setShowBadge(true);
                 Uri defaultSound = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION);
+                if (defaultSound == null && isSafeCheckInEvent) {
+                    defaultSound = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE);
+                }
                 if (defaultSound != null) {
                     AudioAttributes soundAttrs = new AudioAttributes.Builder()
-                        .setUsage(AudioAttributes.USAGE_NOTIFICATION)
+                        .setUsage(isSafeCheckInEvent ? AudioAttributes.USAGE_NOTIFICATION_EVENT : AudioAttributes.USAGE_NOTIFICATION)
                         .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
                         .build();
                     ch.setSound(defaultSound, soundAttrs);
@@ -4569,7 +4636,7 @@ public class FamilyDeenMessagingService extends FirebaseMessagingService {
             );
             int iconRes = getApplicationInfo().icon;
             if (iconRes == 0) iconRes = android.R.drawable.ic_dialog_info;
-            Notification notif = new NotificationCompat.Builder(this, channelId)
+            NotificationCompat.Builder builder = new NotificationCompat.Builder(this, channelId)
                 .setSmallIcon(iconRes)
                 .setContentTitle(!title.isEmpty() ? title : "Family Deen Chat")
                 .setContentText(!body.isEmpty() ? body : "New family alert")
@@ -4577,11 +4644,14 @@ public class FamilyDeenMessagingService extends FirebaseMessagingService {
                 .setContentIntent(pi)
                 .setAutoCancel(true)
                 .setOnlyAlertOnce(false)
-                .setCategory(NotificationCompat.CATEGORY_MESSAGE)
+                .setCategory(isSafeCheckInEvent ? NotificationCompat.CATEGORY_STATUS : NotificationCompat.CATEGORY_MESSAGE)
                 .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
                 .setPriority(NotificationCompat.PRIORITY_HIGH)
-                .setDefaults(NotificationCompat.DEFAULT_ALL)
-                .build();
+                .setDefaults(NotificationCompat.DEFAULT_ALL);
+            if (isSafeCheckInEvent) {
+                builder.setVibrate(new long[]{0L, 260L, 120L, 260L, 120L, 320L});
+            }
+            Notification notif = builder.build();
             nm.notify(notifId, notif);
         } catch (Throwable ignored) {
         }
@@ -5255,6 +5325,37 @@ public class ScreenSecurityPlugin extends Plugin {
         } catch (Throwable ignored) {
         }
     }
+
+    public static void emitSafeCheckInToJs(
+        @Nullable String url,
+        @Nullable String tab,
+        @Nullable String alertId
+    ) {
+        final ScreenSecurityPlugin plugin = activeInstance;
+        if (plugin == null) return;
+        try {
+            String safeTab = "mine".equalsIgnoreCase(tab) ? "mine" : "family";
+            String safeUrl = url != null && !url.trim().isEmpty()
+                ? url.trim()
+                : ("/?openModal=safe-checkin&tab=" + safeTab);
+            JSObject payload = new JSObject();
+            payload.put("url", safeUrl);
+            payload.put("tab", safeTab);
+            payload.put("alertId", alertId != null ? alertId.trim() : "");
+            Activity act = plugin.getActivity();
+            if (act != null) {
+                act.runOnUiThread(() -> {
+                    try {
+                        plugin.notifyListeners("nativeSafeCheckInDeepLink", payload, true);
+                    } catch (Throwable ignored) {
+                    }
+                });
+            } else {
+                plugin.notifyListeners("nativeSafeCheckInDeepLink", payload, true);
+            }
+        } catch (Throwable ignored) {
+        }
+    }
     private void applySecureScreenFlag(final boolean secure, final PluginCall call) {
         final Activity activity = getActivity();
         if (activity == null) {
@@ -5454,6 +5555,25 @@ public class ScreenSecurityPlugin extends Plugin {
             return;
         }
         JSONObject pending = CallSessionPrefs.consumePendingLaunchCall(ctx);
+        if (pending == null) {
+            call.resolve(new JSObject());
+            return;
+        }
+        try {
+            call.resolve(JSObject.fromJSONObject(pending));
+        } catch (Throwable ignored) {
+            call.resolve(new JSObject());
+        }
+    }
+
+    @PluginMethod
+    public void consumePendingSafeCheckInDeepLink(PluginCall call) {
+        Context ctx = getContext();
+        if (ctx == null) {
+            call.resolve(new JSObject());
+            return;
+        }
+        JSONObject pending = CallSessionPrefs.consumePendingSafeCheckInDeepLink(ctx);
         if (pending == null) {
             call.resolve(new JSObject());
             return;
@@ -9848,6 +9968,47 @@ public class MainActivity extends BridgeActivity {
 
     private void handleIncomingCallIntent(Intent intent, boolean isWarmResume) {
         if (intent == null) return;
+        String eventTypeExtra = intent.getStringExtra("eventType");
+        String typeExtra = intent.getStringExtra("type");
+        String urlExtra = intent.getStringExtra("url");
+        String tabExtra = intent.getStringExtra("tab");
+        String alertIdExtra = intent.getStringExtra("alertId");
+        Uri rawDataUri = intent.getData();
+        boolean isSafeCheckInIntent = "safe_checkin".equalsIgnoreCase(eventTypeExtra)
+            || "safe_checkin".equalsIgnoreCase(typeExtra)
+            || (urlExtra != null && urlExtra.contains("openModal=safe-checkin"))
+            || (rawDataUri != null && "safe-checkin".equals(rawDataUri.getQueryParameter("openModal")));
+        if (isSafeCheckInIntent) {
+            String resolvedTab = "family";
+            if ("mine".equalsIgnoreCase(tabExtra)
+                || (urlExtra != null && urlExtra.contains("tab=mine"))
+                || (rawDataUri != null && "mine".equals(rawDataUri.getQueryParameter("tab")))) {
+                resolvedTab = "mine";
+            }
+            String resolvedUrl = (urlExtra != null && !urlExtra.trim().isEmpty())
+                ? urlExtra.trim()
+                : ("/?openModal=safe-checkin&tab=" + resolvedTab);
+            intent.removeExtra("eventType");
+            intent.removeExtra("type");
+            intent.removeExtra("url");
+            intent.removeExtra("openModal");
+            intent.removeExtra("tab");
+            intent.removeExtra("alertId");
+            CallSessionPrefs.setPendingSafeCheckInDeepLink(
+                getApplicationContext(),
+                resolvedUrl,
+                resolvedTab,
+                alertIdExtra
+            );
+            if (isWarmResume) {
+                ScreenSecurityPlugin.emitSafeCheckInToJs(
+                    resolvedUrl,
+                    resolvedTab,
+                    alertIdExtra
+                );
+            }
+            return;
+        }
         String callId = intent.getStringExtra("incomingCallId");
         if (callId == null || callId.trim().isEmpty()) {
             callId = intent.getStringExtra("callId");
@@ -10274,6 +10435,52 @@ class MainActivity : BridgeActivity() {
 
     private fun handleIncomingCallIntent(intent: Intent?, isWarmResume: Boolean) {
         if (intent == null) return
+        val eventTypeExtra = intent.getStringExtra("eventType")
+        val typeExtra = intent.getStringExtra("type")
+        val urlExtra = intent.getStringExtra("url")
+        val tabExtra = intent.getStringExtra("tab")
+        val alertIdExtra = intent.getStringExtra("alertId")
+        val rawDataUri = intent.data
+        val isSafeCheckInIntent = "safe_checkin".equals(eventTypeExtra, ignoreCase = true) ||
+            "safe_checkin".equals(typeExtra, ignoreCase = true) ||
+            (urlExtra != null && urlExtra.contains("openModal=safe-checkin")) ||
+            (rawDataUri != null && rawDataUri.getQueryParameter("openModal") == "safe-checkin")
+        if (isSafeCheckInIntent) {
+            val resolvedTab = if (
+                "mine".equals(tabExtra, ignoreCase = true) ||
+                (urlExtra != null && urlExtra.contains("tab=mine")) ||
+                (rawDataUri != null && rawDataUri.getQueryParameter("tab") == "mine")
+            ) {
+                "mine"
+            } else {
+                "family"
+            }
+            val resolvedUrl = if (!urlExtra.isNullOrBlank()) {
+                urlExtra.trim()
+            } else {
+                "/?openModal=safe-checkin&tab=$resolvedTab"
+            }
+            intent.removeExtra("eventType")
+            intent.removeExtra("type")
+            intent.removeExtra("url")
+            intent.removeExtra("openModal")
+            intent.removeExtra("tab")
+            intent.removeExtra("alertId")
+            CallSessionPrefs.setPendingSafeCheckInDeepLink(
+                applicationContext,
+                resolvedUrl,
+                resolvedTab,
+                alertIdExtra
+            )
+            if (isWarmResume) {
+                ScreenSecurityPlugin.emitSafeCheckInToJs(
+                    resolvedUrl,
+                    resolvedTab,
+                    alertIdExtra
+                )
+            }
+            return
+        }
         var callId = intent.getStringExtra("incomingCallId")
         if (callId.isNullOrBlank()) callId = intent.getStringExtra("callId")
         var senderId = intent.getStringExtra("senderId")

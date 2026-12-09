@@ -31,6 +31,12 @@ export interface NativeIncomingCallPayload {
   action: 'ring' | 'accept' | 'reject';
 }
 
+export interface NativeSafeCheckInDeepLinkPayload {
+  url: string;
+  tab: 'family' | 'mine';
+  alertId: string | null;
+}
+
 export interface NativeCallWakePermissions {
   sdkInt: number;
   manufacturer: string;
@@ -95,6 +101,9 @@ interface ScreenSecurityPluginInterface {
   }): Promise<{ enabled?: boolean }>;
   markCallDismissed(options: { callId: string }): Promise<{ dismissed?: boolean }>;
   consumePendingIncomingCall(): Promise<Partial<NativeIncomingCallPayload>>;
+  consumePendingSafeCheckInDeepLink(): Promise<
+    Partial<NativeSafeCheckInDeepLinkPayload>
+  >;
   getCallWakePermissions(): Promise<Partial<NativeCallWakePermissions>>;
   requestIgnoreBatteryOptimizations(): Promise<{
     opened?: boolean;
@@ -130,6 +139,10 @@ interface ScreenSecurityPluginInterface {
   addListener(
     eventName: 'nativeIncomingCall',
     listenerFunc: (payload: Partial<NativeIncomingCallPayload>) => void
+  ): Promise<{ remove: () => Promise<void> }>;
+  addListener(
+    eventName: 'nativeSafeCheckInDeepLink',
+    listenerFunc: (payload: Partial<NativeSafeCheckInDeepLinkPayload>) => void
   ): Promise<{ remove: () => Promise<void> }>;
 }
 
@@ -696,6 +709,62 @@ export async function subscribeNativeIncomingCall(
         listener(normalized);
       }
     });
+    return () => {
+      try {
+        void handle.remove().catch(() => undefined);
+      } catch {
+        // ignore
+      }
+    };
+  } catch {
+    return () => undefined;
+  }
+}
+
+function normalizeNativeSafeCheckInPayload(
+  raw: Partial<NativeSafeCheckInDeepLinkPayload> | null | undefined
+): NativeSafeCheckInDeepLinkPayload | null {
+  const rawUrl = typeof raw?.url === 'string' ? raw.url.trim() : '';
+  const rawTab = typeof raw?.tab === 'string' ? raw.tab.trim() : '';
+  if (!rawUrl && !rawTab) return null;
+  const tab: 'family' | 'mine' =
+    rawTab === 'mine' || rawUrl.includes('tab=mine') ? 'mine' : 'family';
+  const url = rawUrl || `/?openModal=safe-checkin&tab=${tab}`;
+  const alertId =
+    typeof raw?.alertId === 'string' && raw.alertId.trim()
+      ? raw.alertId.trim()
+      : null;
+  return { url, tab, alertId };
+}
+
+export async function consumePendingNativeSafeCheckInDeepLink(): Promise<NativeSafeCheckInDeepLinkPayload | null> {
+  if (!isNativeAndroidApk() || !isCapacitorPluginAvailable('ScreenSecurity')) {
+    return null;
+  }
+  try {
+    const raw = await ScreenSecurity.consumePendingSafeCheckInDeepLink();
+    return normalizeNativeSafeCheckInPayload(raw);
+  } catch {
+    return null;
+  }
+}
+
+export async function subscribeNativeSafeCheckInDeepLink(
+  listener: (payload: NativeSafeCheckInDeepLinkPayload) => void
+): Promise<() => void> {
+  if (!isNativeAndroidApk() || !isCapacitorPluginAvailable('ScreenSecurity')) {
+    return () => undefined;
+  }
+  try {
+    const handle = await ScreenSecurity.addListener(
+      'nativeSafeCheckInDeepLink',
+      (raw) => {
+        const normalized = normalizeNativeSafeCheckInPayload(raw);
+        if (normalized) {
+          listener(normalized);
+        }
+      }
+    );
     return () => {
       try {
         void handle.remove().catch(() => undefined);
@@ -1297,6 +1366,16 @@ async function ensureNativeAndroidNotificationChannels(): Promise<void> {
       id: 'family_deen_messages',
       name: 'Family Messages & Alerts',
       description: 'Real-time family messages, safe check-ins, and requests',
+      importance: 4,
+      visibility: 1,
+      vibration: true,
+      lights: true,
+    });
+    await CapacitorPushNotifications.createChannel({
+      id: 'family_deen_safe_checkin_v1',
+      name: 'Safe Check-In & Check-Out Alerts',
+      description:
+        'Audible alerts when family members start Safe Check-In, Check-Out Journey, or confirm safety',
       importance: 4,
       visibility: 1,
       vibration: true,

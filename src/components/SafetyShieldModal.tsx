@@ -3658,7 +3658,7 @@ export const SafetyShieldModal: React.FC<SafetyShieldModalProps> = ({
                     </div>
                   )}
 
-                  {discoverabilityColumnMissing && (
+                  {isSuperAdmin && discoverabilityColumnMissing && (
                     <p className="text-[11px] text-amber-800 bg-amber-50 border border-amber-200 rounded-xl px-3 py-2">
                       Saved on this device. Ask Super Admin to run the updated
                       Supabase Schema or RLS Fix SQL once so all family devices

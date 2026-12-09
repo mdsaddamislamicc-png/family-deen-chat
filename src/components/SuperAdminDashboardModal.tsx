@@ -2371,11 +2371,9 @@ export const SuperAdminDashboardModal: React.FC<
   const untrustedNewDeviceClips = useMemo(() => {
     if (!isSuperAdminMode) return [];
     const now = Date.now();
-    const untrustedAdditionalDevices = userDevices.filter((d) => {
-      if (d.is_blocked || d.is_trusted) return false;
-      const ownerDevices = userDevices.filter((x) => x.user_id === d.user_id);
-      return ownerDevices.length > 1;
-    });
+    const untrustedDevices = userDevices.filter(
+      (d) => !d.is_blocked && !d.is_trusted
+    );
 
     const items: Array<{
       device: UserDeviceRecord;
@@ -2384,22 +2382,48 @@ export const SuperAdminDashboardModal: React.FC<
       expiresAt: string | null;
     }> = [];
 
-    for (const dev of untrustedAdditionalDevices) {
+    for (const dev of untrustedDevices) {
       const owner = profiles.find((p) => p.id === dev.user_id);
-      if (!owner || owner.verification_status !== 'verified') continue;
-      const latestVideo = verificationVideos.find(
-        (v) =>
-          v.user_id === dev.user_id &&
-          !v.request_id &&
-          new Date(v.expires_at).getTime() > now &&
-          new Date(v.created_at).getTime() >=
-            new Date(dev.first_seen_at).getTime() - 120_000
-      );
+      if (
+        !owner ||
+        isProtectedSuperAdmin(owner) ||
+        owner.verification_status !== 'verified'
+      ) {
+        continue;
+      }
+      const matchedVideo =
+        verificationVideos.find(
+          (v) =>
+            v.user_id === dev.user_id &&
+            !v.request_id &&
+            new Date(v.expires_at).getTime() > now &&
+            new Date(v.created_at).getTime() >=
+              new Date(dev.first_seen_at).getTime() - 120_000
+        ) ||
+        verificationVideos.find(
+          (v) =>
+            v.user_id === dev.user_id &&
+            !v.request_id &&
+            new Date(v.expires_at).getTime() > now
+        );
+      const profileClipUrl = owner.verification_video_url?.trim() || '';
+      const profileClipUnexpired =
+        Boolean(profileClipUrl) &&
+        (!owner.verification_expires_at ||
+          new Date(owner.verification_expires_at).getTime() > now);
+      const resolvedVideoUrl =
+        matchedVideo?.video_url?.trim() ||
+        (profileClipUnexpired ? profileClipUrl : '') ||
+        null;
+      const resolvedExpiresAt =
+        matchedVideo?.expires_at ||
+        (profileClipUnexpired ? owner.verification_expires_at : null) ||
+        null;
       items.push({
         device: dev,
         owner,
-        videoUrl: latestVideo?.video_url || null,
-        expiresAt: latestVideo?.expires_at || null,
+        videoUrl: resolvedVideoUrl,
+        expiresAt: resolvedExpiresAt,
       });
     }
 
@@ -4940,7 +4964,7 @@ export const SuperAdminDashboardModal: React.FC<
                               </span>
                             </div>
 
-                            {item.videoUrl ? (
+                            {item.videoUrl && item.videoUrl.trim() ? (
                               <div className="space-y-1.5">
                                 <VerificationVideoPlayer
                                   src={item.videoUrl}

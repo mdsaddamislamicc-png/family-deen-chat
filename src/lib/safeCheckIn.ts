@@ -864,7 +864,7 @@ function scheduleSafeCheckChimeNotes(
  * until stopSafeCheckAlarm() is called (or max cycles complete).
  */
 export function playSafeCheckChime(
-  kind: 'moved' | 'prompt' | 'safe' | 'overdue' = 'moved'
+  kind: 'moved' | 'prompt' | 'safe' | 'overdue' | 'checkin' = 'moved'
 ): void {
   if (kind === 'safe') {
     stopSafeCheckAlarm();
@@ -945,7 +945,11 @@ export function playSafeCheckChime(
   try {
     if (typeof navigator !== 'undefined' && 'vibrate' in navigator) {
       navigator.vibrate(
-        kind === 'prompt' ? [160, 80, 160] : [110, 60, 110]
+        kind === 'checkin'
+          ? [180, 90, 220]
+          : kind === 'prompt'
+            ? [160, 80, 160]
+            : [110, 60, 110]
       );
     }
   } catch {
@@ -956,17 +960,19 @@ export function playSafeCheckChime(
   if (!ctx) return;
 
   const notes =
-    kind === 'prompt'
-      ? [587.33, 739.99, 880.0] // D5-F#5-A5 calm question chime
-      : [523.25, 659.25, 1046.5]; // C5-E5-C6 Alhamdulillah relief chime
+    kind === 'checkin'
+      ? [659.25, 880.0, 1046.5] // E5-A5-C6 clear Safe Check-In / Check-Out alert chime
+      : kind === 'prompt'
+        ? [587.33, 739.99, 880.0] // D5-F#5-A5 calm question chime
+        : [523.25, 659.25, 1046.5]; // C5-E5-C6 Alhamdulillah relief chime
 
   const playGentle = () =>
     scheduleSafeCheckChimeNotes(ctx, notes, {
       oscType: 'sine',
-      masterVolume: 0.55,
-      notePeakGain: 0.4,
-      stepSec: 0.17,
-      noteDurationSec: 0.32,
+      masterVolume: kind === 'checkin' ? 0.78 : 0.72,
+      notePeakGain: kind === 'checkin' ? 0.65 : 0.58,
+      stepSec: kind === 'checkin' ? 0.16 : 0.17,
+      noteDurationSec: 0.34,
       trackForStop: false,
       runId: activeAlarmRunId,
     });
