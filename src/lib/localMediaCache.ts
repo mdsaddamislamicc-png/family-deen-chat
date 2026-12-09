@@ -18,6 +18,7 @@ export const AUTO_DOWNLOAD_PREF_UPDATED_EVENT = 'fdc-auto-download-pref-updated'
 
 const RESUMABLE_CHUNK_BYTES = 512 * 1024; // 512 KB chunks for resumable downloads
 const MAX_PARTIAL_AGE_MS = 48 * 60 * 60 * 1000; // 48 hours
+export const LOCAL_VIDEO_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours strict TTL for cached chat videos
 
 const DB_NAME = 'family_deen_chat_local_v1';
 const DB_VERSION = 2;
@@ -427,6 +428,13 @@ export async function getCachedMedia(
       void deleteCachedMedia(ownerUid, messageId);
       return null;
     }
+    if (
+      rec.kind === 'video' &&
+      Date.now() - (rec.cachedAt || 0) >= LOCAL_VIDEO_TTL_MS
+    ) {
+      void deleteMessageDeviceMedia(ownerUid, messageId);
+      return null;
+    }
 
     // Touch lastAccessedAt asynchronously for accurate LRU eviction
     const now = Date.now();
@@ -462,9 +470,18 @@ export async function listCachedMediaByPeer(
       index.getAll(makeOwnerPeerKey(ownerUid, peerId))
     )) as CachedMediaRecord[];
 
-    return Array.isArray(rows)
-      ? rows.filter((r) => r.kind !== 'photo' || r.isWatermarked)
-      : [];
+    if (!Array.isArray(rows)) return [];
+    const nowMs = Date.now();
+    const valid: CachedMediaRecord[] = [];
+    for (const r of rows) {
+      if (r.kind === 'photo' && !r.isWatermarked) continue;
+      if (r.kind === 'video' && nowMs - (r.cachedAt || 0) >= LOCAL_VIDEO_TTL_MS) {
+        void deleteMessageDeviceMedia(ownerUid, r.messageId);
+        continue;
+      }
+      valid.push(r);
+    }
+    return valid;
   } catch {
     return [];
   }
@@ -1346,6 +1363,195 @@ export async function deleteMessageDeviceMedia(
   return {
     removedLocalCache: Boolean(existingRecord || savedEntry),
     attemptedNativeDelete,
+  };
+}
+
+function isVideoMessageEntry(msg: Partial<ChatMessage> | null | undefined): boolean {
+  if (!msg) return false;
+  const path = (msg.media_path || '').toLowerCase();
+  const url = (msg.media_url || '').toLowerCase();
+  if (
+    path.includes('/voice-') ||
+    path.startsWith('voice-') ||
+    path.includes('/doc-') ||
+    path.startsWith('doc-')
+  ) {
+    return false;
+  }
+  if (path.includes('/video-') || path.startsWith('video-')) return true;
+  if (url.includes('/video-')) return true;
+  return /\.(mp4|mov|m4v|3gp)(\?|$)/i.test(path || url);
+}
+
+export function isExpired24hVideoMessage(
+  msg: Partial<ChatMessage> | null | undefined,
+  nowMs = Date.now()
+): boolean {
+  if (!msg || !isVideoMessageEntry(msg)) return false;
+  if (msg.media_expires_at) {
+    const expMs = new Date(msg.media_expires_at).getTime();
+    if (Number.isFinite(expMs) && expMs <= nowMs) return true;
+  }
+  if (msg.created_at) {
+    const createdMs = new Date(msg.created_at).getTime();
+    if (Number.isFinite(createdMs) && nowMs - createdMs >= LOCAL_VIDEO_TTL_MS) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * 24-hour expiry cleanup sweep across:
+ * 1) IndexedDB `media_cache` (MEDIA_STORE)
+ * 2) IndexedDB `fdc_restored_messages_v1` (RESTORED_MESSAGES_STORE)
+ * 3) IndexedDB `partial_media_chunks` (PARTIAL_STORE)
+ * 4) `localStorage` downloaded media registry (`DOWNLOADED_DEVICE_MEDIA_PREFIX`)
+ */
+export async function purgeExpiredLocalVideoCache(
+  ownerUid: string,
+  knownMessages?: ChatMessage[]
+): Promise<{ removedCount: number; removedMessageIds: string[] }> {
+  if (!ownerUid) {
+    return { removedCount: 0, removedMessageIds: [] };
+  }
+
+  const nowMs = Date.now();
+  const msgById = new Map<string, ChatMessage>();
+  if (Array.isArray(knownMessages)) {
+    for (const m of knownMessages) {
+      if (m?.id) msgById.set(m.id, m);
+    }
+  }
+
+  const expiredTargetMap = new Map<string, string | null | undefined>();
+  const db = await openLocalDb();
+
+  if (db) {
+    try {
+      const storeNames: string[] = [MEDIA_STORE, RESTORED_MESSAGES_STORE];
+      if (db.objectStoreNames.contains(PARTIAL_STORE)) {
+        storeNames.push(PARTIAL_STORE);
+      }
+      const tx = db.transaction(storeNames, 'readonly');
+
+      const [mediaRows, restoredRows, partialRows] = await Promise.all([
+        idbRequestToPromise(
+          tx.objectStore(MEDIA_STORE).index('by_owner').getAll(ownerUid)
+        ) as Promise<CachedMediaRecord[]>,
+        idbRequestToPromise(
+          tx
+            .objectStore(RESTORED_MESSAGES_STORE)
+            .index('by_owner')
+            .getAll(ownerUid)
+        ) as Promise<RestoredMessageRecord[]>,
+        db.objectStoreNames.contains(PARTIAL_STORE)
+          ? (idbRequestToPromise(
+              tx.objectStore(PARTIAL_STORE).index('by_owner').getAll(ownerUid)
+            ) as Promise<PartialMediaChunkRecord[]>)
+          : Promise.resolve([] as PartialMediaChunkRecord[]),
+      ]);
+
+      if (Array.isArray(restoredRows)) {
+        for (const r of restoredRows) {
+          if (r?.message?.id && !msgById.has(r.message.id)) {
+            msgById.set(r.message.id, r.message);
+          }
+          if (!r?.message?.id) continue;
+          const isVideoRestored =
+            isVideoMessageEntry(r.message) ||
+            (Array.isArray(mediaRows) &&
+              mediaRows.some(
+                (m) => m.messageId === r.message.id && m.kind === 'video'
+              ));
+          if (!isVideoRestored) continue;
+          if (
+            isExpired24hVideoMessage(r.message, nowMs) ||
+            nowMs - (r.restoredAt || 0) >= LOCAL_VIDEO_TTL_MS
+          ) {
+            expiredTargetMap.set(r.message.id, r.message.media_url);
+          }
+        }
+      }
+
+      if (Array.isArray(mediaRows)) {
+        for (const rec of mediaRows) {
+          if (!rec?.messageId || rec.kind !== 'video') continue;
+          const matchedMsg = msgById.get(rec.messageId);
+          const expiredByTime =
+            nowMs - (rec.cachedAt || 0) >= LOCAL_VIDEO_TTL_MS;
+          const expiredByMsg = matchedMsg
+            ? isExpired24hVideoMessage(matchedMsg, nowMs)
+            : false;
+          if (expiredByTime || expiredByMsg) {
+            expiredTargetMap.set(rec.messageId, matchedMsg?.media_url);
+          }
+        }
+      }
+
+      if (Array.isArray(partialRows)) {
+        for (const partial of partialRows) {
+          if (!partial?.messageId) continue;
+          const matchedMsg = msgById.get(partial.messageId);
+          const isVideoPartial =
+            /^video\//i.test(partial.mimeType || '') ||
+            /(?:^|\/)video-|\.(?:mp4|mov|m4v|3gp)(?:\?|$)/i.test(
+              partial.url || ''
+            ) ||
+            isVideoMessageEntry(matchedMsg);
+          if (!isVideoPartial) continue;
+          const expiredByTime =
+            nowMs - (partial.updatedAt || 0) >= LOCAL_VIDEO_TTL_MS;
+          const expiredByMsg = matchedMsg
+            ? isExpired24hVideoMessage(matchedMsg, nowMs)
+            : false;
+          if (expiredByTime || expiredByMsg) {
+            expiredTargetMap.set(
+              partial.messageId,
+              matchedMsg?.media_url || partial.url
+            );
+          }
+        }
+      }
+    } catch {
+      // non-fatal
+    }
+  }
+
+  const registry = readDownloadedDeviceMediaMap(ownerUid);
+  let registryChanged = false;
+  for (const [messageId, entry] of Object.entries(registry)) {
+    if (!entry) continue;
+    const isVideoEntry =
+      entry.category === 'video' ||
+      /\.(mp4|mov|m4v|3gp)$/i.test(entry.fileName || '');
+    if (!isVideoEntry) continue;
+    const matchedMsg = msgById.get(messageId);
+    const expiredBySavedAt = nowMs - (entry.savedAt || 0) >= LOCAL_VIDEO_TTL_MS;
+    const expiredByMsg = matchedMsg
+      ? isExpired24hVideoMessage(matchedMsg, nowMs)
+      : false;
+    if (expiredBySavedAt || expiredByMsg) {
+      expiredTargetMap.set(messageId, matchedMsg?.media_url);
+      delete registry[messageId];
+      registryChanged = true;
+    }
+  }
+  if (registryChanged) {
+    writeDownloadedDeviceMediaMap(ownerUid, registry);
+  }
+
+  const removedMessageIds: string[] = [];
+  for (const [messageId, mediaUrl] of expiredTargetMap.entries()) {
+    await deleteMessageDeviceMedia(ownerUid, messageId, mediaUrl);
+    await deleteCachedMedia(ownerUid, messageId);
+    await deletePartialMediaDownload(ownerUid, messageId);
+    removedMessageIds.push(messageId);
+  }
+
+  return {
+    removedCount: removedMessageIds.length,
+    removedMessageIds,
   };
 }
 

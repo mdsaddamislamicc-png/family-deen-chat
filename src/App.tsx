@@ -210,11 +210,12 @@ import {
   getCachedMedia,
   hydrateAutoDownloadPrefsFromNative,
   isAutoCacheMediaEnabled,
+  isExpired24hVideoMessage,
   listRestoredMessages,
   MAX_CACHEABLE_ITEM_BYTES,
   MAX_CACHEABLE_VIDEO_BYTES,
+  purgeExpiredLocalVideoCache,
   putCachedMedia,
-  putRestoredMessages,
   setAutoCacheMediaEnabled,
   setAutoDownloadNetworkMode,
 } from './lib/localMediaCache';
@@ -1074,7 +1075,12 @@ function saveCachedAppState(snapshot: AppSnapshot): void {
   if (typeof window === 'undefined') return;
   try {
     const cleanMessages = snapshot.messages
-      .filter((m) => !m.id.startsWith('temp-') && !m._isUploading)
+      .filter(
+        (m) =>
+          !m.id.startsWith('temp-') &&
+          !m._isUploading &&
+          !isExpired24hVideoMessage(m)
+      )
       .slice(-250);
     const computedAccepted =
       snapshot.acceptedChats ??
@@ -1396,7 +1402,7 @@ function readInitialBootstrapState(): {
       ? cachedState!.requests
       : [];
     const messages = Array.isArray(cachedState?.messages)
-      ? cachedState!.messages
+      ? cachedState!.messages.filter((m) => !isExpired24hVideoMessage(m))
       : [];
     const acceptedChats = Array.isArray(cachedState?.acceptedChats)
       ? cachedState!.acceptedChats
@@ -1464,12 +1470,13 @@ function mergeLiveAndRestoredMessages(
   liveMessages: ChatMessage[],
   restoredMessages: ChatMessage[]
 ): ChatMessage[] {
+  const nowMs = Date.now();
   if (!restoredMessages || restoredMessages.length === 0) {
     return liveMessages;
   }
   const byId = new Map<string, ChatMessage>();
   for (const r of restoredMessages) {
-    if (r?.id && !r.id.startsWith('temp-')) {
+    if (r?.id && !r.id.startsWith('temp-') && !isExpired24hVideoMessage(r, nowMs)) {
       byId.set(r.id, r);
     }
   }
@@ -4067,16 +4074,10 @@ export default function App() {
           if (oldRow?.id) {
             const removedId = oldRow.id;
             setMessages((prev) => prev.filter((m) => m.id !== removedId));
-            // Preserve locally downloaded/cached videos when 24-hour Supabase auto-delete purges the cloud row
-            void getCachedMedia(sessionUserId, removedId).then((cached) => {
-              if (cached?.kind === 'video') {
-                return;
-              }
-              void deleteCachedMedia(sessionUserId, removedId);
-              setRestoredMessages((prev) =>
-                prev.filter((m) => m.id !== removedId)
-              );
-            });
+            void deleteMessageDeviceMedia(sessionUserId, removedId);
+            setRestoredMessages((prev) =>
+              prev.filter((m) => m.id !== removedId)
+            );
           }
         }
       )
@@ -4518,8 +4519,56 @@ export default function App() {
   useEffect(() => {
     if (!sessionUserId || schemaMissing || superAdminGateLocked) return;
     let active = true;
+
+    const pruneLocalExpiredVideosState = async () => {
+      const localPurgeRes = await purgeExpiredLocalVideoCache(
+        sessionUserId,
+        messagesRef.current
+      ).catch(() => ({ removedCount: 0, removedMessageIds: [] as string[] }));
+      if (!active) return localPurgeRes;
+
+      const expiredIdSet = new Set(localPurgeRes.removedMessageIds);
+      const hasExpiredInState =
+        messagesRef.current.some(
+          (m) => expiredIdSet.has(m.id) || isExpired24hVideoMessage(m)
+        ) || expiredIdSet.size > 0;
+
+      setRestoredMessages((prev) => {
+        const next = prev.filter(
+          (m) => !expiredIdSet.has(m.id) && !isExpired24hVideoMessage(m)
+        );
+        return next.length === prev.length ? prev : next;
+      });
+
+      if (hasExpiredInState) {
+        setMessages((prev) => {
+          const next = prev.filter(
+            (m) => !expiredIdSet.has(m.id) && !isExpired24hVideoMessage(m)
+          );
+          if (next.length !== prev.length && currentUserRef.current) {
+            saveCachedAppState({
+              uid: sessionUserId,
+              currentUser: currentUserRef.current,
+              profiles: profilesRef.current,
+              requests: requestsRef.current,
+              messages: next,
+              acceptedChats: cachedAcceptedChatsRef.current,
+              savedAt: Date.now(),
+            });
+          }
+          return next.length === prev.length ? prev : next;
+        });
+      }
+
+      return localPurgeRes;
+    };
+
+    // Immediately sweep expired >24h local video cache & snapshots on app open/unlock
+    void pruneLocalExpiredVideosState();
+
     const runExpiredVideoPurge = async () => {
       if (!active) return;
+      await pruneLocalExpiredVideosState();
       await cleanupExpiredVerificationVideos().catch(() => undefined);
       const activeUser = currentUserRef.current;
       const canRunAuto30dBackup =
@@ -4528,7 +4577,9 @@ export default function App() {
 
       const [chatVideoRes, broadcastMediaRes, safeCheckInRes, oldChatAutoRes] =
         await Promise.all([
-          cleanupExpiredChatVideos().catch(() => null),
+          cleanupExpiredChatVideos({ includeVerificationVideos: false }).catch(
+            () => null
+          ),
           cleanupExpiredBroadcastMedia().catch(() => null),
           cleanupExpiredSafeCheckInSelfies().catch(() => null),
           canRunAuto30dBackup && activeUser
@@ -7622,7 +7673,7 @@ export default function App() {
     });
     void listRestoredMessages(sessionUserId).then((rows) => {
       if (!cancelled) {
-        setRestoredMessages(rows);
+        setRestoredMessages(rows.filter((r) => !isExpired24hVideoMessage(r)));
       }
     });
     return () => {
@@ -7707,8 +7758,9 @@ export default function App() {
       }
 
       if (
-        m.media_expires_at &&
-        new Date(m.media_expires_at).getTime() <= Date.now()
+        (m.media_expires_at &&
+          new Date(m.media_expires_at).getTime() <= Date.now()) ||
+        isExpired24hVideoMessage(m)
       ) {
         return false;
       }
@@ -7805,8 +7857,7 @@ export default function App() {
               });
               if (saved) autoCachedAttemptedRef.current.add(attemptKey);
             } else if (isVideoMedia(msg)) {
-              // Resumable chunked fetch for <=30s chat videos so they remain playable
-              // on this device even after Supabase auto-deletes cloud storage at 24h
+              // Resumable chunked fetch for <=30s chat videos (cached for up to 24h auto-delete window)
               const res = await fetchMediaBlobResumable(mediaUrl, {
                 ownerUid: uid,
                 messageId: msg.id,
@@ -7829,10 +7880,6 @@ export default function App() {
               });
               if (saved) {
                 autoCachedAttemptedRef.current.add(attemptKey);
-                await putRestoredMessages(uid, [msg]);
-                setRestoredMessages((prev) =>
-                  prev.some((r) => r.id === msg.id) ? prev : [...prev, msg]
-                );
               }
             } else {
               // Resumable fetch + strict brand watermark BEFORE storing locally
@@ -12462,8 +12509,8 @@ export default function App() {
         }
       }
 
-      // If Auto-Download Media is ON, cache the sender's own uploaded video locally immediately
-      // so it stays playable offline even after 24h Supabase cloud auto-delete without re-fetching.
+      // If Auto-Download Media is ON, cache the sender's own uploaded video locally
+      // for offline playback within its 24h lifetime (without persisting past 24h).
       if (
         autoCacheMediaEnabled &&
         finalMedia?.videoBlob &&
@@ -12481,10 +12528,6 @@ export default function App() {
         }).then((ok) => {
           if (!ok) return;
           autoCachedAttemptedRef.current.add(`${senderUid}::${saved.id}`);
-          void putRestoredMessages(senderUid, [saved]);
-          setRestoredMessages((prev) =>
-            prev.some((r) => r.id === saved.id) ? prev : [...prev, saved]
-          );
         });
       }
 

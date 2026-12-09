@@ -128,6 +128,33 @@ function getBucketItemSizeBytes(item: unknown): number {
   return Number.isFinite(parsed) && parsed > 0 ? parsed : 0;
 }
 
+async function listAllBucketFolderEntries(
+  bucketName: string,
+  folderPath: string
+) {
+  const PAGE_SIZE = 200;
+  const MAX_PAGES = 50;
+  const allEntries: Array<{
+    id: string | null;
+    name: string;
+    created_at?: string | null;
+    updated_at?: string | null;
+    metadata?: unknown;
+  }> = [];
+
+  for (let page = 0; page < MAX_PAGES; page += 1) {
+    const offset = page * PAGE_SIZE;
+    const { data, error } = await supabase.storage
+      .from(bucketName)
+      .list(folderPath, { limit: PAGE_SIZE, offset });
+    if (error || !Array.isArray(data) || data.length === 0) break;
+    allEntries.push(...data);
+    if (data.length < PAGE_SIZE) break;
+  }
+
+  return allEntries;
+}
+
 async function listExpiredBucketFiles(
   bucketName: string,
   cutoffMs: number,
@@ -137,40 +164,32 @@ async function listExpiredBucketFiles(
   const protectSos = options?.protectSosSubfolders ?? false;
 
   try {
-    const { data: rootEntries, error: rootErr } = await supabase.storage
-      .from(bucketName)
-      .list('', { limit: 200 });
+    const folderQueue: string[] = [''];
+    const visitedFolders = new Set<string>();
 
-    if (rootErr || !rootEntries) return expiredEntries;
+    while (folderQueue.length > 0) {
+      const currentFolder = folderQueue.shift() ?? '';
+      if (visitedFolders.has(currentFolder)) continue;
+      visitedFolders.add(currentFolder);
 
-    for (const entry of rootEntries) {
-      if (!entry.name) continue;
-      const isFolder = entry.id === null;
-      if (isFolder) {
-        if (protectSos && entry.name.toLowerCase() === 'sos') continue;
-        const { data: childEntries } = await supabase.storage
-          .from(bucketName)
-          .list(entry.name, { limit: 200 });
-        if (childEntries) {
-          for (const child of childEntries) {
-            if (child.id === null && protectSos && child.name.toLowerCase() === 'sos') {
-              continue;
-            }
-            const fullPath = `${entry.name}/${child.name}`;
-            if (protectSos && isProtectedSosStoragePath(fullPath)) continue;
-            if (child.name && child.id !== null && isObjectOlderThan(child, cutoffMs)) {
-              expiredEntries.push({
-                path: fullPath,
-                sizeBytes: getBucketItemSizeBytes(child),
-              });
-            }
-          }
+      const entries = await listAllBucketFolderEntries(bucketName, currentFolder);
+      for (const entry of entries) {
+        if (!entry.name) continue;
+        const fullPath = currentFolder
+          ? `${currentFolder}/${entry.name}`
+          : entry.name;
+        const isFolder = entry.id === null;
+
+        if (isFolder) {
+          if (protectSos && entry.name.toLowerCase() === 'sos') continue;
+          folderQueue.push(fullPath);
+          continue;
         }
-      } else {
-        if (protectSos && isProtectedSosStoragePath(entry.name)) continue;
+
+        if (protectSos && isProtectedSosStoragePath(fullPath)) continue;
         if (isObjectOlderThan(entry, cutoffMs)) {
           expiredEntries.push({
-            path: entry.name,
+            path: fullPath,
             sizeBytes: getBucketItemSizeBytes(entry),
           });
         }
@@ -784,14 +803,21 @@ export interface ChatVideoCleanupResult {
   deletedStorageFiles: number;
   deletedDbMessages: number;
   freedBytes: number;
+  verificationVideosRemoved?: number;
+  verificationDbCleared?: number;
   error: string | null;
 }
 
 /**
  * Permanently deletes chat videos older than 24 hours from BOTH
- * Supabase Storage (`chat-media`) and the `public.messages` table.
+ * Supabase Storage (`chat-media`) and the `public.messages` table,
+ * and (by default) also purges expired >24h `verification_videos` rows/files.
  */
-export async function cleanupExpiredChatVideos(): Promise<ChatVideoCleanupResult> {
+export async function cleanupExpiredChatVideos(options?: {
+  includeVerificationVideos?: boolean;
+}): Promise<ChatVideoCleanupResult> {
+  const includeVerificationVideos =
+    options?.includeVerificationVideos ?? true;
   const cutoff24hMs = Date.now() - ONE_DAY_MS;
   const cutoff24hIso = new Date(cutoff24hMs).toISOString();
   const nowIso = new Date().toISOString();
@@ -800,6 +826,10 @@ export async function cleanupExpiredChatVideos(): Promise<ChatVideoCleanupResult
   let deletedDbMessages = 0;
 
   try {
+    const verificationPromise = includeVerificationVideos
+      ? cleanupExpiredVerificationVideos().catch(() => null)
+      : Promise.resolve(null);
+
     const { data: expiredCandidates, error: queryErr } = await supabase
       .from('messages')
       .select('id, media_url, media_path, media_expires_at, created_at')
@@ -864,11 +894,16 @@ export async function cleanupExpiredChatVideos(): Promise<ChatVideoCleanupResult
       }
     }
 
+    const verRes = await verificationPromise;
+
     return {
-      deletedStorageFiles: storageResult.removed,
+      deletedStorageFiles:
+        storageResult.removed + (verRes?.deletedStorageFiles ?? 0),
       deletedDbMessages,
-      freedBytes: storageResult.freedBytes,
-      error: storageResult.error,
+      freedBytes: storageResult.freedBytes + (verRes?.freedBytes ?? 0),
+      verificationVideosRemoved: verRes?.deletedStorageFiles ?? 0,
+      verificationDbCleared: verRes?.clearedDbRecords ?? 0,
+      error: storageResult.error || verRes?.error || null,
     };
   } catch (err) {
     return {
@@ -1024,7 +1059,9 @@ export async function runFullMediaStorageCleanup(options?: {
   const verRes = await cleanupExpiredVerificationVideos();
   if (verRes.error) errors.push(verRes.error);
 
-  const videoRes = await cleanupExpiredChatVideos();
+  const videoRes = await cleanupExpiredChatVideos({
+    includeVerificationVideos: false,
+  });
   if (videoRes.error) errors.push(videoRes.error);
 
   const broadcastRes = await cleanupExpiredBroadcastMedia();

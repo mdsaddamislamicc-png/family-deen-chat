@@ -78,13 +78,13 @@ import {
   getCachedVideoDuration,
   getCachedVideoPoster,
   hasDownloadedDeviceMedia,
+  isExpired24hVideoMessage,
   listCachedMediaByPeer,
   MAX_CACHEABLE_ITEM_BYTES,
   MAX_CACHEABLE_VIDEO_BYTES,
   MEDIA_CACHE_UPDATED_EVENT,
   probeRemoteMediaSizeBytes,
   putCachedMedia,
-  putRestoredMessages,
   recordDownloadedDeviceMedia,
   saveMediaBlobToDeviceDownloads,
   setCachedVideoDuration,
@@ -1543,7 +1543,7 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
       }
       const cached = cachedMediaByMsgId[msg.id];
       const isVid = cached ? cached.kind === 'video' : isVideoMedia(msg);
-      if (!isVid) continue;
+      if (!isVid || isExpired24hVideoMessage(msg)) continue;
 
       const existingDur = getCachedVideoDuration(msg.id);
       if (existingDur && !videoDurationByMsgId[msg.id]) {
@@ -1784,7 +1784,7 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
           .toLowerCase();
 
       if (kind === 'video' || isWatermarked) {
-        const stored = await putCachedMedia(currentUser.id, {
+        await putCachedMedia(currentUser.id, {
           messageId: msg.id,
           peerId: peer.id,
           kind,
@@ -1796,9 +1796,6 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
               ? `FamilyDeenChat_video_${shortId}.mp4`
               : `FamilyDeenChat_photo_${shortId}.jpg`,
         });
-        if (stored && kind === 'video') {
-          void putRestoredMessages(currentUser.id, [msg]);
-        }
       }
 
       // Optimistically capture crisp local poster + duration if video
@@ -2577,15 +2574,16 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
           savedToPublic: res.savedToPublic,
         });
         notifyUser(`Saved to Phone Downloads (${savedName})`);
-        // Also retain manually downloaded video in local IndexedDB cache so it remains
-        // watchable inside chat even after 24-hour Supabase cloud auto-delete.
+        // Also retain manually downloaded video in local IndexedDB cache for up to 24 hours
+        // while its 24-hour window is still active.
         if (
           isVideo &&
           !localBlob &&
+          !isExpired24hVideoMessage(msg) &&
           blob.size > 0 &&
           blob.size <= MAX_CACHEABLE_VIDEO_BYTES
         ) {
-          const cachedOk = await putCachedMedia(currentUser.id, {
+          await putCachedMedia(currentUser.id, {
             messageId: msg.id,
             peerId: peer.id,
             kind: 'video',
@@ -2594,9 +2592,6 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
             isWatermarked: false,
             fileName: savedName,
           });
-          if (cachedOk) {
-            void putRestoredMessages(currentUser.id, [msg]);
-          }
         }
       } else if (!res.cancelled) {
         notifyUser(
@@ -4452,9 +4447,6 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
             const resolvedMediaUrl =
               cachedEntry?.objectUrl || msg.media_url || null;
             const mediaBroken = brokenMediaIds[msg.id];
-            const mediaExpired =
-              msg.media_expires_at &&
-              new Date(msg.media_expires_at).getTime() <= linkNowMs;
             const isAudio = cachedEntry
               ? cachedEntry.kind === 'voice'
               : isVoiceNoteMedia(msg);
@@ -4464,10 +4456,18 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
             const isVideo = cachedEntry
               ? cachedEntry.kind === 'video'
               : !isAudio && !isPdf && isVideoMedia(msg);
-            const hasLocalCachedMedia = Boolean(cachedEntry?.objectUrl);
+            const mediaExpired = Boolean(
+              (msg.media_expires_at &&
+                new Date(msg.media_expires_at).getTime() <= linkNowMs) ||
+                (isVideo && isExpired24hVideoMessage(msg, linkNowMs))
+            );
+            const hasLocalCachedMedia = Boolean(
+              cachedEntry?.objectUrl && !(isVideo && mediaExpired)
+            );
             const showMedia = Boolean(
               !isMsgDeleted &&
                 resolvedMediaUrl &&
+                !(isVideo && mediaExpired) &&
                 (hasLocalCachedMedia || (!mediaExpired && !mediaBroken))
             );
             const isSelected = selectedMessageIds.includes(msg.id);
@@ -5395,7 +5395,7 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
                       })()}
 
                       {!hasLocalCachedMedia &&
-                        msg.media_url &&
+                        (msg.media_url || Boolean(isVideo && mediaExpired)) &&
                         (mediaBroken || mediaExpired) && (() => {
                           const is24hExpiry =
                             isVideo ||
@@ -5427,18 +5427,21 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
                               }`}
                             >
                               <Clock className="w-3.5 h-3.5 shrink-0" />
-                              {isPdf
-                                ? 'PDF document'
-                                : isAudio
-                                  ? 'Voice note'
-                                  : isVideo
-                                    ? 'Video'
-                                    : 'Photo'}{' '}
-                              removed after{' '}
-                              {is24hExpiry
-                                ? '24-hour'
-                                : `${CHAT_MEDIA_TTL_DAYS}-day`}{' '}
-                              storage cleanup
+                              {isVideo && is24hExpiry
+                                ? 'Video removed after 24-hour auto-delete'
+                                : `${
+                                    isPdf
+                                      ? 'PDF document'
+                                      : isAudio
+                                        ? 'Voice note'
+                                        : isVideo
+                                          ? 'Video'
+                                          : 'Photo'
+                                  } removed after ${
+                                    is24hExpiry
+                                      ? '24-hour'
+                                      : `${CHAT_MEDIA_TTL_DAYS}-day`
+                                  } storage cleanup`}
                             </p>
                           );
                         })()}
@@ -6581,7 +6584,12 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
       {/* Full-Screen Photo & Video Lightbox Player */}
       {lightboxMessage &&
         (cachedMediaByMsgId[lightboxMessage.id]?.objectUrl ||
-          lightboxMessage.media_url) && (() => {
+          lightboxMessage.media_url) &&
+        !(
+          (cachedMediaByMsgId[lightboxMessage.id]?.kind === 'video' ||
+            isVideoMedia(lightboxMessage)) &&
+          isExpired24hVideoMessage(lightboxMessage, linkNowMs)
+        ) && (() => {
           const lbCached = cachedMediaByMsgId[lightboxMessage.id];
           const lbSrc = stripVideoPreviewFragment(
             lbCached?.objectUrl || lightboxMessage.media_url || ''
