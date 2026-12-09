@@ -6,8 +6,8 @@ import {
   MessagePayload,
   onMessage,
 } from 'firebase/messaging';
+import { restoreNativeAuthSessionBackup } from './authPersistence';
 import {
-  buildBackendApiUrl,
   getBackendApiBaseUrl,
   getNativeAndroidPushPermissionStatus,
   isCapacitorPluginAvailable,
@@ -19,7 +19,7 @@ import {
   showNativeAndroidTestNotification,
   subscribeNativeAndroidPushEvents,
 } from './capacitorBridge';
-import { supabase } from './supabase';
+import { supabase, SUPABASE_URL } from './supabase';
 
 declare global {
   interface Window {
@@ -40,6 +40,10 @@ export interface FirebaseWebConfig {
 const LAST_FCM_TOKEN_STORAGE_KEY = 'fdc_last_fcm_token';
 const FCM_SW_URL = '/firebase-messaging-sw.js';
 const FCM_SW_SCOPE = '/firebase-cloud-messaging-push-scope';
+const DEFAULT_NATIVE_EXPRESS_BACKEND_URL =
+  'https://ais-pre-77g5b7h4di6qyyam4sjm3o-136959007052.asia-northeast1.run.app';
+const PRESENCE_PUSH_SQL_HINT =
+  'Super Admin Dashboard -> Database & SQL -> Presence & Push Notifications SQL run karein.';
 
 function cleanConfigVal(val: string | undefined | null): string {
   if (!val) return '';
@@ -49,6 +53,282 @@ function cleanConfigVal(val: string | undefined | null): string {
     .trim()
     .replace(/^["'`]+|["'`,;]+$/g, '')
     .trim();
+}
+
+function isSupabaseProjectHostname(hostname: string): boolean {
+  const host = hostname.trim().toLowerCase();
+  if (!host) return false;
+  if (host.endsWith('.supabase.co') || host.endsWith('.supabase.in')) {
+    return true;
+  }
+  try {
+    const supabaseHost = new URL(SUPABASE_URL).hostname.toLowerCase();
+    if (supabaseHost && host === supabaseHost) {
+      return true;
+    }
+  } catch {
+    // ignore malformed SUPABASE_URL
+  }
+  return false;
+}
+
+function normalizeValidExpressBackendOrigin(
+  rawUrl: string | undefined | null,
+  isNative: boolean
+): string | null {
+  const cleaned = cleanConfigVal(rawUrl).replace(/\/+$/, '');
+  if (!cleaned) return null;
+  try {
+    const parsed = new URL(cleaned);
+    const proto = parsed.protocol.toLowerCase();
+    const host = parsed.hostname.toLowerCase();
+    if (proto !== 'https:' && proto !== 'http:') {
+      return null;
+    }
+    if (isSupabaseProjectHostname(host)) {
+      return null;
+    }
+    if (
+      isNative &&
+      (host === 'localhost' || host === '127.0.0.1' || host === '0.0.0.0')
+    ) {
+      return null;
+    }
+    return parsed.origin;
+  } catch {
+    return null;
+  }
+}
+
+export function getPushBackendBaseUrl(): string {
+  const isNative = isNativeAndroidApk();
+  const candidates: Array<string | undefined | null> = [
+    import.meta.env?.VITE_API_BASE_URL,
+    getBackendApiBaseUrl(),
+  ];
+
+  for (const candidate of candidates) {
+    const valid = normalizeValidExpressBackendOrigin(candidate, isNative);
+    if (valid) {
+      return valid;
+    }
+  }
+
+  if (isNative) {
+    return DEFAULT_NATIVE_EXPRESS_BACKEND_URL;
+  }
+
+  if (typeof window !== 'undefined' && window.location?.origin) {
+    const originValid = normalizeValidExpressBackendOrigin(
+      window.location.origin,
+      false
+    );
+    if (originValid) {
+      return originValid;
+    }
+  }
+
+  return '';
+}
+
+export function buildPushBackendUrl(path: string): string | null {
+  const normalizedPath = path.startsWith('/') ? path : `/${path}`;
+  const base = getPushBackendBaseUrl();
+  if (isNativeAndroidApk() && !base) {
+    return null;
+  }
+  return base ? `${base}${normalizedPath}` : normalizedPath;
+}
+
+async function resolvePushAuthAccessToken(
+  forceRefresh = false
+): Promise<string | null> {
+  try {
+    if (!forceRefresh) {
+      const {
+        data: { session },
+      } = await supabase.auth.getSession();
+      const token = session?.access_token?.trim() || '';
+      const nowSec = Math.floor(Date.now() / 1000);
+      const isExpiringSoon =
+        typeof session?.expires_at === 'number' &&
+        session.expires_at <= nowSec + 45;
+      if (token && !isExpiringSoon) {
+        return token;
+      }
+    }
+
+    const refreshed = await supabase.auth.refreshSession().catch(() => null);
+    const refreshedToken =
+      refreshed?.data?.session?.access_token?.trim() || '';
+    if (refreshedToken) {
+      return refreshedToken;
+    }
+
+    await restoreNativeAuthSessionBackup(supabase.auth, {
+      force: true,
+      refreshIfExpiring: true,
+    }).catch(() => undefined);
+
+    const {
+      data: { session: recoveredSession },
+    } = await supabase.auth.getSession();
+    const recoveredToken = recoveredSession?.access_token?.trim() || '';
+    if (recoveredToken) {
+      return recoveredToken;
+    }
+
+    const secondRefresh = await supabase.auth.refreshSession().catch(() => null);
+    return secondRefresh?.data?.session?.access_token?.trim() || null;
+  } catch {
+    return null;
+  }
+}
+
+function formatPushTokenDbError(err: {
+  code?: string | null;
+  message?: string | null;
+}): string {
+  const code = (err.code || '').trim();
+  const message =
+    (err.message || '').trim() || 'Supabase user_push_tokens error.';
+  const lower = message.toLowerCase();
+  const isRlsOrMissingTable =
+    code === '42501' ||
+    code === '42P01' ||
+    code === 'PGRST205' ||
+    lower.includes('row-level security') ||
+    lower.includes('rls') ||
+    lower.includes('permission denied') ||
+    lower.includes('user_push_tokens');
+  if (isRlsOrMissingTable) {
+    return `${PRESENCE_PUSH_SQL_HINT} (${code ? `[${code}] ` : ''}${message})`;
+  }
+  return `${code ? `[${code}] ` : ''}${message}`;
+}
+
+function isSchemaColumnOrConflictError(err: {
+  code?: string | null;
+  message?: string | null;
+}): boolean {
+  const code = (err.code || '').trim();
+  const msg = (err.message || '').toLowerCase();
+  return (
+    code === 'PGRST204' ||
+    code === '42703' ||
+    code === '42P10' ||
+    msg.includes('could not find') ||
+    msg.includes('column') ||
+    msg.includes('on conflict') ||
+    msg.includes('no unique or exclusion constraint')
+  );
+}
+
+async function upsertPushTokenToSupabase(params: {
+  userId: string;
+  token: string;
+  isNativeAndroid: boolean;
+  platformValue?: string;
+}): Promise<{ ok: boolean; error: string | null }> {
+  const { userId, token, isNativeAndroid } = params;
+  if (!userId || !token) {
+    return { ok: false, error: 'Missing userId or FCM token.' };
+  }
+
+  await resolvePushAuthAccessToken(false);
+
+  const nowIso = new Date().toISOString();
+  const webPlatform = params.platformValue || getDevicePlatform();
+  const runAttempts: Array<
+    () => ReturnType<ReturnType<typeof supabase.from>['upsert']>
+  > = isNativeAndroid
+    ? [
+        () =>
+          supabase.from('user_push_tokens').upsert(
+            {
+              user_id: userId,
+              token,
+              platform: 'android',
+              updated_at: nowIso,
+            },
+            { onConflict: 'user_id,token' }
+          ),
+        () =>
+          supabase.from('user_push_tokens').upsert(
+            {
+              user_id: userId,
+              token,
+              device_platform: 'android',
+              updated_at: nowIso,
+            },
+            { onConflict: 'token' }
+          ),
+        () =>
+          supabase.from('user_push_tokens').upsert(
+            {
+              user_id: userId,
+              token,
+              platform: 'android',
+              updated_at: nowIso,
+            },
+            { onConflict: 'token' }
+          ),
+        () =>
+          supabase.from('user_push_tokens').upsert(
+            {
+              user_id: userId,
+              token,
+              device_platform: 'android',
+              updated_at: nowIso,
+            },
+            { onConflict: 'user_id,token' }
+          ),
+      ]
+    : [
+        () =>
+          supabase.from('user_push_tokens').upsert(
+            {
+              user_id: userId,
+              token,
+              device_platform: webPlatform,
+              updated_at: nowIso,
+            },
+            { onConflict: 'token' }
+          ),
+        () =>
+          supabase.from('user_push_tokens').upsert(
+            {
+              user_id: userId,
+              token,
+              platform: webPlatform,
+              updated_at: nowIso,
+            },
+            { onConflict: 'user_id,token' }
+          ),
+      ];
+
+  let lastError: { code?: string | null; message?: string | null } | null =
+    null;
+
+  for (const runAttempt of runAttempts) {
+    const { error } = await runAttempt();
+
+    if (!error) {
+      return { ok: true, error: null };
+    }
+
+    lastError = error;
+    if (!isSchemaColumnOrConflictError(error)) {
+      break;
+    }
+  }
+
+  return {
+    ok: false,
+    error: formatPushTokenDbError(
+      lastError || { message: 'Supabase user_push_tokens upsert failed.' }
+    ),
+  };
 }
 
 export function getFirebaseWebConfig(): FirebaseWebConfig {
@@ -94,7 +374,7 @@ export function isFirebaseClientConfigured(): boolean {
 export async function ensureRuntimeFirebaseConfig(): Promise<FirebaseWebConfig> {
   if (typeof window !== 'undefined' && !isNativeAndroidApk()) {
     try {
-      const cfgUrl = buildBackendApiUrl('/api/firebase-config') || '/api/firebase-config';
+      const cfgUrl = buildPushBackendUrl('/api/firebase-config') || '/api/firebase-config';
       const resp = await fetch(cfgUrl, {
         cache: 'no-store',
         signal: AbortSignal.timeout(4000),
@@ -348,17 +628,13 @@ export async function enablePushNotificationsForUser(
       }
       if (nativeRes.token) {
         persistLocalFcmToken(nativeRes.token);
-        const { error } = await supabase.from('user_push_tokens').upsert(
-          {
-            user_id: userId,
-            token: nativeRes.token,
-            device_platform: 'android-apk',
-            updated_at: new Date().toISOString(),
-          },
-          { onConflict: 'token' }
-        );
+        const upsertRes = await upsertPushTokenToSupabase({
+          userId,
+          token: nativeRes.token,
+          isNativeAndroid: true,
+        });
         await supersedeWebPushTokensForUser(userId);
-        if (!error) {
+        if (upsertRes.ok) {
           try {
             window.localStorage.setItem('fdc_push_enabled', 'true');
           } catch {
@@ -369,8 +645,8 @@ export async function enablePushNotificationsForUser(
           enabled: true,
           permission: 'granted',
           token: nativeRes.token,
-          message: error
-            ? `Notifications allowed, token save warning: ${error.message}`
+          message: !upsertRes.ok
+            ? `Notifications allowed, token save warning: ${upsertRes.error}`
             : 'Android APK push notifications enabled!',
         };
       }
@@ -534,18 +810,12 @@ export async function syncExistingPushTokenIfGranted(
       if (nativeRes.token) {
         await supersedeWebPushTokensForUser(userId);
         persistLocalFcmToken(nativeRes.token);
-        const { error: upsertErr } = await supabase
-          .from('user_push_tokens')
-          .upsert(
-            {
-              user_id: userId,
-              token: nativeRes.token,
-              device_platform: 'android-apk',
-              updated_at: new Date().toISOString(),
-            },
-            { onConflict: 'token' }
-          );
-        if (!upsertErr) {
+        const upsertRes = await upsertPushTokenToSupabase({
+          userId,
+          token: nativeRes.token,
+          isNativeAndroid: true,
+        });
+        if (upsertRes.ok) {
           try {
             window.localStorage.setItem('fdc_push_enabled', 'true');
           } catch {
@@ -767,26 +1037,40 @@ export async function triggerServerPushNotification(params: {
   urgentAlarm?: boolean;
 }): Promise<void> {
   try {
-    const {
-      data: { session },
-    } = await supabase.auth.getSession();
-    const token = session?.access_token;
+    let token = await resolvePushAuthAccessToken(false);
     if (!token) return;
 
-    const sendPushUrl = buildBackendApiUrl('/api/send-push');
+    const sendPushUrl = buildPushBackendUrl('/api/send-push');
     if (!sendPushUrl) return;
 
-    const resp = await fetch(sendPushUrl, {
+    const requestBody = JSON.stringify({
+      ...params,
+      body: params.body ?? '',
+    });
+
+    let resp = await fetch(sendPushUrl, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
         Authorization: `Bearer ${token}`,
       },
-      body: JSON.stringify({
-        ...params,
-        body: params.body ?? '',
-      }),
+      body: requestBody,
     });
+
+    if (resp.status === 401) {
+      const refreshedToken = await resolvePushAuthAccessToken(true);
+      if (refreshedToken && refreshedToken !== token) {
+        token = refreshedToken;
+        resp = await fetch(sendPushUrl, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${token}`,
+          },
+          body: requestBody,
+        });
+      }
+    }
 
     if (!resp.ok) {
       const errBody = await resp.text().catch(() => '');
@@ -917,7 +1201,7 @@ export async function runPushDiagnostics(
   const origin = typeof window !== 'undefined' ? window.location.origin : '';
   const platform = getDevicePlatform();
   const isNativeApp = isNativeAndroidApk();
-  const backendBaseUrl = getBackendApiBaseUrl() || null;
+  const backendBaseUrl = getPushBackendBaseUrl() || null;
   const userAgent =
     typeof navigator !== 'undefined' ? navigator.userAgent : 'unknown';
 
@@ -929,7 +1213,7 @@ export async function runPushDiagnostics(
     let runtimeFetchOk = false;
     let runtimeFetchError: string | null = null;
     let serverAdminConfigured: boolean | null = null;
-    const runtimeCfgUrl = buildBackendApiUrl('/api/firebase-config');
+    const runtimeCfgUrl = buildPushBackendUrl('/api/firebase-config');
     if (runtimeCfgUrl) {
       try {
         const resp = await fetch(runtimeCfgUrl, {
@@ -998,14 +1282,25 @@ export async function runPushDiagnostics(
     let dbError: string | null = null;
 
     if (userId) {
+      let nativeUpsertHint: string | null = null;
+      if (liveToken && notificationPermission === 'granted') {
+        const syncRes = await upsertPushTokenToSupabase({
+          userId,
+          token: liveToken,
+          isNativeAndroid: true,
+        });
+        if (!syncRes.ok && syncRes.error) {
+          nativeUpsertHint = syncRes.error;
+        }
+      }
       try {
         const { data, error } = await supabase
           .from('user_push_tokens')
-          .select('token, device_platform, updated_at')
+          .select('token, updated_at')
           .eq('user_id', userId);
 
         if (error) {
-          dbError = `${error.code ? `[${error.code}] ` : ''}${error.message}`;
+          dbError = formatPushTokenDbError(error);
           dbTokenSaved = false;
         } else {
           const rows = Array.isArray(data) ? data : [];
@@ -1015,6 +1310,9 @@ export async function runPushDiagnostics(
             dbCurrentTokenMatch = rows.some((r) => r.token === liveToken);
           } else {
             dbCurrentTokenMatch = null;
+          }
+          if (nativeUpsertHint && !dbCurrentTokenMatch) {
+            dbError = nativeUpsertHint;
           }
         }
       } catch (err) {
@@ -1091,7 +1389,7 @@ export async function runPushDiagnostics(
   let runtimeFetchOk = false;
   let runtimeFetchError: string | null = null;
   let serverAdminConfigured: boolean | null = null;
-  const runtimeCfgUrl = buildBackendApiUrl('/api/firebase-config');
+  const runtimeCfgUrl = buildPushBackendUrl('/api/firebase-config');
   if (typeof window !== 'undefined' && runtimeCfgUrl) {
     try {
       const resp = await fetch(runtimeCfgUrl, {
@@ -1280,11 +1578,11 @@ export async function runPushDiagnostics(
     try {
       const { data, error } = await supabase
         .from('user_push_tokens')
-        .select('token, device_platform, updated_at')
+        .select('token, updated_at')
         .eq('user_id', userId);
 
       if (error) {
-        dbError = `${error.code ? `[${error.code}] ` : ''}${error.message}`;
+        dbError = formatPushTokenDbError(error);
         dbTokenSaved = false;
       } else {
         const rows = Array.isArray(data) ? data : [];
@@ -1444,23 +1742,21 @@ export async function testTokenAndSendSamplePush(params: {
   }
 
   try {
-    const { error } = await supabase.from('user_push_tokens').upsert(
-      {
-        user_id: params.userId,
-        token: fcmToken,
-        device_platform: getDevicePlatform(),
-        updated_at: new Date().toISOString(),
-      },
-      { onConflict: 'token' }
-    );
-    if (error) {
-      upsertError = `${error.code ? `[${error.code}] ` : ''}${error.message}`;
-    } else {
+    const upsertRes = await upsertPushTokenToSupabase({
+      userId: params.userId,
+      token: fcmToken,
+      isNativeAndroid: isNativeAndroidApk(),
+    });
+    if (upsertRes.ok) {
       upsertOk = true;
+    } else {
+      upsertError = upsertRes.error;
     }
   } catch (err) {
     upsertError =
-      err instanceof Error ? err.message : 'Supabase user_push_tokens upsert failed.';
+      err instanceof Error
+        ? err.message
+        : 'Supabase user_push_tokens upsert failed.';
   }
 
   const triggerNativeLocalFallback = async (
@@ -1501,10 +1797,7 @@ export async function testTokenAndSendSamplePush(params: {
   };
 
   try {
-    const {
-      data: { session },
-    } = await supabase.auth.getSession();
-    const accessToken = session?.access_token;
+    let accessToken = await resolvePushAuthAccessToken(false);
     if (!accessToken) {
       return {
         testedAt,
@@ -1515,14 +1808,15 @@ export async function testTokenAndSendSamplePush(params: {
         upsertOk,
         upsertError,
         serverResponse: null,
-        error: 'Missing Supabase session access token.',
+        error:
+          'Missing Supabase session access token (refreshSession also returned no active session). Please sign in again.',
       };
     }
 
-    const sendPushUrl = buildBackendApiUrl('/api/send-push');
+    const sendPushUrl = buildPushBackendUrl('/api/send-push');
     if (!sendPushUrl) {
       const fallbackResult = await triggerNativeLocalFallback(
-        'VITE_API_BASE_URL is not configured in this APK build.'
+        'Backend API URL is not configured in this APK build.'
       );
       if (fallbackResult) return fallbackResult;
       return {
@@ -1534,26 +1828,44 @@ export async function testTokenAndSendSamplePush(params: {
         upsertOk,
         upsertError,
         serverResponse: null,
-        error: 'VITE_API_BASE_URL is not configured for APK backend push.',
+        error: 'Backend API URL is not configured for APK backend push.',
       };
     }
 
-    const resp = await fetch(sendPushUrl, {
+    const requestBody = JSON.stringify({
+      receiverId: params.userId,
+      senderId: params.userId,
+      senderName: params.senderName,
+      title: 'Family Deen Chat · Test Push',
+      body: `Test notification delivered at ${new Date().toLocaleTimeString()}`,
+      eventType: 'message',
+    });
+
+    let resp = await fetch(sendPushUrl, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
         Authorization: `Bearer ${accessToken}`,
       },
       signal: AbortSignal.timeout(8000),
-      body: JSON.stringify({
-        receiverId: params.userId,
-        senderId: params.userId,
-        senderName: params.senderName,
-        title: 'Family Deen Chat · Test Push',
-        body: `Test notification delivered at ${new Date().toLocaleTimeString()}`,
-        eventType: 'message',
-      }),
+      body: requestBody,
     });
+
+    if (resp.status === 401) {
+      const refreshedToken = await resolvePushAuthAccessToken(true);
+      if (refreshedToken && refreshedToken !== accessToken) {
+        accessToken = refreshedToken;
+        resp = await fetch(sendPushUrl, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${accessToken}`,
+          },
+          signal: AbortSignal.timeout(8000),
+          body: requestBody,
+        });
+      }
+    }
 
     const rawText = await resp.text();
     const isHtmlResponse = rawText.trim().toLowerCase().startsWith('<!doctype');
