@@ -24,4 +24,4 @@ jobs:
       - name: Deploy send-push Edge Function
         env:
           SUPABASE_ACCESS_TOKEN: ${{ secrets.SUPABASE_DEPLOY_TOKEN }}
-        run: supabase functions deploy send-push --no-verify-jwt --project-ref phwjkqscarbeykadtsyj
+        run: supabase functions deploy send-push --no-verify-jwt --project-ref phwjkqscarbeykadtsyj --yes
