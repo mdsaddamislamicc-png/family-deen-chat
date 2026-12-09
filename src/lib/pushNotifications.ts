@@ -19,7 +19,7 @@ import {
   showNativeAndroidTestNotification,
   subscribeNativeAndroidPushEvents,
 } from './capacitorBridge';
-import { supabase, SUPABASE_URL } from './supabase';
+import { supabase, SUPABASE_ANON_KEY, SUPABASE_URL } from './supabase';
 
 declare global {
   interface Window {
@@ -38,12 +38,18 @@ export interface FirebaseWebConfig {
 }
 
 const LAST_FCM_TOKEN_STORAGE_KEY = 'fdc_last_fcm_token';
+const PRODUCTION_SERVER_URL_STORAGE_KEY = 'fdc_production_server_url';
+const PRODUCTION_SERVER_URL_SETTING_KEY = 'production_server_url';
 const FCM_SW_URL = '/firebase-messaging-sw.js';
 const FCM_SW_SCOPE = '/firebase-cloud-messaging-push-scope';
 const DEFAULT_NATIVE_EXPRESS_BACKEND_URL =
-  'https://ais-pre-77g5b7h4di6qyyam4sjm3o-136959007052.asia-northeast1.run.app';
+  'https://ais-dev-77g5b7h4di6qyyam4sjm3o-136959007052.asia-northeast1.run.app';
 const PRESENCE_PUSH_SQL_HINT =
   'Super Admin Dashboard -> Database & SQL -> Presence & Push Notifications SQL run karein.';
+
+let lastHydratedServerUrlAtMs = 0;
+let lastDeliveryAckAtMs = 0;
+let inFlightDeliveryAck: Promise<boolean> | null = null;
 
 function cleanConfigVal(val: string | undefined | null): string {
   if (!val) return '';
@@ -53,6 +59,10 @@ function cleanConfigVal(val: string | undefined | null): string {
     .trim()
     .replace(/^["'`]+|["'`,;]+$/g, '')
     .trim();
+}
+
+function isBlockedTemporaryPreviewUrl(value: string): boolean {
+  return value.trim().toLowerCase().includes('ais-pre-');
 }
 
 function isSupabaseProjectHostname(hostname: string): boolean {
@@ -77,7 +87,7 @@ function normalizeValidExpressBackendOrigin(
   isNative: boolean
 ): string | null {
   const cleaned = cleanConfigVal(rawUrl).replace(/\/+$/, '');
-  if (!cleaned) return null;
+  if (!cleaned || isBlockedTemporaryPreviewUrl(cleaned)) return null;
   try {
     const parsed = new URL(cleaned);
     const proto = parsed.protocol.toLowerCase();
@@ -85,7 +95,7 @@ function normalizeValidExpressBackendOrigin(
     if (proto !== 'https:' && proto !== 'http:') {
       return null;
     }
-    if (isSupabaseProjectHostname(host)) {
+    if (isBlockedTemporaryPreviewUrl(host) || isSupabaseProjectHostname(host)) {
       return null;
     }
     if (
@@ -100,8 +110,251 @@ function normalizeValidExpressBackendOrigin(
   }
 }
 
+function readStoredProductionServerUrl(isNative: boolean): string | null {
+  if (typeof window === 'undefined') return null;
+  try {
+    const stored = window.localStorage.getItem(
+      PRODUCTION_SERVER_URL_STORAGE_KEY
+    );
+    if (!stored) return null;
+    const valid = normalizeValidExpressBackendOrigin(stored, isNative);
+    if (!valid) {
+      // Purge any stale temporary ais-pre-* or invalid URL
+      window.localStorage.removeItem(PRODUCTION_SERVER_URL_STORAGE_KEY);
+      return null;
+    }
+    return valid;
+  } catch {
+    return null;
+  }
+}
+
+export function getDefaultPublishedServerUrl(): string {
+  const envCandidates: Array<string | undefined | null> = [
+    import.meta.env?.VITE_API_BASE_URL,
+    getBackendApiBaseUrl(),
+  ];
+  for (const candidate of envCandidates) {
+    const valid = normalizeValidExpressBackendOrigin(candidate, true);
+    if (valid) return valid;
+  }
+  return DEFAULT_NATIVE_EXPRESS_BACKEND_URL;
+}
+
+export function validateProductionServerUrlInput(rawUrl: string): {
+  ok: boolean;
+  normalizedUrl: string | null;
+  error?: string;
+} {
+  const cleaned = cleanConfigVal(rawUrl).replace(/\/+$/, '');
+  if (!cleaned) {
+    return {
+      ok: false,
+      normalizedUrl: null,
+      error: 'Please enter a valid https:// backend server URL.',
+    };
+  }
+  if (isBlockedTemporaryPreviewUrl(cleaned)) {
+    return {
+      ok: false,
+      normalizedUrl: null,
+      error:
+        'Temporary ais-pre-* preview URLs are blocked in APK. Use the permanent .run.app / ais-dev-* URL.',
+    };
+  }
+  try {
+    const parsed = new URL(cleaned);
+    const proto = parsed.protocol.toLowerCase();
+    const host = parsed.hostname.toLowerCase();
+    if (proto !== 'https:' && proto !== 'http:') {
+      return {
+        ok: false,
+        normalizedUrl: null,
+        error: 'Server URL must start with https:// or http://.',
+      };
+    }
+    if (isSupabaseProjectHostname(host)) {
+      return {
+        ok: false,
+        normalizedUrl: null,
+        error:
+          'Supabase database URL cannot be used as Express push server URL.',
+      };
+    }
+    if (
+      isNativeAndroidApk() &&
+      (host === 'localhost' || host === '127.0.0.1' || host === '0.0.0.0')
+    ) {
+      return {
+        ok: false,
+        normalizedUrl: null,
+        error: 'localhost is unreachable from an Android APK.',
+      };
+    }
+    return { ok: true, normalizedUrl: parsed.origin };
+  } catch {
+    return {
+      ok: false,
+      normalizedUrl: null,
+      error: 'Invalid URL format. Example: https://your-service.run.app',
+    };
+  }
+}
+
+export async function hydrateProductionServerUrlFromSupabase(
+  force = false
+): Promise<string | null> {
+  const now = Date.now();
+  const isNative = isNativeAndroidApk();
+  if (!force && now - lastHydratedServerUrlAtMs < 30_000) {
+    return readStoredProductionServerUrl(isNative);
+  }
+  lastHydratedServerUrlAtMs = now;
+  try {
+    const { data, error } = await supabase
+      .from('app_settings')
+      .select('text_value, bool_value')
+      .eq('key', PRODUCTION_SERVER_URL_SETTING_KEY)
+      .maybeSingle();
+
+    if (error || !data) {
+      return readStoredProductionServerUrl(isNative);
+    }
+
+    const row = data as {
+      text_value?: string | null;
+      bool_value?: boolean | null;
+    };
+    const remoteText = cleanConfigVal(row.text_value);
+    if (row.bool_value === false || !remoteText) {
+      if (typeof window !== 'undefined') {
+        try {
+          window.localStorage.removeItem(PRODUCTION_SERVER_URL_STORAGE_KEY);
+        } catch {
+          // ignore
+        }
+      }
+      return null;
+    }
+
+    const validRemote = normalizeValidExpressBackendOrigin(
+      remoteText,
+      isNative
+    );
+    if (!validRemote) {
+      return readStoredProductionServerUrl(isNative);
+    }
+    if (typeof window !== 'undefined') {
+      try {
+        window.localStorage.setItem(
+          PRODUCTION_SERVER_URL_STORAGE_KEY,
+          validRemote
+        );
+      } catch {
+        // ignore storage quota errors
+      }
+    }
+    return validRemote;
+  } catch {
+    return readStoredProductionServerUrl(isNative);
+  }
+}
+
+export async function saveProductionServerUrlOverride(
+  rawUrl: string,
+  adminUserId?: string | null
+): Promise<{
+  ok: boolean;
+  normalizedUrl: string | null;
+  savedToCloud: boolean;
+  cloudError?: string | null;
+  error?: string;
+}> {
+  const validation = validateProductionServerUrlInput(rawUrl);
+  if (!validation.ok || !validation.normalizedUrl) {
+    return {
+      ok: false,
+      normalizedUrl: null,
+      savedToCloud: false,
+      error: validation.error || 'Invalid Production Server URL.',
+    };
+  }
+
+  const normalizedUrl = validation.normalizedUrl;
+  if (typeof window !== 'undefined') {
+    try {
+      window.localStorage.setItem(
+        PRODUCTION_SERVER_URL_STORAGE_KEY,
+        normalizedUrl
+      );
+    } catch {
+      // ignore storage errors
+    }
+  }
+
+  try {
+    const { error } = await supabase.from('app_settings').upsert(
+      {
+        key: PRODUCTION_SERVER_URL_SETTING_KEY,
+        bool_value: true,
+        text_value: normalizedUrl,
+        updated_by: adminUserId ?? null,
+        updated_at: new Date().toISOString(),
+      },
+      { onConflict: 'key' }
+    );
+
+    return {
+      ok: true,
+      normalizedUrl,
+      savedToCloud: !error,
+      cloudError: error ? error.message : null,
+    };
+  } catch (err) {
+    return {
+      ok: true,
+      normalizedUrl,
+      savedToCloud: false,
+      cloudError:
+        err instanceof Error ? err.message : 'Failed to sync URL to Supabase.',
+    };
+  }
+}
+
+export async function clearProductionServerUrlOverride(
+  adminUserId?: string | null
+): Promise<void> {
+  if (typeof window !== 'undefined') {
+    try {
+      window.localStorage.removeItem(PRODUCTION_SERVER_URL_STORAGE_KEY);
+    } catch {
+      // ignore
+    }
+  }
+  try {
+    await supabase.from('app_settings').upsert(
+      {
+        key: PRODUCTION_SERVER_URL_SETTING_KEY,
+        bool_value: false,
+        text_value: null,
+        updated_by: adminUserId ?? null,
+        updated_at: new Date().toISOString(),
+      },
+      { onConflict: 'key' }
+    );
+  } catch {
+    // Non-fatal if DB row update is unavailable
+  }
+}
+
 export function getPushBackendBaseUrl(): string {
   const isNative = isNativeAndroidApk();
+
+  const storedOverride = readStoredProductionServerUrl(isNative);
+  if (storedOverride) {
+    return storedOverride;
+  }
+
   const candidates: Array<string | undefined | null> = [
     import.meta.env?.VITE_API_BASE_URL,
     getBackendApiBaseUrl(),
@@ -138,6 +391,117 @@ export function buildPushBackendUrl(path: string): string | null {
     return null;
   }
   return base ? `${base}${normalizedPath}` : normalizedPath;
+}
+
+export function getSendPushEdgeFunctionUrl(): string {
+  const configured =
+    typeof SUPABASE_URL === 'string'
+      ? SUPABASE_URL.trim().replace(/\/+$/, '')
+      : '';
+  const base = /^https?:\/\/[a-z0-9.-]+/i.test(configured)
+    ? configured
+    : 'https://phwjkqscarbeykadtsyj.supabase.co';
+  return `${base}/functions/v1/send-push`;
+}
+
+function buildEdgeFunctionHeaders(accessToken: string): Record<string, string> {
+  const anonKey =
+    typeof SUPABASE_ANON_KEY === 'string' ? SUPABASE_ANON_KEY.trim() : '';
+  return {
+    'Content-Type': 'application/json',
+    Authorization: `Bearer ${accessToken}`,
+    ...(anonKey ? { apikey: anonKey } : {}),
+  };
+}
+
+async function checkSendPushEdgeHealth(): Promise<{
+  reachable: boolean;
+  adminConfigured: boolean | null;
+  error: string | null;
+}> {
+  const edgeUrl = getSendPushEdgeFunctionUrl();
+  try {
+    let accessToken = await resolvePushAuthAccessToken(false);
+    if (!accessToken) {
+      return {
+        reachable: false,
+        adminConfigured: null,
+        error: 'Missing Supabase session access token (sign in to check send-push Edge Function).',
+      };
+    }
+
+    const requestBody = JSON.stringify({ action: 'health' });
+    let resp = await fetch(edgeUrl, {
+      method: 'POST',
+      headers: buildEdgeFunctionHeaders(accessToken),
+      body: requestBody,
+      cache: 'no-store',
+      signal: AbortSignal.timeout(5000),
+    });
+
+    if (resp.status === 401) {
+      const refreshedToken = await resolvePushAuthAccessToken(true);
+      if (refreshedToken && refreshedToken !== accessToken) {
+        accessToken = refreshedToken;
+        resp = await fetch(edgeUrl, {
+          method: 'POST',
+          headers: buildEdgeFunctionHeaders(accessToken),
+          body: requestBody,
+          cache: 'no-store',
+          signal: AbortSignal.timeout(5000),
+        });
+      }
+    }
+
+    if (resp.status === 404) {
+      return {
+        reachable: false,
+        adminConfigured: null,
+        error: 'Edge Function "send-push" is not deployed yet (HTTP 404).',
+      };
+    }
+
+    const json = (await resp.json().catch(() => null)) as {
+      configured?: boolean;
+      adminConfigured?: boolean;
+      error?: string | null;
+    } | null;
+
+    if (!resp.ok) {
+      return {
+        reachable: false,
+        adminConfigured: null,
+        error:
+          (json && typeof json.error === 'string' && json.error) ||
+          `HTTP ${resp.status} ${resp.statusText}`.trim(),
+      };
+    }
+
+    const adminConfigured =
+      typeof json?.adminConfigured === 'boolean'
+        ? json.adminConfigured
+        : typeof json?.configured === 'boolean'
+          ? json.configured
+          : null;
+
+    return {
+      reachable: true,
+      adminConfigured,
+      error:
+        typeof json?.error === 'string' && json.error.trim()
+          ? json.error.trim()
+          : null,
+    };
+  } catch (err) {
+    return {
+      reachable: false,
+      adminConfigured: null,
+      error:
+        err instanceof Error
+          ? err.message
+          : 'Failed to reach Supabase send-push Edge Function.',
+    };
+  }
 }
 
 async function resolvePushAuthAccessToken(
@@ -796,9 +1160,54 @@ export async function enablePushNotificationsForUser(
   }
 }
 
+export async function acknowledgePendingMessagesDelivered(params: {
+  userId: string;
+  messageId?: string | null;
+  force?: boolean;
+}): Promise<boolean> {
+  const uid = cleanConfigVal(params.userId);
+  if (!uid) return false;
+
+  const now = Date.now();
+  if (!params.force && !params.messageId && now - lastDeliveryAckAtMs < 1200) {
+    return false;
+  }
+  if (inFlightDeliveryAck) {
+    return inFlightDeliveryAck;
+  }
+
+  lastDeliveryAckAtMs = now;
+  inFlightDeliveryAck = (async () => {
+    try {
+      const token = await resolvePushAuthAccessToken(false);
+      if (!token) return false;
+
+      const nowIso = new Date().toISOString();
+      const { error } = await supabase
+        .from('messages')
+        .update({
+          status: 'delivered',
+          delivered_at: nowIso,
+        })
+        .eq('receiver_id', uid)
+        .is('delivered_at', null)
+        .is('read_at', null);
+
+      return !error;
+    } catch {
+      return false;
+    } finally {
+      inFlightDeliveryAck = null;
+    }
+  })();
+
+  return inFlightDeliveryAck;
+}
+
 export async function syncExistingPushTokenIfGranted(
   userId: string
 ): Promise<void> {
+  void hydrateProductionServerUrlFromSupabase(false);
   if (isNativeAndroidApk()) {
     try {
       const firebaseReady = await isNativeAndroidFirebaseReady();
@@ -1040,8 +1449,7 @@ export async function triggerServerPushNotification(params: {
     let token = await resolvePushAuthAccessToken(false);
     if (!token) return;
 
-    const sendPushUrl = buildPushBackendUrl('/api/send-push');
-    if (!sendPushUrl) return;
+    const sendPushUrl = getSendPushEdgeFunctionUrl();
 
     const requestBody = JSON.stringify({
       ...params,
@@ -1050,10 +1458,7 @@ export async function triggerServerPushNotification(params: {
 
     let resp = await fetch(sendPushUrl, {
       method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${token}`,
-      },
+      headers: buildEdgeFunctionHeaders(token),
       body: requestBody,
     });
 
@@ -1063,10 +1468,7 @@ export async function triggerServerPushNotification(params: {
         token = refreshedToken;
         resp = await fetch(sendPushUrl, {
           method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${token}`,
-          },
+          headers: buildEdgeFunctionHeaders(token),
           body: requestBody,
         });
       }
@@ -1074,20 +1476,21 @@ export async function triggerServerPushNotification(params: {
 
     if (!resp.ok) {
       const errBody = await resp.text().catch(() => '');
-      console.warn('[push] /api/send-push HTTP error:', resp.status, errBody);
+      console.warn('[push] send-push Edge Function HTTP error:', resp.status, errBody);
       return;
     }
 
     const result = (await resp.json().catch(() => null)) as {
       sent?: boolean;
       reason?: string;
+      error?: string;
       errors?: Array<{ code?: string; message?: string }>;
     } | null;
 
     if (result && !result.sent) {
       console.warn(
-        '[push] /api/send-push did not deliver:',
-        result.reason || result.errors || result
+        '[push] send-push Edge Function did not deliver:',
+        result.error || result.reason || result.errors || result
       );
     }
   } catch (err) {
@@ -1201,7 +1604,7 @@ export async function runPushDiagnostics(
   const origin = typeof window !== 'undefined' ? window.location.origin : '';
   const platform = getDevicePlatform();
   const isNativeApp = isNativeAndroidApk();
-  const backendBaseUrl = getPushBackendBaseUrl() || null;
+  const backendBaseUrl = getSendPushEdgeFunctionUrl();
   const userAgent =
     typeof navigator !== 'undefined' ? navigator.userAgent : 'unknown';
 
@@ -1210,34 +1613,10 @@ export async function runPushDiagnostics(
     const pushPluginAvailable = isCapacitorPluginAvailable('PushNotifications');
     const notificationPermission = await getNativeAndroidPushPermissionStatus();
 
-    let runtimeFetchOk = false;
-    let runtimeFetchError: string | null = null;
-    let serverAdminConfigured: boolean | null = null;
-    const runtimeCfgUrl = buildPushBackendUrl('/api/firebase-config');
-    if (runtimeCfgUrl) {
-      try {
-        const resp = await fetch(runtimeCfgUrl, {
-          cache: 'no-store',
-          signal: AbortSignal.timeout(3500),
-        });
-        if (!resp.ok) {
-          runtimeFetchError = `HTTP ${resp.status} ${resp.statusText}`;
-        } else {
-          const json = (await resp.json().catch(() => null)) as {
-            adminConfigured?: boolean;
-          } | null;
-          if (json && typeof json === 'object') {
-            if (typeof json.adminConfigured === 'boolean') {
-              serverAdminConfigured = json.adminConfigured;
-            }
-            runtimeFetchOk = true;
-          }
-        }
-      } catch (err) {
-        runtimeFetchError =
-          err instanceof Error ? err.message : 'Backend unreachable';
-      }
-    }
+    const edgeHealth = await checkSendPushEdgeHealth();
+    const runtimeFetchOk = edgeHealth.reachable;
+    const runtimeFetchError = edgeHealth.error;
+    const serverAdminConfigured = edgeHealth.adminConfigured;
 
     let cachedToken: string | null = null;
     try {
@@ -1386,9 +1765,9 @@ export async function runPushDiagnostics(
   }
   const isStandalone = isPwaStandaloneMode();
 
-  let runtimeFetchOk = false;
-  let runtimeFetchError: string | null = null;
-  let serverAdminConfigured: boolean | null = null;
+  let expressConfigOk = false;
+  let expressFetchError: string | null = null;
+  let expressAdminConfigured: boolean | null = null;
   const runtimeCfgUrl = buildPushBackendUrl('/api/firebase-config');
   if (typeof window !== 'undefined' && runtimeCfgUrl) {
     try {
@@ -1397,14 +1776,14 @@ export async function runPushDiagnostics(
         signal: AbortSignal.timeout(4000),
       });
       if (!resp.ok) {
-        runtimeFetchError = `HTTP ${resp.status} ${resp.statusText}`;
+        expressFetchError = `HTTP ${resp.status} ${resp.statusText}`;
       } else {
         const json = (await resp.json()) as Partial<FirebaseWebConfig> & {
           adminConfigured?: boolean;
         };
         if (json && typeof json === 'object') {
           if (typeof json.adminConfigured === 'boolean') {
-            serverAdminConfigured = json.adminConfigured;
+            expressAdminConfigured = json.adminConfigured;
           }
           const merged: Partial<FirebaseWebConfig> = {
             ...(window.__FIREBASE_CONFIG__ || {}),
@@ -1422,14 +1801,23 @@ export async function runPushDiagnostics(
             if (val) merged[key] = val;
           }
           window.__FIREBASE_CONFIG__ = merged;
-          runtimeFetchOk = true;
+          expressConfigOk = true;
         }
       }
     } catch (err) {
-      runtimeFetchError =
+      expressFetchError =
         err instanceof Error ? err.message : 'Failed to fetch /api/firebase-config';
     }
   }
+
+  const edgeHealth = await checkSendPushEdgeHealth();
+  const runtimeFetchOk = edgeHealth.reachable || expressConfigOk;
+  const serverAdminConfigured = edgeHealth.reachable
+    ? edgeHealth.adminConfigured
+    : expressAdminConfigured;
+  const runtimeFetchError = edgeHealth.reachable
+    ? edgeHealth.error
+    : edgeHealth.error || expressFetchError;
 
   const windowFirebaseConfigPresent =
     typeof window !== 'undefined' && Boolean(window.__FIREBASE_CONFIG__);
@@ -1813,24 +2201,7 @@ export async function testTokenAndSendSamplePush(params: {
       };
     }
 
-    const sendPushUrl = buildPushBackendUrl('/api/send-push');
-    if (!sendPushUrl) {
-      const fallbackResult = await triggerNativeLocalFallback(
-        'Backend API URL is not configured in this APK build.'
-      );
-      if (fallbackResult) return fallbackResult;
-      return {
-        testedAt,
-        ok: false,
-        httpStatus: null,
-        fcmTokenMasked: maskPushToken(fcmToken),
-        getTokenError: null,
-        upsertOk,
-        upsertError,
-        serverResponse: null,
-        error: 'Backend API URL is not configured for APK backend push.',
-      };
-    }
+    const sendPushUrl = getSendPushEdgeFunctionUrl();
 
     const requestBody = JSON.stringify({
       receiverId: params.userId,
@@ -1843,11 +2214,8 @@ export async function testTokenAndSendSamplePush(params: {
 
     let resp = await fetch(sendPushUrl, {
       method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${accessToken}`,
-      },
-      signal: AbortSignal.timeout(8000),
+      headers: buildEdgeFunctionHeaders(accessToken),
+      signal: AbortSignal.timeout(9000),
       body: requestBody,
     });
 
@@ -1857,11 +2225,8 @@ export async function testTokenAndSendSamplePush(params: {
         accessToken = refreshedToken;
         resp = await fetch(sendPushUrl, {
           method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${accessToken}`,
-          },
-          signal: AbortSignal.timeout(8000),
+          headers: buildEdgeFunctionHeaders(accessToken),
+          signal: AbortSignal.timeout(9000),
           body: requestBody,
         });
       }
@@ -1878,7 +2243,7 @@ export async function testTokenAndSendSamplePush(params: {
 
     if (isNativeAndroidApk() && (isHtmlResponse || (!resp.ok && resp.status === 404))) {
       const fallbackResult = await triggerNativeLocalFallback(
-        `Backend /api/send-push returned HTTP ${resp.status} (non-JSON endpoint).`,
+        `Supabase Edge Function send-push returned HTTP ${resp.status}.`,
         resp.status,
         typeof parsed === 'object' ? parsed : undefined
       );
@@ -1904,11 +2269,11 @@ export async function testTokenAndSendSamplePush(params: {
         ? null
         : typeof parsed === 'object' &&
             parsed !== null &&
-            ((parsed as { reason?: string }).reason ||
-              (parsed as { error?: string }).error)
+            ((parsed as { error?: string }).error ||
+              (parsed as { reason?: string }).reason)
           ? String(
-              (parsed as { reason?: string }).reason ||
-                (parsed as { error?: string }).error
+              (parsed as { error?: string }).error ||
+                (parsed as { reason?: string }).reason
             )
           : !resp.ok
             ? `HTTP ${resp.status}`
@@ -1916,7 +2281,9 @@ export async function testTokenAndSendSamplePush(params: {
     };
   } catch (err) {
     const message =
-      err instanceof Error ? err.message : 'Failed to call /api/send-push.';
+      err instanceof Error
+        ? err.message
+        : 'Failed to call send-push Edge Function.';
     const fallbackResult = await triggerNativeLocalFallback(message);
     if (fallbackResult) return fallbackResult;
     return {
@@ -1950,7 +2317,15 @@ export function formatPushDiagnosticsText(
       `PushNotifications.checkPermissions(): ${report.notificationPermission}`,
       `Native Firebase (google-services.json): ${report.nativeFirebaseConfigured ? 'Initialized (Native FCM Active)' : 'Missing'}`,
       `Background Transport: Android FirebaseMessagingService (No Service Worker needed)`,
-      `Backend API Base URL: ${report.backendBaseUrl || 'Not configured (Local fallback ready)'}`
+      `Push Relay Edge Function: ${report.backendBaseUrl || getSendPushEdgeFunctionUrl()}`,
+      `Edge Function Reachable: ${report.runtimeFetchOk ? 'Yes' : `No (${report.runtimeFetchError || 'offline'})`}`,
+      `FIREBASE_SERVICE_ACCOUNT_JSON Secret: ${
+        report.serverAdminConfigured === null
+          ? 'Unknown'
+          : report.serverAdminConfigured
+            ? 'Configured & Ready'
+            : `Missing (${report.runtimeFetchError || 'not set in Supabase Edge Function Secrets'})`
+      }`
     );
   } else {
     lines.push(
@@ -1975,15 +2350,16 @@ export function formatPushDiagnosticsText(
           : 'None'
       }`,
       '',
-      '--- Runtime Firebase Config (window.__FIREBASE_CONFIG__) ---',
+      '--- Runtime Firebase Config & Push Relay Edge Function ---',
       `window.__FIREBASE_CONFIG__ present: ${report.windowFirebaseConfigPresent ? 'Yes' : 'No'}`,
-      `/api/firebase-config fetch: ${report.runtimeFetchOk ? 'OK' : `Failed (${report.runtimeFetchError || 'unknown'})`}`,
-      `Server Firebase Admin (FIREBASE_SERVICE_ACCOUNT): ${
+      `Push Relay Edge Function: ${report.backendBaseUrl || getSendPushEdgeFunctionUrl()}`,
+      `Relay Status: ${report.runtimeFetchOk ? 'OK' : `Failed (${report.runtimeFetchError || 'unknown'})`}`,
+      `FIREBASE_SERVICE_ACCOUNT_JSON Secret: ${
         report.serverAdminConfigured === null
           ? 'Unknown'
           : report.serverAdminConfigured
-            ? 'Configured'
-            : 'Missing or Invalid JSON'
+            ? 'Configured & Ready'
+            : `Missing (${report.runtimeFetchError || 'not set'})`
       }`,
       ...report.configFields.map(
         (f) => `  ${f.key}: ${f.present ? `LOADED (${f.preview})` : 'MISSING'}`
@@ -2013,7 +2389,7 @@ export function formatPushDiagnosticsText(
   if (testResult) {
     lines.push(
       '',
-      '--- Test Token & Sample Push (/api/send-push) ---',
+      '--- Test Token & Sample Push (send-push Edge Function) ---',
       `Tested At: ${testResult.testedAt}`,
       `Overall Success: ${testResult.ok ? 'Yes' : 'No'}`,
       `Local Native Fallback Used: ${testResult.localFallbackUsed ? 'Yes' : 'No'}`,

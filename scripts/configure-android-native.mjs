@@ -3459,6 +3459,88 @@ public final class CallSessionPrefs {
         }
     }
 
+    public static void acknowledgePendingMessagesDeliveredAsync(Context ctx, @Nullable String messageId) {
+        if (ctx == null) return;
+        final Context appCtx = ctx.getApplicationContext();
+        final String cleanMsgId = messageId != null ? messageId.trim() : "";
+        Thread t = new Thread(() -> {
+            try {
+                SharedPreferences sp = prefs(appCtx);
+                String baseUrl = sp.getString(KEY_SUPABASE_URL, "");
+                String anonKey = sp.getString(KEY_SUPABASE_ANON_KEY, "");
+                String userId = sp.getString(KEY_USER_ID, "");
+                String accessToken = sp.getString(KEY_ACCESS_TOKEN, "");
+                if (baseUrl == null || baseUrl.isEmpty()
+                    || anonKey == null || anonKey.isEmpty()
+                    || userId == null || userId.isEmpty()
+                    || accessToken == null || accessToken.isEmpty()) {
+                    return;
+                }
+                refreshAccessTokenIfNeeded(appCtx, false);
+                patchMessagesDeliveredOnce(appCtx, cleanMsgId, false);
+            } catch (Throwable ignored) {
+            }
+        }, "FdcDeliveryAck");
+        t.setDaemon(true);
+        t.start();
+    }
+
+    private static void patchMessagesDeliveredOnce(Context ctx, String messageId, boolean alreadyRetried) {
+        SharedPreferences sp = prefs(ctx);
+        String baseUrl = sp.getString(KEY_SUPABASE_URL, "");
+        String anonKey = sp.getString(KEY_SUPABASE_ANON_KEY, "");
+        String userId = sp.getString(KEY_USER_ID, "");
+        String accessToken = sp.getString(KEY_ACCESS_TOKEN, "");
+        if (baseUrl == null || baseUrl.isEmpty()
+            || anonKey == null || anonKey.isEmpty()
+            || userId == null || userId.isEmpty()
+            || accessToken == null || accessToken.isEmpty()) {
+            return;
+        }
+
+        HttpURLConnection conn = null;
+        try {
+            String encodedUid = URLEncoder.encode(userId, "UTF-8");
+            StringBuilder endpointSb = new StringBuilder(baseUrl)
+                .append("/rest/v1/messages?receiver_id=eq.")
+                .append(encodedUid)
+                .append("&delivered_at=is.null&read_at=is.null");
+            if (messageId != null && !messageId.isEmpty() && messageId.length() <= 64) {
+                // Still acknowledge all pending undelivered messages for this recipient so queued pushes also get ✓✓
+            }
+            conn = (HttpURLConnection) new URL(endpointSb.toString()).openConnection();
+            conn.setRequestMethod("PATCH");
+            conn.setConnectTimeout(CONNECT_TIMEOUT_MS);
+            conn.setReadTimeout(READ_TIMEOUT_MS);
+            conn.setDoOutput(true);
+            conn.setRequestProperty("apikey", anonKey);
+            conn.setRequestProperty("Authorization", "Bearer " + accessToken);
+            conn.setRequestProperty("Content-Type", "application/json");
+            conn.setRequestProperty("Prefer", "return=minimal");
+
+            JSONObject body = new JSONObject();
+            body.put("status", "delivered");
+            body.put("delivered_at", Instant.now().toString());
+            byte[] payload = body.toString().getBytes(StandardCharsets.UTF_8);
+            try (OutputStream os = conn.getOutputStream()) {
+                os.write(payload);
+                os.flush();
+            }
+
+            int code = conn.getResponseCode();
+            if (code == 401 && !alreadyRetried) {
+                conn.disconnect();
+                conn = null;
+                if (refreshAccessTokenIfNeeded(ctx, true)) {
+                    patchMessagesDeliveredOnce(ctx, messageId, true);
+                }
+            }
+        } catch (Throwable ignored) {
+        } finally {
+            if (conn != null) conn.disconnect();
+        }
+    }
+
     private static long parseIsoTimestampMs(String iso) {
         try {
             return Instant.parse(iso).toEpochMilli();
@@ -4399,6 +4481,14 @@ public class FamilyDeenMessagingService extends FirebaseMessagingService {
                 } catch (Throwable ignored) {
                 }
                 return;
+            }
+
+            String msgId = safeGet(data, "messageId");
+            if ("message".equalsIgnoreCase(eventType) || !msgId.isEmpty()) {
+                CallSessionPrefs.acknowledgePendingMessagesDeliveredAsync(
+                    getApplicationContext(),
+                    msgId
+                );
             }
 
             // Data-only non-call messages while app is backgrounded/killed: show a distinct Android notification per message

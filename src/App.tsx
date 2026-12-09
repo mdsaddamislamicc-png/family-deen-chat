@@ -228,9 +228,11 @@ import {
   getChatRoomId,
 } from './lib/presenceUtils';
 import {
+  acknowledgePendingMessagesDelivered,
   dismissCallNotificationInSw,
   enablePushNotificationsForUser,
   getPushPermissionState,
+  hydrateProductionServerUrlFromSupabase,
   PushPermissionState,
   subscribeForegroundPushMessages,
   syncExistingPushTokenIfGranted,
@@ -5149,6 +5151,7 @@ export default function App() {
         .then(() => reconnectSupabaseRealtime({ force: true }))
         .then(() => {
           if (disposed) return;
+          void hydrateProductionServerUrlFromSupabase(false);
           const uid = currentUserRef.current?.id;
           if (uid) {
             const ch = presenceChannelRef.current;
@@ -5160,6 +5163,7 @@ export default function App() {
             }
             void updateOwnLastSeen(uid, true);
             void refreshPeerLastSeenHeartbeats();
+            void acknowledgePendingMessagesDelivered({ userId: uid });
           }
           if (isNativeCapacitorPlatform()) {
             void nativeFastPollRef.current?.();
@@ -7050,6 +7054,16 @@ export default function App() {
           typeof data.messageId === 'string' ? data.messageId.trim() : '';
 
         if (
+          (eventType === 'message' || Boolean(pushMessageId)) &&
+          currentUserRef.current?.id
+        ) {
+          void acknowledgePendingMessagesDelivered({
+            userId: currentUserRef.current.id,
+            messageId: pushMessageId || null,
+          });
+        }
+
+        if (
           eventType !== 'sos_emergency' &&
           senderId &&
           activeChatPeerIdRef.current === senderId &&
@@ -7081,6 +7095,17 @@ export default function App() {
           const data = nativePayload.data || {};
           const eventType = data.eventType || '';
           const senderId = data.senderId || data.chatPeerId || null;
+          const tapMessageId =
+            typeof data.messageId === 'string' ? data.messageId.trim() : '';
+          if (
+            (eventType === 'message' || Boolean(tapMessageId)) &&
+            currentUserRef.current?.id
+          ) {
+            void acknowledgePendingMessagesDelivered({
+              userId: currentUserRef.current.id,
+              messageId: tapMessageId || null,
+            });
+          }
           const callId = data.callId || '';
           const callType: CallKind = data.callType === 'voice' ? 'voice' : 'video';
 
@@ -11230,16 +11255,14 @@ export default function App() {
       return;
     }
 
-    if (!onlineUserIds[receiverId]) {
-      void triggerServerPushNotification({
-        receiverId,
-        senderId: currentUser.id,
-        senderName: currentUser.full_name,
-        title: 'New Family Chat Request',
-        body: `${currentUser.full_name} sent a private family chat request.`,
-        eventType: 'chat_request',
-      });
-    }
+    void triggerServerPushNotification({
+      receiverId,
+      senderId: currentUser.id,
+      senderName: currentUser.full_name,
+      title: 'New Family Chat Request',
+      body: `${currentUser.full_name} sent a private family chat request.`,
+      eventType: 'chat_request',
+    });
 
     showToast('Chat request sent! Waiting for recipient acceptance.');
     await loadAppData();
@@ -13875,22 +13898,21 @@ export default function App() {
             }
           }
 
-          if (!onlineUserIds[target.id]) {
-            const safeBroadcastPreview = !cleanBody
-              ? mediaPreviewLabel
-              : cleanBody.includes('Removed by Family Safety AI')
-                ? 'Message checked by Family Safety AI'
-                : cleanBody.slice(0, 120);
-            void triggerServerPushNotification({
-              receiverId: target.id,
-              senderId: actor.id,
-              senderName: actor.full_name,
-              senderAvatar: actor.avatar_url,
-              title: `${actor.full_name} · Broadcast`,
-              body: safeBroadcastPreview,
-              eventType: 'message',
-            });
-          }
+          const safeBroadcastPreview = !cleanBody
+            ? mediaPreviewLabel
+            : cleanBody.includes('Removed by Family Safety AI')
+              ? 'Message checked by Family Safety AI'
+              : cleanBody.slice(0, 120);
+          void triggerServerPushNotification({
+            receiverId: target.id,
+            senderId: actor.id,
+            senderName: actor.full_name,
+            senderAvatar: actor.avatar_url,
+            title: `${actor.full_name} · Broadcast`,
+            body: safeBroadcastPreview,
+            eventType: 'message',
+            messageId: saved.id,
+          });
         } catch {
           failedCount += 1;
         }
@@ -13946,7 +13968,7 @@ export default function App() {
 
       return { sentCount, failedCount };
     },
-    [loadAppData, onlineUserIds, recordModerationEvent, showToast]
+    [loadAppData, recordModerationEvent, showToast]
   );
 
   const handleDeleteMemberAccount = async (

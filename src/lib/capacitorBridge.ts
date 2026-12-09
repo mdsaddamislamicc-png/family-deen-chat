@@ -424,9 +424,19 @@ export function isCapacitorPluginAvailable(pluginName: string): boolean {
 
 export function getBackendApiBaseUrl(): string {
   try {
-    return String(import.meta.env?.VITE_API_BASE_URL ?? '')
+    const raw = String(import.meta.env?.VITE_API_BASE_URL ?? '')
       .trim()
       .replace(/\/+$/, '');
+    if (!raw) return '';
+    const lower = raw.toLowerCase();
+    if (
+      lower.includes('ais-pre-') ||
+      lower.includes('.supabase.co') ||
+      lower.includes('.supabase.in')
+    ) {
+      return '';
+    }
+    return raw;
   } catch {
     return '';
   }

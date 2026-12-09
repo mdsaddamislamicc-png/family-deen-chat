@@ -19,6 +19,7 @@ import {
 import { useBackHandler } from '../lib/backNavigation';
 import {
   formatPushDiagnosticsText,
+  getSendPushEdgeFunctionUrl,
   PushDiagnosticsReport,
   runPushDiagnostics,
   testTokenAndSendSamplePush,
@@ -441,22 +442,36 @@ export const PushDiagnosticsModal: React.FC<PushDiagnosticsModalProps> = ({
                   </section>
                 )}
 
-                {/* 3. Firebase Config Check */}
+                {/* 3. Firebase Config & Supabase Edge Function Push Relay */}
                 {report.isNativeApp ? (
                   <section className="rounded-2xl border border-[#E2EBE4] bg-[#FAFBF9] p-3.5 sm:p-4 space-y-2.5">
                     <div className="flex items-center justify-between gap-2">
                       <div className="flex items-center gap-2 min-w-0">
                         <KeyRound className="w-4 h-4 text-[#15803D] shrink-0" />
                         <h3 className="text-xs sm:text-sm font-semibold text-[#0F2419]">
-                          3. Native Firebase &amp; Backend Reachability
+                          3. Native Firebase &amp; Edge Push Relay
                         </h3>
                       </div>
                       <StatusBadge
-                        ok={report.nativeFirebaseConfigured}
+                        ok={
+                          report.nativeFirebaseConfigured &&
+                          report.runtimeFetchOk &&
+                          report.serverAdminConfigured === true
+                        }
+                        warn={
+                          report.nativeFirebaseConfigured &&
+                          (!report.runtimeFetchOk ||
+                            report.serverAdminConfigured !== true)
+                        }
                         label={
-                          report.nativeFirebaseConfigured
-                            ? 'Native FCM Ready'
-                            : 'Missing google-services.json'
+                          !report.nativeFirebaseConfigured
+                            ? 'Missing google-services.json'
+                            : report.runtimeFetchOk &&
+                                report.serverAdminConfigured === true
+                              ? 'Edge Relay Ready'
+                              : report.runtimeFetchOk
+                                ? 'Secret Needed'
+                                : 'Relay Offline'
                         }
                       />
                     </div>
@@ -476,32 +491,53 @@ export const PushDiagnosticsModal: React.FC<PushDiagnosticsModalProps> = ({
                             : 'Not Configured'}
                         </span>
                       </div>
-                      <div className="flex items-center justify-between gap-2 pb-1 border-b border-[#E2EBE4]/70">
-                        <span className="text-[#4A6355]">Backend API URL</span>
-                        <code className="font-mono text-[11px] text-[#0F2419] truncate max-w-[58%]">
-                          {report.backendBaseUrl || 'Not set (Local fallback ready)'}
+                      <div className="pb-1 border-b border-[#E2EBE4]/70 space-y-0.5">
+                        <span className="text-[#4A6355] block">
+                          Push Relay (Supabase Edge Function)
+                        </span>
+                        <code className="block font-mono text-[11px] text-[#0F2419] break-all">
+                          {report.backendBaseUrl || getSendPushEdgeFunctionUrl()}
                         </code>
                       </div>
-                      <div className="flex items-center justify-between gap-2">
-                        <span className="text-[#4A6355]">
-                          Server /api/firebase-config
-                        </span>
+                      <div className="flex items-center justify-between gap-2 pb-1 border-b border-[#E2EBE4]/70">
+                        <span className="text-[#4A6355]">Edge Function Status</span>
                         <span
                           className={`font-semibold ${
                             report.runtimeFetchOk
                               ? 'text-[#15803D]'
-                              : 'text-amber-700'
+                              : 'text-red-700'
                           }`}
                         >
                           {report.runtimeFetchOk
-                            ? report.serverAdminConfigured
-                              ? 'Reachable (Admin Ready)'
-                              : 'Reachable'
-                            : report.backendBaseUrl
-                              ? `Unreachable (${report.runtimeFetchError || 'offline'})`
-                              : 'Optional for Native APK'}
+                            ? 'Reachable (Permanent URL)'
+                            : 'Unreachable'}
                         </span>
                       </div>
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-[#4A6355]">
+                          FIREBASE_SERVICE_ACCOUNT_JSON
+                        </span>
+                        <span
+                          className={`font-semibold ${
+                            report.serverAdminConfigured === true
+                              ? 'text-[#15803D]'
+                              : report.serverAdminConfigured === false
+                                ? 'text-red-700'
+                                : 'text-[#4A6355]'
+                          }`}
+                        >
+                          {report.serverAdminConfigured === true
+                            ? 'Configured & Ready'
+                            : report.serverAdminConfigured === false
+                              ? 'Missing in Secrets'
+                              : 'Unknown'}
+                        </span>
+                      </div>
+                      {report.runtimeFetchError && (
+                        <div className="rounded-lg bg-amber-50 border border-amber-200 px-2.5 py-1.5 text-[11px] text-amber-900 break-words">
+                          {report.runtimeFetchError}
+                        </div>
+                      )}
                     </div>
                   </section>
                 ) : (
@@ -510,7 +546,7 @@ export const PushDiagnosticsModal: React.FC<PushDiagnosticsModalProps> = ({
                       <div className="flex items-center gap-2 min-w-0">
                         <KeyRound className="w-4 h-4 text-[#15803D] shrink-0" />
                         <h3 className="text-xs sm:text-sm font-semibold text-[#0F2419]">
-                          3. Runtime Firebase Config
+                          3. Runtime Firebase &amp; Edge Push Relay
                         </h3>
                       </div>
                       <StatusBadge
@@ -531,14 +567,20 @@ export const PushDiagnosticsModal: React.FC<PushDiagnosticsModalProps> = ({
                         <span className="text-[#4A6355]">window.__FIREBASE_CONFIG__</span>
                         <span className="font-semibold text-[#0F2419]">
                           {report.windowFirebaseConfigPresent ? 'Present' : 'Missing'} ·{' '}
-                          {report.runtimeFetchOk
-                            ? '/api/firebase-config OK'
-                            : `/api/firebase-config Err`}
+                          {report.runtimeFetchOk ? 'Relay OK' : 'Relay Err'}
                         </span>
+                      </div>
+                      <div className="pb-1 border-b border-[#E2EBE4]/70 space-y-0.5">
+                        <span className="text-[#4A6355] block">
+                          Push Relay (Supabase Edge Function)
+                        </span>
+                        <code className="block font-mono text-[11px] text-[#0F2419] break-all">
+                          {report.backendBaseUrl || getSendPushEdgeFunctionUrl()}
+                        </code>
                       </div>
                       <div className="flex items-center justify-between gap-2 pb-1 border-b border-[#E2EBE4]/70">
                         <span className="text-[#4A6355]">
-                          Server Firebase Admin JSON
+                          FIREBASE_SERVICE_ACCOUNT_JSON
                         </span>
                         <span
                           className={`font-semibold ${
@@ -557,7 +599,7 @@ export const PushDiagnosticsModal: React.FC<PushDiagnosticsModalProps> = ({
                         </span>
                       </div>
                       {report.runtimeFetchError && (
-                        <div className="rounded-lg bg-amber-50 border border-amber-200 px-2.5 py-1.5 text-[11px] text-amber-900">
+                        <div className="rounded-lg bg-amber-50 border border-amber-200 px-2.5 py-1.5 text-[11px] text-amber-900 break-words">
                           {report.runtimeFetchError}
                         </div>
                       )}
@@ -706,8 +748,8 @@ export const PushDiagnosticsModal: React.FC<PushDiagnosticsModalProps> = ({
                       {testResult.localFallbackUsed && testResult.ok && (
                         <p className="text-[11px] text-[#14532D] break-words">
                           {testResult.upsertOk
-                            ? `Native FCM token (${testResult.fcmTokenMasked || 'active'}) is saved in Supabase user_push_tokens. Since /api/send-push was unreachable (${testResult.backendError || 'offline'}), a native Android lock-screen test notification was fired directly on this device.`
-                            : `Local Android lock-screen test notification was fired (${testResult.backendError || 'backend unreachable'}).`}
+                            ? `Native FCM token (${testResult.fcmTokenMasked || 'active'}) is saved in Supabase user_push_tokens. Since send-push Edge Function was unreachable (${testResult.backendError || 'offline'}), a native Android lock-screen test notification was fired directly on this device.`
+                            : `Local Android lock-screen test notification was fired (${testResult.backendError || 'relay unreachable'}).`}
                         </p>
                       )}
 
@@ -733,7 +775,7 @@ export const PushDiagnosticsModal: React.FC<PushDiagnosticsModalProps> = ({
                         <p className="text-[11px] font-medium opacity-80 mb-1">
                           {testResult.localFallbackUsed
                             ? 'Diagnostics Details:'
-                            : 'Exact /api/send-push Response:'}
+                            : 'Exact send-push Edge Function Response:'}
                         </p>
                         <pre className="text-[11px] font-mono bg-[#0F2419] text-[#E2EBE4] p-2.5 rounded-lg overflow-x-auto max-h-40 whitespace-pre-wrap break-all">
                           {typeof testResult.serverResponse === 'string'
