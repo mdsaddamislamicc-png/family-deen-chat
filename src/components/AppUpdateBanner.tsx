@@ -4,6 +4,7 @@ import {
   CheckCircle2,
   Download,
   RefreshCw,
+  Settings,
   ShieldCheck,
   Sparkles,
   X,
@@ -12,9 +13,11 @@ import { useBackHandler } from '../lib/backNavigation';
 import {
   cancelNativeApkDownload,
   canRequestNativePackageInstalls,
+  getNativeAppUpdaterSdkInt,
   installDownloadedNativeApk,
   isNativeAndroidApk,
   isNativeAppUpdaterAvailable,
+  openNativeAppDetailsSettings,
   openNativeInstallPermissionSettings,
   registerCapacitorAppStateChange,
   startNativeApkDownloadAndInstall,
@@ -29,6 +32,9 @@ const DISMISSED_UPDATE_KEY = 'fdc_dismissed_apk_update_v1';
 const DISMISS_TTL_MS = 24 * 60 * 60 * 1000;
 const RECHECK_MIN_INTERVAL_MS = 2 * 60 * 60 * 1000;
 const STARTUP_CHECK_DELAY_MS = 2500;
+const SETTINGS_RETURN_SETTLE_MS = 450;
+const INSTALL_DISMISS_GRACE_MS = 650;
+const MIN_INSTALLER_AWAY_MS = 1200;
 // Allows up to 15 minutes for Gradle compilation & upload when falling back to timestamp comparison
 const BUILD_DURATION_BUFFER_MS = 15 * 60 * 1000;
 
@@ -37,6 +43,7 @@ type UpdateFlowPhase =
   | 'downloading'
   | 'verifying'
   | 'installing'
+  | 'install_cancelled'
   | 'permission_required'
   | 'error'
   | 'unsupported_legacy';
@@ -463,12 +470,18 @@ export const AppUpdateBanner: React.FC<AppUpdateBannerProps> = ({
   const [downloadedBytes, setDownloadedBytes] = useState<number>(0);
   const [totalBytes, setTotalBytes] = useState<number>(0);
   const [errorText, setErrorText] = useState<string | null>(null);
+  const [androidSdkInt, setAndroidSdkInt] = useState<number | null>(null);
 
   const lastCheckAtRef = useRef<number>(0);
   const checkInFlightRef = useRef<boolean>(false);
   const phaseRef = useRef<UpdateFlowPhase>('idle');
   phaseRef.current = phase;
   const awaitingInstallPermReturnRef = useRef<boolean>(false);
+  const permReturnTimerRef = useRef<number | null>(null);
+  const installReturnCheckTimerRef = useRef<number | null>(null);
+  const installLaunchedAtRef = useRef<number>(0);
+  const installLaunchInFlightRef = useRef<boolean>(false);
+  const isBackgroundedRef = useRef<boolean>(false);
 
   const checkForUpdate = useCallback(async (force = false) => {
     if (!isNativeAndroidApk()) return;
@@ -479,6 +492,7 @@ export const AppUpdateBanner: React.FC<AppUpdateBannerProps> = ({
       phaseRef.current === 'downloading' ||
       phaseRef.current === 'verifying' ||
       phaseRef.current === 'installing' ||
+      phaseRef.current === 'install_cancelled' ||
       phaseRef.current === 'permission_required'
     ) {
       return;
@@ -525,23 +539,35 @@ export const AppUpdateBanner: React.FC<AppUpdateBannerProps> = ({
   }, []);
 
   const triggerDownloadedApkInstall = useCallback(async () => {
+    if (installLaunchInFlightRef.current) return;
+    installLaunchInFlightRef.current = true;
+    if (installReturnCheckTimerRef.current !== null) {
+      window.clearTimeout(installReturnCheckTimerRef.current);
+      installReturnCheckTimerRef.current = null;
+    }
     setErrorText(null);
     setProgress(100);
-    const res = await installDownloadedNativeApk();
-    if (res.launched) {
-      setPhase('installing');
-      return;
+    installLaunchedAtRef.current = Date.now();
+    try {
+      const res = await installDownloadedNativeApk();
+      if (res.launched) {
+        installLaunchedAtRef.current = Date.now();
+        setPhase('installing');
+        return;
+      }
+      if (res.needsPermission) {
+        setPhase('permission_required');
+        return;
+      }
+      setPhase('error');
+      setErrorText(
+        res.missingFile
+          ? 'Update file cache se hat gayi thi. Dobara download karein.'
+          : res.error || 'Install dialog khul nahi saka. Dobara try karein.'
+      );
+    } finally {
+      installLaunchInFlightRef.current = false;
     }
-    if (res.needsPermission) {
-      setPhase('permission_required');
-      return;
-    }
-    setPhase('error');
-    setErrorText(
-      res.missingFile
-        ? 'Update file cache se hat gayi thi. Dobara download karein.'
-        : 'Install dialog khul nahi saka. Dobara try karein.'
-    );
   }, []);
 
   useEffect(() => {
@@ -549,6 +575,12 @@ export const AppUpdateBanner: React.FC<AppUpdateBannerProps> = ({
     let disposed = false;
     let removeAppState: (() => void) | null = null;
     let removeProgressSub: (() => void) | null = null;
+
+    void getNativeAppUpdaterSdkInt().then((sdk) => {
+      if (!disposed && sdk !== null) {
+        setAndroidSdkInt(sdk);
+      }
+    });
 
     const timerId = window.setTimeout(() => {
       if (!disposed) {
@@ -574,9 +606,24 @@ export const AppUpdateBanner: React.FC<AppUpdateBannerProps> = ({
         setProgress(100);
         setPhase('verifying');
       } else if (ev.status === 'installing') {
+        if (installReturnCheckTimerRef.current !== null) {
+          window.clearTimeout(installReturnCheckTimerRef.current);
+          installReturnCheckTimerRef.current = null;
+        }
+        installLaunchedAtRef.current = Date.now();
         setErrorText(null);
         setProgress(100);
         setPhase('installing');
+      } else if (ev.status === 'install_cancelled') {
+        if (installReturnCheckTimerRef.current !== null) {
+          window.clearTimeout(installReturnCheckTimerRef.current);
+          installReturnCheckTimerRef.current = null;
+        }
+        setProgress(100);
+        setPhase('install_cancelled');
+        setErrorText(
+          'Install prompt band ya cancel ho gaya. Agar Fingerprint/Lock ya Restricted Settings ne roka ho, toh neeche diye steps follow karke "Install Again" dabayein.'
+        );
       } else if (ev.status === 'permission_required') {
         setErrorText(null);
         setProgress(100);
@@ -587,9 +634,14 @@ export const AppUpdateBanner: React.FC<AppUpdateBannerProps> = ({
         setDownloadedBytes(0);
         setErrorText(null);
       } else if (ev.status === 'error') {
+        if (installReturnCheckTimerRef.current !== null) {
+          window.clearTimeout(installReturnCheckTimerRef.current);
+          installReturnCheckTimerRef.current = null;
+        }
         setPhase('error');
         setErrorText(
-          'Update download nahi ho saka. Internet check karke dobara try karein.'
+          ev.message ||
+            'Update download nahi ho saka. Internet check karke dobara try karein.'
         );
       }
     }).then((cleanup) => {
@@ -601,20 +653,58 @@ export const AppUpdateBanner: React.FC<AppUpdateBannerProps> = ({
     });
 
     void registerCapacitorAppStateChange((isActive) => {
-      if (disposed || !isActive) return;
+      if (disposed) return;
 
-      // Auto-launch Android package installer right after returning from "Allow from this source"
+      if (!isActive) {
+        isBackgroundedRef.current = true;
+        return;
+      }
+
+      const wasBackgrounded = isBackgroundedRef.current;
+      isBackgroundedRef.current = false;
+
+      if (permReturnTimerRef.current !== null) {
+        window.clearTimeout(permReturnTimerRef.current);
+        permReturnTimerRef.current = null;
+      }
+      if (installReturnCheckTimerRef.current !== null) {
+        window.clearTimeout(installReturnCheckTimerRef.current);
+        installReturnCheckTimerRef.current = null;
+      }
+
+      // Wait briefly for Android Activity transition / window focus to settle before launching installer
       if (
         awaitingInstallPermReturnRef.current ||
         phaseRef.current === 'permission_required'
       ) {
-        awaitingInstallPermReturnRef.current = false;
-        void canRequestNativePackageInstalls().then((allowed) => {
-          if (!disposed && allowed && phaseRef.current === 'permission_required') {
-            setPhase('installing');
-            void triggerDownloadedApkInstall();
+        permReturnTimerRef.current = window.setTimeout(() => {
+          permReturnTimerRef.current = null;
+          if (disposed) return;
+          awaitingInstallPermReturnRef.current = false;
+          void canRequestNativePackageInstalls().then((allowed) => {
+            if (!disposed && allowed && phaseRef.current === 'permission_required') {
+              void triggerDownloadedApkInstall();
+            }
+          });
+        }, SETTINGS_RETURN_SETTLE_MS);
+        return;
+      }
+
+      // If user returned from the system installer / fingerprint prompt without installing, exit spinner cleanly
+      if (
+        wasBackgrounded &&
+        phaseRef.current === 'installing' &&
+        Date.now() - installLaunchedAtRef.current >= MIN_INSTALLER_AWAY_MS
+      ) {
+        installReturnCheckTimerRef.current = window.setTimeout(() => {
+          installReturnCheckTimerRef.current = null;
+          if (!disposed && phaseRef.current === 'installing') {
+            setPhase('install_cancelled');
+            setErrorText(
+              'System install prompt poora hone se pehle band ho gaya. Neeche diye Android 14/15/16 steps check karke "Install Again" dabayein.'
+            );
           }
-        });
+        }, INSTALL_DISMISS_GRACE_MS);
         return;
       }
 
@@ -630,6 +720,14 @@ export const AppUpdateBanner: React.FC<AppUpdateBannerProps> = ({
     return () => {
       disposed = true;
       window.clearTimeout(timerId);
+      if (permReturnTimerRef.current !== null) {
+        window.clearTimeout(permReturnTimerRef.current);
+        permReturnTimerRef.current = null;
+      }
+      if (installReturnCheckTimerRef.current !== null) {
+        window.clearTimeout(installReturnCheckTimerRef.current);
+        installReturnCheckTimerRef.current = null;
+      }
       removeAppState?.();
       removeProgressSub?.();
     };
@@ -646,6 +744,14 @@ export const AppUpdateBanner: React.FC<AppUpdateBannerProps> = ({
       saveDismissedSignature(updateInfo.signature);
     }
     awaitingInstallPermReturnRef.current = false;
+    if (permReturnTimerRef.current !== null) {
+      window.clearTimeout(permReturnTimerRef.current);
+      permReturnTimerRef.current = null;
+    }
+    if (installReturnCheckTimerRef.current !== null) {
+      window.clearTimeout(installReturnCheckTimerRef.current);
+      installReturnCheckTimerRef.current = null;
+    }
     setPhase('idle');
     setProgress(0);
     setDownloadedBytes(0);
@@ -696,12 +802,27 @@ export const AppUpdateBanner: React.FC<AppUpdateBannerProps> = ({
   }, [updateInfo]);
 
   const handleOpenInstallPermission = useCallback(async () => {
-    awaitingInstallPermReturnRef.current = true;
+    if (phaseRef.current === 'permission_required') {
+      awaitingInstallPermReturnRef.current = true;
+    }
     const opened = await openNativeInstallPermissionSettings();
     if (!opened) {
       awaitingInstallPermReturnRef.current = false;
       setErrorText(
         'Phone Settings mein "Install unknown apps" allow karke dobara try karein.'
+      );
+    }
+  }, []);
+
+  const handleOpenAppDetails = useCallback(async () => {
+    if (phaseRef.current === 'permission_required') {
+      awaitingInstallPermReturnRef.current = true;
+    }
+    const opened = await openNativeAppDetailsSettings();
+    if (!opened) {
+      awaitingInstallPermReturnRef.current = false;
+      setErrorText(
+        'Phone Settings -> Apps -> Family Deen Chat -> top-right (⋮) -> Allow restricted settings on karein.'
       );
     }
   }, []);
@@ -720,22 +841,38 @@ export const AppUpdateBanner: React.FC<AppUpdateBannerProps> = ({
   const effectiveTotalBytes = totalBytes || updateInfo.sizeBytes || 0;
   const clampedProgress = Math.max(
     0,
-    Math.min(100, phase === 'verifying' || phase === 'installing' || phase === 'permission_required' ? 100 : progress)
+    Math.min(
+      100,
+      phase === 'verifying' ||
+        phase === 'installing' ||
+        phase === 'install_cancelled' ||
+        phase === 'permission_required'
+        ? 100
+        : progress
+    )
   );
   const isAnimatedStageActive =
     phase === 'downloading' ||
     phase === 'verifying' ||
     phase === 'installing' ||
+    phase === 'install_cancelled' ||
     phase === 'permission_required';
 
   const statusLineText =
     phase === 'installing' || phase === 'verifying'
       ? 'Installing...'
-      : phase === 'permission_required'
-        ? '100% Ready — Install permission chahiye'
-        : effectiveTotalBytes > 0
-          ? `Updating... (${formatMbValue(downloadedBytes)} / ${formatMbValue(effectiveTotalBytes)})`
-          : `Updating... (${formatMbValue(downloadedBytes)})`;
+      : phase === 'install_cancelled'
+        ? '100% Ready — Tap Install Again'
+        : phase === 'permission_required'
+          ? '100% Ready — Install permission chahiye'
+          : effectiveTotalBytes > 0
+            ? `Updating... (${formatMbValue(downloadedBytes)} / ${formatMbValue(effectiveTotalBytes)})`
+            : `Updating... (${formatMbValue(downloadedBytes)})`;
+
+  const showAndroid14GuidedSteps =
+    phase === 'permission_required' ||
+    phase === 'install_cancelled' ||
+    phase === 'installing';
 
   return (
     <div
@@ -757,9 +894,11 @@ export const AppUpdateBanner: React.FC<AppUpdateBannerProps> = ({
               >
                 {phase === 'installing'
                   ? 'Update Install Ho Raha Hai'
-                  : isBusyDownloading
-                    ? 'App Update Ho Raha Hai'
-                    : 'Naya Update Available Hai!'}
+                  : phase === 'install_cancelled'
+                    ? 'Update Tayyar Hai — Install Karein'
+                    : isBusyDownloading
+                      ? 'App Update Ho Raha Hai'
+                      : 'Naya Update Available Hai!'}
               </h2>
               {metaParts.length > 0 && (
                 <p className="text-[11px] text-emerald-100 truncate">
@@ -802,7 +941,7 @@ export const AppUpdateBanner: React.FC<AppUpdateBannerProps> = ({
                   <span className="absolute -inset-1.5 rounded-[18px] bg-emerald-400/20 animate-ping [animation-duration:2.2s]" />
                   {phase === 'installing' || phase === 'verifying' ? (
                     <CheckCircle2 className="relative w-7 h-7 text-[#15803D]" />
-                  ) : phase === 'permission_required' ? (
+                  ) : phase === 'permission_required' || phase === 'install_cancelled' ? (
                     <ShieldCheck className="relative w-7 h-7 text-amber-600" />
                   ) : (
                     <Download className="relative w-6 h-6 text-[#15803D] animate-bounce [animation-duration:1.4s]" />
@@ -816,7 +955,7 @@ export const AppUpdateBanner: React.FC<AppUpdateBannerProps> = ({
                   <span className="font-semibold text-[#0F2419]">
                     {phase === 'installing' || phase === 'verifying'
                       ? 'Ready to install'
-                      : phase === 'permission_required'
+                      : phase === 'permission_required' || phase === 'install_cancelled'
                         ? 'Download complete'
                         : 'Downloading update'}
                   </span>
@@ -855,9 +994,9 @@ export const AppUpdateBanner: React.FC<AppUpdateBannerProps> = ({
 
                 {phase === 'permission_required' && (
                   <p className="text-center text-[11px] leading-relaxed text-[#4A6355]">
-                    Bas ek baar Settings mein{' '}
+                    Bas ek baar{' '}
                     <span className="font-semibold text-[#0F2419]">
-                      Allow from this source
+                      Allow Unknown Apps
                     </span>{' '}
                     on karein — wapas aate hi install apne aap khul jayega.
                   </p>
@@ -868,6 +1007,48 @@ export const AppUpdateBanner: React.FC<AppUpdateBannerProps> = ({
                 <div className="flex items-start gap-2 rounded-xl bg-red-50 border border-red-200 px-3 py-2 text-xs text-red-700">
                   <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
                   <span>{errorText}</span>
+                </div>
+              )}
+
+              {showAndroid14GuidedSteps && (
+                <div className="rounded-2xl bg-white border border-[#DCEAE0] p-3 space-y-2 text-[11px] leading-relaxed text-[#334E3F]">
+                  <p className="font-semibold text-[#0F2419]">
+                    {androidSdkInt && androidSdkInt >= 34
+                      ? `Android ${androidSdkInt >= 36 ? '16' : androidSdkInt === 35 ? '15' : '14'} Update Setup Steps:`
+                      : 'Android 14 / 15 / 16 Update Setup Steps:'}
+                  </p>
+                  <ol className="space-y-1.5 list-none">
+                    <li>
+                      <span className="font-semibold text-[#15803D]">1.</span>{' '}
+                      Allow Unknown Apps: Tap{' '}
+                      <span className="font-semibold text-[#0F2419]">
+                        Allow Unknown Apps
+                      </span>{' '}
+                      and turn ON <span className="font-semibold text-[#0F2419]">Allow from this source</span>.
+                    </li>
+                    <li>
+                      <span className="font-semibold text-[#15803D]">2.</span>{' '}
+                      If greyed out: Tap{' '}
+                      <span className="font-semibold text-[#0F2419]">
+                        Open App Info
+                      </span>{' '}
+                      → top-right <span className="font-semibold text-[#0F2419]">3 dots (⋮)</span> →{' '}
+                      <span className="font-semibold text-[#0F2419]">
+                        Allow restricted settings
+                      </span>.
+                    </li>
+                    <li>
+                      <span className="font-semibold text-[#15803D]">3.</span>{' '}
+                      On Play Protect popup: Tap{' '}
+                      <span className="font-semibold text-[#0F2419]">
+                        More details
+                      </span>{' '}
+                      →{' '}
+                      <span className="font-semibold text-[#0F2419]">
+                        Install anyway
+                      </span>.
+                    </li>
+                  </ol>
                 </div>
               )}
 
@@ -884,42 +1065,72 @@ export const AppUpdateBanner: React.FC<AppUpdateBannerProps> = ({
               )}
 
               {phase === 'permission_required' && (
-                <div className="flex items-center gap-2.5">
+                <div className="space-y-2">
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => void handleOpenInstallPermission()}
+                      className="flex-1 min-h-[42px] px-3 py-2 rounded-xl bg-[#15803D] hover:bg-[#166534] active:scale-[0.99] text-white text-xs font-semibold inline-flex items-center justify-center gap-1.5 shadow-xs transition-all"
+                    >
+                      <ShieldCheck className="w-4 h-4 shrink-0" />
+                      <span>Allow Unknown Apps</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void handleOpenAppDetails()}
+                      className="min-h-[42px] px-3 py-2 rounded-xl border border-[#C7DBD0] bg-white hover:bg-[#F2F6F3] text-[#14532D] text-xs font-semibold inline-flex items-center justify-center gap-1.5 transition-colors shrink-0"
+                    >
+                      <Settings className="w-3.5 h-3.5 shrink-0" />
+                      <span>Open App Info</span>
+                    </button>
+                  </div>
                   <button
                     type="button"
                     onClick={handleDismiss}
-                    className="min-h-[44px] px-4 py-2.5 rounded-xl border border-[#E2EBE4] bg-white hover:bg-[#F2F6F3] text-xs sm:text-sm font-semibold text-[#4A6355] transition-colors"
+                    className="w-full min-h-[38px] px-4 py-1.5 rounded-xl border border-[#E2EBE4] bg-white hover:bg-[#F2F6F3] text-xs font-semibold text-[#4A6355] transition-colors"
                   >
                     Baad Mein
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => void handleOpenInstallPermission()}
-                    className="flex-1 min-h-[44px] px-4 py-2.5 rounded-xl bg-[#15803D] hover:bg-[#166534] active:scale-[0.99] text-white text-xs sm:text-sm font-semibold inline-flex items-center justify-center gap-2 shadow-xs transition-all"
-                  >
-                    <ShieldCheck className="w-4 h-4 shrink-0" />
-                    <span>Allow &amp; Install</span>
                   </button>
                 </div>
               )}
 
-              {phase === 'installing' && (
-                <div className="flex items-center gap-2.5">
-                  <button
-                    type="button"
-                    onClick={handleDismiss}
-                    className="min-h-[42px] px-4 py-2 rounded-xl border border-[#E2EBE4] bg-white hover:bg-[#F2F6F3] text-xs font-semibold text-[#4A6355] transition-colors"
-                  >
-                    Close
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => void triggerDownloadedApkInstall()}
-                    className="flex-1 min-h-[42px] px-4 py-2 rounded-xl bg-[#15803D] hover:bg-[#166534] active:scale-[0.99] text-white text-xs font-semibold inline-flex items-center justify-center gap-1.5 shadow-xs transition-all"
-                  >
-                    <Download className="w-4 h-4 shrink-0" />
-                    <span>Install Again</span>
-                  </button>
+              {(phase === 'installing' || phase === 'install_cancelled') && (
+                <div className="space-y-2">
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => void triggerDownloadedApkInstall()}
+                      className="flex-1 min-h-[42px] px-4 py-2 rounded-xl bg-[#15803D] hover:bg-[#166534] active:scale-[0.99] text-white text-xs font-semibold inline-flex items-center justify-center gap-1.5 shadow-xs transition-all"
+                    >
+                      <Download className="w-4 h-4 shrink-0" />
+                      <span>Install Again</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleDismiss}
+                      className="min-h-[42px] px-4 py-2 rounded-xl border border-[#E2EBE4] bg-white hover:bg-[#F2F6F3] text-xs font-semibold text-[#4A6355] transition-colors shrink-0"
+                    >
+                      Close
+                    </button>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => void handleOpenInstallPermission()}
+                      className="flex-1 min-h-[38px] px-3 py-1.5 rounded-xl border border-[#DCEAE0] bg-white hover:bg-[#F2F6F3] text-[#14532D] text-[11px] font-semibold inline-flex items-center justify-center gap-1.5 transition-colors"
+                    >
+                      <ShieldCheck className="w-3.5 h-3.5 shrink-0" />
+                      <span>Allow Unknown Apps</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void handleOpenAppDetails()}
+                      className="flex-1 min-h-[38px] px-3 py-1.5 rounded-xl border border-[#DCEAE0] bg-white hover:bg-[#F2F6F3] text-[#14532D] text-[11px] font-semibold inline-flex items-center justify-center gap-1.5 transition-colors"
+                    >
+                      <Settings className="w-3.5 h-3.5 shrink-0" />
+                      <span>Open App Info</span>
+                    </button>
+                  </div>
                 </div>
               )}
             </div>

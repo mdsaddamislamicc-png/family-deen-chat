@@ -7,6 +7,7 @@ import {
   Bell,
   BellOff,
   BellRing,
+  CalendarHeart,
   Camera,
   Check,
   CheckCircle2,
@@ -83,7 +84,9 @@ import { useBackHandler } from '../lib/backNavigation';
 import { saveAndNotifyDownload } from '../lib/unifiedDownload';
 import {
   isNativeAndroidApk,
+  isNativeAppUpdaterAvailable,
   isNativeTtsAvailable,
+  openNativeAppDetailsSettings,
   showNativeAndroidTestNotification,
   speakNativeTts,
   stopNativeTts,
@@ -101,6 +104,7 @@ import {
   scanImeiScreenshot,
 } from '../lib/imeiScanner';
 import { Avatar } from './Avatar';
+import { getCycleSummaryBadgeForLocalStorage } from './PrivateCycleTrackerModal';
 import { VerificationVideoPlayer } from './VerificationVideoPlayer';
 
 type MediaPermState = 'granted' | 'denied' | 'prompt';
@@ -190,6 +194,7 @@ interface SafetyShieldModalProps {
   onToggleDiscoverability?: (visible: boolean) => Promise<void> | void;
   updatingDiscoverability?: boolean;
   discoverabilityColumnMissing?: boolean;
+  onOpenCycleTracker?: () => void;
 }
 
 export function formatRemaining24h(expiresAt: string | null): string | null {
@@ -242,6 +247,7 @@ export const SafetyShieldModal: React.FC<SafetyShieldModalProps> = ({
   onToggleDiscoverability,
   updatingDiscoverability = false,
   discoverabilityColumnMissing = false,
+  onOpenCycleTracker,
 }) => {
   const galleryInputRef = useRef<HTMLInputElement | null>(null);
   const cameraInputRef = useRef<HTMLInputElement | null>(null);
@@ -1241,7 +1247,7 @@ export const SafetyShieldModal: React.FC<SafetyShieldModalProps> = ({
     };
 
     const appDetailsIntent =
-      'intent://settings/applications/com.android.chrome#Intent;scheme=package;action=android.settings.APPLICATION_DETAILS_SETTINGS;end';
+      'intent://settings/applications/com.familydeen.chat#Intent;scheme=package;action=android.settings.APPLICATION_DETAILS_SETTINGS;end';
 
     if (kind === 'battery') {
       launchIntentUri(
@@ -1249,9 +1255,15 @@ export const SafetyShieldModal: React.FC<SafetyShieldModalProps> = ({
       );
       window.setTimeout(() => {
         if (document.visibilityState === 'visible') {
-          launchIntentUri(appDetailsIntent);
+          if (isNativeAppUpdaterAvailable()) {
+            void openNativeAppDetailsSettings();
+          } else {
+            launchIntentUri(appDetailsIntent);
+          }
         }
       }, 650);
+    } else if (isNativeAppUpdaterAvailable()) {
+      void openNativeAppDetailsSettings();
     } else {
       launchIntentUri(appDetailsIntent);
     }
@@ -1918,6 +1930,49 @@ export const SafetyShieldModal: React.FC<SafetyShieldModalProps> = ({
                   )}
                 </div>
               )}
+
+              {/* Private Period & Cycle Calculator (100% Phone-Only localStorage · 0 KB Supabase) */}
+              {onOpenCycleTracker && (() => {
+                const cycleSummary = getCycleSummaryBadgeForLocalStorage(
+                  currentUser.id
+                );
+                return (
+                  <div
+                    className={`rounded-xl border border-rose-500/25 bg-rose-500/[0.05] p-3 flex items-center justify-between gap-3`}
+                  >
+                    <div className="flex items-start gap-2.5 min-w-0">
+                      <CalendarHeart className="w-4 h-4 shrink-0 mt-0.5 text-rose-600 dark:text-rose-400" />
+                      <div className="min-w-0">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <p
+                            className={`text-xs font-semibold ${activeTheme.sidebarPrimaryTextClass}`}
+                          >
+                            Private Period &amp; Cycle Calculator
+                          </p>
+                          <span className="px-1.5 py-0.5 rounded text-[10px] font-bold uppercase tracking-wide bg-emerald-500/15 text-emerald-800 dark:text-emerald-200">
+                            {cycleSummary.privacyBlur
+                              ? 'Hidden · Local Only'
+                              : cycleSummary.countdownLabel || '0 KB Server'}
+                          </span>
+                        </div>
+                        <p
+                          className={`text-[11px] leading-snug mt-0.5 ${activeTheme.sidebarMutedTextClass}`}
+                        >
+                          100% private phone-only tracker with ovulation window,
+                          visual calendar &amp; 3-month forecast.
+                        </p>
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={onOpenCycleTracker}
+                      className="min-h-[38px] px-3 py-1.5 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-semibold shrink-0 transition-colors cursor-pointer"
+                    >
+                      Open
+                    </button>
+                  </div>
+                );
+              })()}
 
               {/* Inline Edit Profile Form */}
               {isEditingProfile && onUpdateProfile && (

@@ -251,6 +251,7 @@ export type NativeAppUpdateStatus =
   | 'downloading'
   | 'verifying'
   | 'installing'
+  | 'install_cancelled'
   | 'permission_required'
   | 'cancelled'
   | 'error';
@@ -267,6 +268,7 @@ interface AppUpdaterPluginInterface {
   isSupported(): Promise<{ supported?: boolean; sdkInt?: number }>;
   canRequestPackageInstalls(): Promise<{ allowed?: boolean }>;
   openInstallPermissionSettings(): Promise<{ opened?: boolean }>;
+  openAppDetailsSettings(): Promise<{ opened?: boolean }>;
   downloadAndInstall(options: {
     url: string;
     expectedBytes?: number;
@@ -2073,6 +2075,7 @@ export async function subscribeNativeAppUpdateProgress(
       const status: NativeAppUpdateStatus =
         raw?.status === 'verifying' ||
         raw?.status === 'installing' ||
+        raw?.status === 'install_cancelled' ||
         raw?.status === 'permission_required' ||
         raw?.status === 'cancelled' ||
         raw?.status === 'error'
@@ -2151,6 +2154,28 @@ export async function openNativeInstallPermissionSettings(): Promise<boolean> {
     return Boolean(res?.opened);
   } catch {
     return false;
+  }
+}
+
+export async function openNativeAppDetailsSettings(): Promise<boolean> {
+  if (!isNativeAppUpdaterAvailable()) return false;
+  try {
+    const res = await AppUpdater.openAppDetailsSettings();
+    return Boolean(res?.opened);
+  } catch {
+    return false;
+  }
+}
+
+export async function getNativeAppUpdaterSdkInt(): Promise<number | null> {
+  if (!isNativeAppUpdaterAvailable()) return null;
+  try {
+    const res = await AppUpdater.isSupported();
+    return typeof res?.sdkInt === 'number' && Number.isFinite(res.sdkInt)
+      ? res.sdkInt
+      : null;
+  } catch {
+    return null;
   }
 }
 

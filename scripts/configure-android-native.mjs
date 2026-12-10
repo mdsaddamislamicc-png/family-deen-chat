@@ -7472,8 +7472,12 @@ public class NativeScreenSharePlugin extends Plugin {
 const APP_UPDATER_PLUGIN_JAVA = `package ${APP_PACKAGE};
 
 import android.app.Activity;
+import android.app.PendingIntent;
+import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
+import android.content.IntentFilter;
+import android.content.pm.PackageInstaller;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Handler;
@@ -7492,8 +7496,10 @@ import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
+import java.util.List;
 import java.util.Locale;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -7503,7 +7509,8 @@ import java.util.concurrent.atomic.AtomicBoolean;
  * Zero-browser native in-app APK downloader & Package Installer trigger.
  * Downloads FamilyDeenChat.apk into app-private external cache (or internal cache fallback),
  * streams real-time progress events to WebView, verifies APK magic bytes, checks
- * REQUEST_INSTALL_PACKAGES permission, and launches Android's native update dialog via FileProvider.
+ * REQUEST_INSTALL_PACKAGES permission, and commits via Android PackageInstaller.Session
+ * inside the active Activity task (with clean ACTION_VIEW fallback).
  */
 @CapacitorPlugin(name = "AppUpdater")
 public class AppUpdaterPlugin extends Plugin {
@@ -7511,6 +7518,8 @@ public class AppUpdaterPlugin extends Plugin {
     private static final String APK_FILE_NAME = "FamilyDeenChat.apk";
     private static final String APK_TMP_NAME = "FamilyDeenChat.apk.tmp";
     private static final String APK_MIME_TYPE = "application/vnd.android.package-archive";
+    private static final String ACTION_PACKAGE_INSTALL_STATUS = "${APP_PACKAGE}.ACTION_PACKAGE_INSTALL_STATUS";
+    private static final int PACKAGE_INSTALL_STATUS_REQ_CODE = 42077;
     private static final int CONNECT_TIMEOUT_MS = 20_000;
     private static final int READ_TIMEOUT_MS = 30_000;
     private static final int MAX_REDIRECTS = 8;
@@ -7527,6 +7536,8 @@ public class AppUpdaterPlugin extends Plugin {
     private static volatile AppUpdaterPlugin activeInstance = null;
     private static volatile HttpURLConnection activeConnection = null;
     private static volatile String lastDownloadedApkPath = null;
+    private static volatile int activeInstallSessionId = -1;
+    private volatile BroadcastReceiver installStatusReceiver = null;
 
     @Override
     public void load() {
@@ -7534,12 +7545,24 @@ public class AppUpdaterPlugin extends Plugin {
         activeInstance = this;
         final Context ctx = getContext() != null ? getContext().getApplicationContext() : null;
         if (ctx != null) {
+            ensureInstallStatusReceiver(ctx);
             EXECUTOR.execute(() -> cleanupStaleFiles(ctx, STALE_APK_AGE_MS));
         }
     }
 
     @Override
     protected void handleOnDestroy() {
+        BroadcastReceiver receiver = this.installStatusReceiver;
+        this.installStatusReceiver = null;
+        if (receiver != null) {
+            Context ctx = getContext() != null ? getContext().getApplicationContext() : null;
+            if (ctx != null) {
+                try {
+                    ctx.unregisterReceiver(receiver);
+                } catch (Throwable ignored) {
+                }
+            }
+        }
         if (activeInstance == this) {
             activeInstance = null;
         }
@@ -7665,21 +7688,236 @@ public class AppUpdaterPlugin extends Plugin {
         }
     }
 
-    private static boolean launchNativeInstaller(Context appCtx, Activity activity, File apkFile) {
+    private synchronized void ensureInstallStatusReceiver(final Context appCtx) {
+        if (appCtx == null || this.installStatusReceiver != null) {
+            return;
+        }
+        BroadcastReceiver receiver = new BroadcastReceiver() {
+            @Override
+            public void onReceive(Context context, Intent intent) {
+                if (intent == null || !ACTION_PACKAGE_INSTALL_STATUS.equals(intent.getAction())) {
+                    return;
+                }
+                int status = intent.getIntExtra(PackageInstaller.EXTRA_STATUS, PackageInstaller.STATUS_FAILURE);
+                String statusMsg = intent.getStringExtra(PackageInstaller.EXTRA_STATUS_MESSAGE);
+
+                if (status == PackageInstaller.STATUS_PENDING_USER_ACTION) {
+                    final Intent confirmIntent;
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                        confirmIntent = intent.getParcelableExtra(Intent.EXTRA_INTENT, Intent.class);
+                    } else {
+                        @SuppressWarnings("deprecation")
+                        Intent legacyConfirm = intent.getParcelableExtra(Intent.EXTRA_INTENT);
+                        confirmIntent = legacyConfirm;
+                    }
+                    if (confirmIntent == null) {
+                        activeInstallSessionId = -1;
+                        emitProgress("error", 100, 0L, 0L, "Installer confirmation screen could not be opened.");
+                        return;
+                    }
+                    MAIN_HANDLER.post(() -> {
+                        AppUpdaterPlugin plugin = activeInstance;
+                        Activity act = plugin != null ? plugin.getActivity() : null;
+                        clearActivityLockScreenForInstaller(act);
+                        try {
+                            if (act != null && !act.isFinishing() && !act.isDestroyed()) {
+                                // Keep confirmation & fingerprint/PIN prompt bound to the foreground Activity task
+                                confirmIntent.setFlags(
+                                    confirmIntent.getFlags()
+                                        & ~(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP)
+                                );
+                                act.startActivity(confirmIntent);
+                            } else {
+                                confirmIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                                appCtx.startActivity(confirmIntent);
+                            }
+                        } catch (Throwable launchErr) {
+                            activeInstallSessionId = -1;
+                            emitProgress("error", 100, 0L, 0L, "Could not launch system install prompt.");
+                        }
+                    });
+                    return;
+                }
+
+                activeInstallSessionId = -1;
+                if (status == PackageInstaller.STATUS_SUCCESS) {
+                    emitProgress("installing", 100, 0L, 0L, "Update installed.");
+                } else if (status == PackageInstaller.STATUS_FAILURE_ABORTED) {
+                    emitProgress(
+                        "install_cancelled",
+                        100,
+                        0L,
+                        0L,
+                        statusMsg != null && !statusMsg.trim().isEmpty()
+                            ? statusMsg.trim()
+                            : "Install prompt cancelled or dismissed."
+                    );
+                } else {
+                    String errMsg;
+                    if (status == PackageInstaller.STATUS_FAILURE_BLOCKED) {
+                        errMsg = "Install blocked by Play Protect or Restricted Settings. Follow the Android 14/15/16 steps below.";
+                    } else if (status == PackageInstaller.STATUS_FAILURE_STORAGE) {
+                        errMsg = "Not enough free phone storage to install update.";
+                    } else if (status == PackageInstaller.STATUS_FAILURE_CONFLICT) {
+                        errMsg = "Signature or version conflict with installed app.";
+                    } else if (status == PackageInstaller.STATUS_FAILURE_INCOMPATIBLE) {
+                        errMsg = "This APK is not compatible with this device.";
+                    } else if (status == PackageInstaller.STATUS_FAILURE_INVALID) {
+                        errMsg = "Downloaded APK file could not be verified. Please retry.";
+                    } else {
+                        errMsg = (statusMsg != null && !statusMsg.trim().isEmpty())
+                            ? statusMsg.trim()
+                            : "Android package installer failed to complete.";
+                    }
+                    emitProgress("error", 100, 0L, 0L, errMsg);
+                }
+            }
+        };
+
+        try {
+            IntentFilter filter = new IntentFilter(ACTION_PACKAGE_INSTALL_STATUS);
+            if (Build.VERSION.SDK_INT >= 33) {
+                appCtx.registerReceiver(receiver, filter, Context.RECEIVER_NOT_EXPORTED);
+            } else {
+                appCtx.registerReceiver(receiver, filter);
+            }
+            this.installStatusReceiver = receiver;
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private static void clearActivityLockScreenForInstaller(Activity activity) {
+        if (activity instanceof MainActivity) {
+            try {
+                MainActivity main = (MainActivity) activity;
+                if (!main.isLockScreenShowActive()) {
+                    main.applyLockScreenFlags(false);
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
+    private static void abandonStaleInstallerSessions(PackageInstaller packageInstaller) {
+        if (packageInstaller == null) return;
+        int prevId = activeInstallSessionId;
+        activeInstallSessionId = -1;
+        if (prevId > 0) {
+            try {
+                packageInstaller.abandonSession(prevId);
+            } catch (Throwable ignored) {
+            }
+        }
+        try {
+            List<PackageInstaller.SessionInfo> mySessions = packageInstaller.getMySessions();
+            if (mySessions != null) {
+                for (PackageInstaller.SessionInfo info : mySessions) {
+                    if (info != null && !info.isActive()) {
+                        try {
+                            packageInstaller.abandonSession(info.getSessionId());
+                        } catch (Throwable ignored) {
+                        }
+                    }
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private static boolean launchViaPackageInstallerSession(Context appCtx, File apkFile) {
+        if (appCtx == null || apkFile == null || !apkFile.exists()) {
+            return false;
+        }
+        AppUpdaterPlugin plugin = activeInstance;
+        if (plugin != null) {
+            plugin.ensureInstallStatusReceiver(appCtx);
+        }
+
+        PackageInstaller packageInstaller = appCtx.getPackageManager().getPackageInstaller();
+        if (packageInstaller == null) {
+            return false;
+        }
+        abandonStaleInstallerSessions(packageInstaller);
+
+        PackageInstaller.Session session = null;
+        boolean committed = false;
+        try {
+            PackageInstaller.SessionParams params = new PackageInstaller.SessionParams(
+                PackageInstaller.SessionParams.MODE_FULL_INSTALL
+            );
+            params.setAppPackageName(appCtx.getPackageName());
+            params.setSize(apkFile.length());
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                params.setRequireUserAction(PackageInstaller.SessionParams.USER_ACTION_REQUIRED);
+            }
+
+            int sessionId = packageInstaller.createSession(params);
+            activeInstallSessionId = sessionId;
+            session = packageInstaller.openSession(sessionId);
+
+            try (
+                FileInputStream in = new FileInputStream(apkFile);
+                OutputStream out = session.openWrite("FamilyDeenChat.apk", 0, apkFile.length())
+            ) {
+                byte[] buf = new byte[BUFFER_SIZE];
+                int len;
+                while ((len = in.read(buf)) != -1) {
+                    out.write(buf, 0, len);
+                }
+                session.fsync(out);
+            }
+
+            Intent callbackIntent = new Intent(ACTION_PACKAGE_INSTALL_STATUS);
+            callbackIntent.setPackage(appCtx.getPackageName());
+            int piFlags = PendingIntent.FLAG_UPDATE_CURRENT;
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                piFlags |= PendingIntent.FLAG_MUTABLE;
+            }
+            PendingIntent statusPi = PendingIntent.getBroadcast(
+                appCtx,
+                PACKAGE_INSTALL_STATUS_REQ_CODE,
+                callbackIntent,
+                piFlags
+            );
+            session.commit(statusPi.getIntentSender());
+            committed = true;
+            return true;
+        } catch (Throwable sessionErr) {
+            activeInstallSessionId = -1;
+            return false;
+        } finally {
+            if (session != null) {
+                if (!committed) {
+                    try {
+                        session.abandon();
+                    } catch (Throwable ignored) {
+                    }
+                }
+                try {
+                    session.close();
+                } catch (Throwable ignored) {
+                }
+            }
+        }
+    }
+
+    private static boolean launchLegacyViewInstaller(Context appCtx, Activity activity, File apkFile) {
         if (appCtx == null || apkFile == null || !apkFile.exists()) {
             return false;
         }
         String authority = appCtx.getPackageName() + ".fileprovider";
         Uri apkUri = FileProvider.getUriForFile(appCtx, authority, apkFile);
+        boolean hasActiveActivity = activity != null && !activity.isFinishing() && !activity.isDestroyed();
 
         Intent viewIntent = new Intent(Intent.ACTION_VIEW);
         viewIntent.setDataAndType(apkUri, APK_MIME_TYPE);
-        viewIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
         viewIntent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
-        viewIntent.addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP);
+        if (!hasActiveActivity) {
+            viewIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+        }
 
         try {
-            if (activity != null && !activity.isFinishing()) {
+            if (hasActiveActivity) {
                 activity.startActivity(viewIntent);
             } else {
                 appCtx.startActivity(viewIntent);
@@ -7690,8 +7928,11 @@ public class AppUpdaterPlugin extends Plugin {
                 @SuppressWarnings("deprecation")
                 Intent legacyIntent = new Intent(Intent.ACTION_INSTALL_PACKAGE);
                 legacyIntent.setData(apkUri);
-                legacyIntent.setFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
-                if (activity != null && !activity.isFinishing()) {
+                legacyIntent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                if (!hasActiveActivity) {
+                    legacyIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                }
+                if (hasActiveActivity) {
                     activity.startActivity(legacyIntent);
                 } else {
                     appCtx.startActivity(legacyIntent);
@@ -7701,6 +7942,36 @@ public class AppUpdaterPlugin extends Plugin {
                 return false;
             }
         }
+    }
+
+    private static boolean launchNativeInstaller(Context appCtx, Activity activity, File apkFile) {
+        if (appCtx == null || apkFile == null || !apkFile.exists()) {
+            return false;
+        }
+        MAIN_HANDLER.post(() -> clearActivityLockScreenForInstaller(activity));
+
+        if (launchViaPackageInstallerSession(appCtx, apkFile)) {
+            return true;
+        }
+
+        final AtomicBoolean fallbackOk = new AtomicBoolean(false);
+        final Object lock = new Object();
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            return launchLegacyViewInstaller(appCtx, activity, apkFile);
+        }
+        MAIN_HANDLER.post(() -> {
+            synchronized (lock) {
+                fallbackOk.set(launchLegacyViewInstaller(appCtx, activity, apkFile));
+                lock.notifyAll();
+            }
+        });
+        synchronized (lock) {
+            try {
+                lock.wait(1500L);
+            } catch (InterruptedException ignored) {
+            }
+        }
+        return fallbackOk.get();
     }
 
     private static HttpURLConnection openFollowingAllowedRedirects(String initialUrl) throws IOException {
@@ -7767,7 +8038,8 @@ public class AppUpdaterPlugin extends Plugin {
     @PluginMethod
     public void openInstallPermissionSettings(PluginCall call) {
         Activity activity = getActivity();
-        Context ctx = activity != null ? activity : getContext();
+        boolean hasActiveActivity = activity != null && !activity.isFinishing() && !activity.isDestroyed();
+        Context ctx = hasActiveActivity ? activity : getContext();
         if (ctx == null) {
             call.reject("Context unavailable");
             return;
@@ -7778,7 +8050,7 @@ public class AppUpdaterPlugin extends Plugin {
                     Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
                     Uri.parse("package:" + ctx.getPackageName())
                 );
-                if (activity == null) {
+                if (!hasActiveActivity) {
                     intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
                 }
                 ctx.startActivity(intent);
@@ -7790,7 +8062,7 @@ public class AppUpdaterPlugin extends Plugin {
             try {
                 Intent fallback = new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS);
                 fallback.setData(Uri.parse("package:" + ctx.getPackageName()));
-                if (activity == null) {
+                if (!hasActiveActivity) {
                     fallback.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
                 }
                 ctx.startActivity(fallback);
@@ -7802,6 +8074,32 @@ public class AppUpdaterPlugin extends Plugin {
                 res.put("opened", false);
                 call.resolve(res);
             }
+        }
+    }
+
+    @PluginMethod
+    public void openAppDetailsSettings(PluginCall call) {
+        Activity activity = getActivity();
+        boolean hasActiveActivity = activity != null && !activity.isFinishing() && !activity.isDestroyed();
+        Context ctx = hasActiveActivity ? activity : getContext();
+        if (ctx == null) {
+            call.reject("Context unavailable");
+            return;
+        }
+        try {
+            Intent intent = new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS);
+            intent.setData(Uri.parse("package:" + ctx.getPackageName()));
+            if (!hasActiveActivity) {
+                intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            }
+            ctx.startActivity(intent);
+            JSObject res = new JSObject();
+            res.put("opened", true);
+            call.resolve(res);
+        } catch (Throwable err) {
+            JSObject res = new JSObject();
+            res.put("opened", false);
+            call.resolve(res);
         }
     }
 
@@ -7834,15 +8132,17 @@ public class AppUpdaterPlugin extends Plugin {
 
         final Activity activity = getActivity();
         final File targetFile = apkFile;
-        MAIN_HANDLER.post(() -> {
+        EXECUTOR.execute(() -> {
             boolean launched = launchNativeInstaller(ctx, activity, targetFile);
-            JSObject res = new JSObject();
-            res.put("launched", launched);
-            res.put("needsPermission", false);
-            if (!launched) {
-                res.put("error", "Could not open Android package installer.");
-            }
-            call.resolve(res);
+            MAIN_HANDLER.post(() -> {
+                JSObject res = new JSObject();
+                res.put("launched", launched);
+                res.put("needsPermission", false);
+                if (!launched) {
+                    res.put("error", "Could not open Android package installer.");
+                }
+                call.resolve(res);
+            });
         });
     }
 
@@ -8001,20 +8301,18 @@ public class AppUpdaterPlugin extends Plugin {
             final File apkReady = finalFile;
             final long doneBytes = downloaded;
             final long doneTotal = finalTotal;
-            MAIN_HANDLER.post(() -> {
-                AppUpdaterPlugin plugin = activeInstance;
-                Activity act = plugin != null ? plugin.getActivity() : null;
-                boolean launched = launchNativeInstaller(appCtx, act, apkReady);
-                if (!launched) {
-                    emitProgress(
-                        "error",
-                        100,
-                        doneBytes,
-                        doneTotal,
-                        "Could not open Android package installer."
-                    );
-                }
-            });
+            AppUpdaterPlugin plugin = activeInstance;
+            Activity act = plugin != null ? plugin.getActivity() : null;
+            boolean launched = launchNativeInstaller(appCtx, act, apkReady);
+            if (!launched) {
+                emitProgress(
+                    "error",
+                    100,
+                    doneBytes,
+                    doneTotal,
+                    "Could not open Android package installer."
+                );
+            }
         } catch (Throwable err) {
             if (tmpFile.exists()) {
                 //noinspection ResultOfMethodCallIgnored
@@ -9739,6 +10037,7 @@ import java.util.Set;
 public class MainActivity extends BridgeActivity {
     public static volatile boolean isInForeground = false;
     private volatile boolean keepWebViewAliveInBackground = false;
+    private volatile boolean lockScreenShowActive = false;
     private PermissionRequest pendingWebPermissionRequest = null;
     private String[] pendingWebPermissionResources = null;
     private ActivityResultLauncher<String[]> webPermissionLauncher = null;
@@ -9957,6 +10256,14 @@ public class MainActivity extends BridgeActivity {
         } catch (Throwable ignored) {
         }
         handleIncomingCallIntent(getIntent(), false);
+        boolean isUrgentAlarmLaunch = getIntent() != null
+            && "true".equalsIgnoreCase(getIntent().getStringExtra("urgentAlarm"));
+        if (isUrgentAlarmLaunch) {
+            lockScreenShowActive = true;
+            applyLockScreenFlags(true);
+        } else if (!lockScreenShowActive) {
+            applyLockScreenFlags(false);
+        }
     }
 
     @Override
@@ -9968,6 +10275,10 @@ public class MainActivity extends BridgeActivity {
 
     private void handleIncomingCallIntent(Intent intent, boolean isWarmResume) {
         if (intent == null) return;
+        if ("true".equalsIgnoreCase(intent.getStringExtra("urgentAlarm"))) {
+            lockScreenShowActive = true;
+            applyLockScreenFlags(true);
+        }
         String eventTypeExtra = intent.getStringExtra("eventType");
         String typeExtra = intent.getStringExtra("type");
         String urlExtra = intent.getStringExtra("url");
@@ -10117,11 +10428,13 @@ public class MainActivity extends BridgeActivity {
         }
     }
 
-    public void setKeepWebViewAliveState(final boolean active, final boolean isCall) {
-        this.keepWebViewAliveInBackground = active;
+    public boolean isLockScreenShowActive() {
+        return this.lockScreenShowActive;
+    }
+
+    public void applyLockScreenFlags(final boolean showOnLock) {
         runOnUiThread(() -> {
             try {
-                boolean showOnLock = active && isCall;
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
                     setShowWhenLocked(showOnLock);
                     setTurnScreenOn(showOnLock);
@@ -10144,6 +10457,13 @@ public class MainActivity extends BridgeActivity {
             } catch (Throwable ignored) {
             }
         });
+    }
+
+    public void setKeepWebViewAliveState(final boolean active, final boolean isCall) {
+        this.keepWebViewAliveInBackground = active;
+        boolean showOnLock = active && isCall;
+        this.lockScreenShowActive = showOnLock;
+        applyLockScreenFlags(showOnLock);
     }
 
     @Override
@@ -10178,6 +10498,14 @@ public class MainActivity extends BridgeActivity {
     public void onResume() {
         isInForeground = true;
         super.onResume();
+        if (!lockScreenShowActive) {
+            Intent currentIntent = getIntent();
+            boolean isUrgentAlarm = currentIntent != null
+                && "true".equalsIgnoreCase(currentIntent.getStringExtra("urgentAlarm"));
+            if (!isUrgentAlarm) {
+                applyLockScreenFlags(false);
+            }
+        }
         if (this.bridge != null && this.bridge.getWebView() != null) {
             try {
                 WebView webView = this.bridge.getWebView();
@@ -10226,6 +10554,8 @@ class MainActivity : BridgeActivity() {
 
     @Volatile
     private var keepWebViewAliveInBackground: Boolean = false
+    @Volatile
+    private var lockScreenShowActive: Boolean = false
     private var pendingWebPermissionRequest: PermissionRequest? = null
     private var pendingWebPermissionResources: Array<String>? = null
     private var webPermissionLauncher: ActivityResultLauncher<Array<String>>? = null
@@ -10425,6 +10755,13 @@ class MainActivity : BridgeActivity() {
         } catch (_: Throwable) {
         }
         handleIncomingCallIntent(intent, false)
+        val isUrgentAlarmLaunch = "true".equals(intent?.getStringExtra("urgentAlarm"), ignoreCase = true)
+        if (isUrgentAlarmLaunch) {
+            lockScreenShowActive = true
+            applyLockScreenFlags(true)
+        } else if (!lockScreenShowActive) {
+            applyLockScreenFlags(false)
+        }
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -10435,6 +10772,10 @@ class MainActivity : BridgeActivity() {
 
     private fun handleIncomingCallIntent(intent: Intent?, isWarmResume: Boolean) {
         if (intent == null) return
+        if ("true".equals(intent.getStringExtra("urgentAlarm"), ignoreCase = true)) {
+            lockScreenShowActive = true
+            applyLockScreenFlags(true)
+        }
         val eventTypeExtra = intent.getStringExtra("eventType")
         val typeExtra = intent.getStringExtra("type")
         val urlExtra = intent.getStringExtra("url")
@@ -10571,11 +10912,13 @@ class MainActivity : BridgeActivity() {
         }
     }
 
-    fun setKeepWebViewAliveState(active: Boolean, isCall: Boolean) {
-        keepWebViewAliveInBackground = active
+    fun isLockScreenShowActive(): Boolean {
+        return lockScreenShowActive
+    }
+
+    fun applyLockScreenFlags(showOnLock: Boolean) {
         runOnUiThread {
             try {
-                val showOnLock = active && isCall
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
                     setShowWhenLocked(showOnLock)
                     setTurnScreenOn(showOnLock)
@@ -10600,6 +10943,13 @@ class MainActivity : BridgeActivity() {
             } catch (_: Throwable) {
             }
         }
+    }
+
+    fun setKeepWebViewAliveState(active: Boolean, isCall: Boolean) {
+        keepWebViewAliveInBackground = active
+        val showOnLock = active && isCall
+        lockScreenShowActive = showOnLock
+        applyLockScreenFlags(showOnLock)
     }
 
     override fun onPause() {
@@ -10629,6 +10979,12 @@ class MainActivity : BridgeActivity() {
     override fun onResume() {
         isInForeground = true
         super.onResume()
+        if (!lockScreenShowActive) {
+            val isUrgentAlarm = "true".equals(intent?.getStringExtra("urgentAlarm"), ignoreCase = true)
+            if (!isUrgentAlarm) {
+                applyLockScreenFlags(false)
+            }
+        }
         try {
             this.bridge?.webView?.onResume()
             this.bridge?.webView?.resumeTimers()

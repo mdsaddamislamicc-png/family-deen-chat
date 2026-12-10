@@ -407,6 +407,7 @@ import { AndroidCallPermissionBanner } from './components/AndroidCallPermissionB
 import { AiAssistantModal } from './components/AiAssistantModal';
 import { KidsTouchCanvasModal } from './components/KidsTouchCanvasModal';
 import { KidsDressUpModal } from './components/KidsDressUpModal';
+import { PrivateCycleTrackerModal } from './components/PrivateCycleTrackerModal';
 import {
   BackLayerEntry,
   BackNavigationProvider,
@@ -438,7 +439,8 @@ type AppModalKey =
   | 'sos'
   | 'new_request'
   | 'safe_checkin'
-  | 'video_verification';
+  | 'video_verification'
+  | 'cycle_tracker';
 
 interface VideoTarget {
   requestId?: string | null;
@@ -1624,6 +1626,7 @@ export default function App() {
   const [isSosSirenRinging, setIsSosSirenRinging] = useState(false);
   const [safetyModalOpen, setSafetyModalOpen] = useState(false);
   const [safetyEditMode, setSafetyEditMode] = useState(false);
+  const [cycleTrackerModalOpen, setCycleTrackerModalOpen] = useState(false);
   const [updatingDiscoverability, setUpdatingDiscoverability] = useState(false);
   const [discoverabilityColumnMissing, setDiscoverabilityColumnMissing] =
     useState(false);
@@ -15524,6 +15527,9 @@ export default function App() {
       case 'video_verification':
         setVideoModalTarget(open ? { requestId: null } : null);
         break;
+      case 'cycle_tracker':
+        setCycleTrackerModalOpen(open);
+        break;
     }
   }, []);
 
@@ -15554,6 +15560,7 @@ export default function App() {
         case 'safety':
         case 'theme_picker':
         case 'video_verification':
+        case 'cycle_tracker':
           return true;
       }
     },
@@ -15687,6 +15694,7 @@ export default function App() {
       new_request: isVerifiedHomeUnlocked && newRequestModalOpen,
       safe_checkin: isVerifiedHomeUnlocked && safeCheckInModalOpen,
       video_verification: Boolean(currentUser && videoModalTarget !== null),
+      cycle_tracker: Boolean(currentUser && cycleTrackerModalOpen),
     }),
     [
       aiAssistantModalOpen,
@@ -15695,6 +15703,7 @@ export default function App() {
       canModerateNormalMembers,
       canOpenSuperAdminDashboard,
       currentUser,
+      cycleTrackerModalOpen,
       hadithModalOpen,
       isRegularMemberBlocked,
       isSuperAdminFullGateLocked,
@@ -15831,6 +15840,7 @@ export default function App() {
       'kids_canvas',
       'kids_dressup',
       'ai_assistant',
+      'cycle_tracker',
       'super_admin',
       'safety',
       'settings',
@@ -18396,6 +18406,11 @@ export default function App() {
         }
         updatingDiscoverability={updatingDiscoverability}
         discoverabilityColumnMissing={discoverabilityColumnMissing}
+        onOpenCycleTracker={
+          currentUser
+            ? () => navigateToModal('cycle_tracker', 'safety')
+            : undefined
+        }
         onRetryConnection={async () => {
           const res = await loadAppData();
           if (res.profile?.verification_status === 'verified') {
@@ -18411,6 +18426,17 @@ export default function App() {
           }
         }}
       />
+
+      {/* 100% Private Local-Only Women's Period & Cycle Calculator Modal */}
+      {currentUser && (
+        <PrivateCycleTrackerModal
+          isOpen={cycleTrackerModalOpen}
+          onClose={() => closeModalStepBack('cycle_tracker')}
+          userId={currentUser.id}
+          wallpaperId={wallpaperId}
+          onNotifyToast={showToast}
+        />
+      )}
 
       {/* Push & Service Worker Diagnostics Modal (Super Admin Only by Default) */}
       <PushDiagnosticsModal
