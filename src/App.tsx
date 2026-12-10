@@ -3629,12 +3629,14 @@ export default function App() {
         : [];
 
     const nowEnrichMs = Date.now();
+    const dismissedMapNow = readRecheckTrackMap(RECHECK_DISMISSED_PREFIX, uid);
     const latestUnexpiredVideoByReqId = new Map<
       string,
       VerificationVideoRecord
     >();
     for (const v of resolvedVerificationVideos) {
       if (!v.request_id) continue;
+      if (v.status === 'approved' || v.status === 'rejected') continue;
       if (new Date(v.expires_at).getTime() <= nowEnrichMs) continue;
       if (!latestUnexpiredVideoByReqId.has(v.request_id)) {
         latestUnexpiredVideoByReqId.set(v.request_id, v);
@@ -3644,6 +3646,18 @@ export default function App() {
     nextRequests = nextRequests.map((r) => {
       const matchedVid = latestUnexpiredVideoByReqId.get(r.id);
       if (!matchedVid) return r;
+      const dismissedIso = dismissedMapNow[r.id];
+      const dismissedMs = dismissedIso ? Date.parse(dismissedIso) : 0;
+      const vidCreatedMs = new Date(matchedVid.created_at).getTime();
+      if (
+        Number.isFinite(dismissedMs) &&
+        dismissedMs > 0 &&
+        Number.isFinite(vidCreatedMs) &&
+        vidCreatedMs <= dismissedMs + 2000 &&
+        !r.video_requested
+      ) {
+        return r;
+      }
       const existingUrl = r.request_video_url || r.verification_video_url;
       const existingExpMs = r.verification_expires_at
         ? new Date(r.verification_expires_at).getTime()
@@ -3651,9 +3665,21 @@ export default function App() {
       const hasValidExisting =
         Boolean(existingUrl) &&
         (!r.verification_expires_at || existingExpMs > nowEnrichMs);
+      const reqUpdatedMs = new Date(r.updated_at || r.created_at).getTime();
+      if (
+        r.status === 'accepted' &&
+        !r.video_requested &&
+        !existingUrl &&
+        Number.isFinite(reqUpdatedMs) &&
+        Number.isFinite(vidCreatedMs) &&
+        vidCreatedMs <= reqUpdatedMs + 2000
+      ) {
+        return r;
+      }
       const vidNewer =
-        new Date(matchedVid.created_at).getTime() >
-        new Date(r.updated_at || r.created_at).getTime();
+        Number.isFinite(vidCreatedMs) &&
+        Number.isFinite(reqUpdatedMs) &&
+        vidCreatedMs > reqUpdatedMs;
       if (hasValidExisting && !vidNewer) return r;
       return {
         ...r,
@@ -7689,6 +7715,7 @@ export default function App() {
     const now = Date.now();
     for (const v of verificationVideos) {
       if (!v.request_id) continue;
+      if (v.status === 'approved' || v.status === 'rejected') continue;
       if (new Date(v.expires_at).getTime() <= now) continue;
       if (!map.has(v.request_id)) {
         map.set(v.request_id, v);
@@ -7715,6 +7742,27 @@ export default function App() {
         (r.sender_id === currentUser.id || r.receiver_id === currentUser.id)
       ) {
         const matchedVid = latestVideoByRequestId.get(r.id);
+        const dismissedIso = recheckDismissedMap[r.id];
+        const dismissedMs = dismissedIso ? Date.parse(dismissedIso) : 0;
+        const reqUpdatedMs = r.updated_at ? Date.parse(r.updated_at) : 0;
+        const matchedCreatedMs = matchedVid?.created_at
+          ? Date.parse(matchedVid.created_at)
+          : 0;
+        const hasNewDbClipUrl = Boolean(
+          r.request_video_url || r.verification_video_url
+        );
+
+        const alreadyDismissed =
+          !hasNewDbClipUrl &&
+          !r.video_requested &&
+          Number.isFinite(dismissedMs) &&
+          dismissedMs > 0 &&
+          (!Number.isFinite(matchedCreatedMs) ||
+            matchedCreatedMs <= dismissedMs + 2000) &&
+          (!Number.isFinite(reqUpdatedMs) || reqUpdatedMs <= dismissedMs + 2000);
+
+        if (alreadyDismissed) return false;
+
         const clipUrl =
           r.request_video_url ||
           r.verification_video_url ||
@@ -7737,11 +7785,7 @@ export default function App() {
               (Boolean(recheckRequestedByMeMap[r.id]) ||
                 r.receiver_id === currentUser.id));
 
-        const stamp = r.updated_at || clipExpiresAt || '';
-        const alreadyDismissed =
-          Boolean(stamp) && recheckDismissedMap[r.id] === stamp;
-
-        return (isAwaitingMyRecheck || clipIsForMeToReview) && !alreadyDismissed;
+        return isAwaitingMyRecheck || clipIsForMeToReview;
       }
 
       return false;
@@ -11571,6 +11615,121 @@ export default function App() {
     await loadAppData();
   };
 
+  const cleanupVerificationClipResources = async (
+    req: ChatRequest,
+    nextVideoStatus: 'approved' | 'rejected'
+  ) => {
+    const matchedVid = latestVideoByRequestId.get(req.id) ?? null;
+    const candidateUrls = Array.from(
+      new Set(
+        [
+          req.request_video_url,
+          req.verification_video_url,
+          matchedVid?.video_url,
+          ...verificationVideos
+            .filter((v) => v.request_id === req.id)
+            .map((v) => v.video_url),
+        ].filter((u): u is string => Boolean(u && u.trim()))
+      )
+    );
+
+    const verificationBucketPaths: string[] = [];
+    const chatMediaBucketPaths: string[] = [];
+    for (const url of candidateUrls) {
+      const vp = extractStoragePathFromUrl(url, 'verification-videos');
+      if (vp) verificationBucketPaths.push(vp);
+      const cp = extractStoragePathFromUrl(url, 'chat-media');
+      if (cp) chatMediaBucketPaths.push(cp);
+    }
+
+    if (verificationBucketPaths.length > 0) {
+      await supabase.storage
+        .from('verification-videos')
+        .remove(Array.from(new Set(verificationBucketPaths)))
+        .catch(() => undefined);
+    }
+    if (chatMediaBucketPaths.length > 0) {
+      await supabase.storage
+        .from('chat-media')
+        .remove(Array.from(new Set(chatMediaBucketPaths)))
+        .catch(() => undefined);
+    }
+
+    await supabase
+      .from('verification_videos')
+      .update({ status: nextVideoStatus })
+      .eq('request_id', req.id)
+      .then(() => undefined, () => undefined);
+
+    await supabase
+      .from('verification_videos')
+      .delete()
+      .eq('request_id', req.id)
+      .then(() => undefined, () => undefined);
+  };
+
+  const updateChatRequestClearClip = async (
+    reqId: string,
+    nextStatus: ChatRequest['status'],
+    nowIso: string
+  ) => {
+    let { error } = await retryOnNetworkError(
+      async () =>
+        supabase
+          .from('chat_requests')
+          .update({
+            status: nextStatus,
+            video_requested: false,
+            request_video_url: null,
+            verification_video_url: null,
+            verification_expires_at: null,
+            updated_at: nowIso,
+          })
+          .eq('id', reqId),
+      2,
+      500
+    );
+
+    if (
+      error &&
+      (error.code === '42703' ||
+        error.code === 'PGRST204' ||
+        error.message.includes('video_requested') ||
+        error.message.includes('request_video_url') ||
+        error.message.includes('verification_video_url') ||
+        error.message.includes('verification_expires_at'))
+    ) {
+      const retryLegacy = await retryOnNetworkError(
+        async () =>
+          supabase
+            .from('chat_requests')
+            .update({
+              status: nextStatus,
+              verification_video_url: null,
+              verification_expires_at: null,
+              updated_at: nowIso,
+            })
+            .eq('id', reqId),
+        1,
+        500
+      );
+      error = retryLegacy.error;
+
+      if (error && (error.code === '42703' || error.code === 'PGRST204')) {
+        const minimalRetry = await supabase
+          .from('chat_requests')
+          .update({
+            status: nextStatus,
+            updated_at: nowIso,
+          })
+          .eq('id', reqId);
+        error = minimalRetry.error;
+      }
+    }
+
+    return { error };
+  };
+
   const handleAcceptRequest = async (req: ChatRequest) => {
     const isAcceptedRecheck = req.status === 'accepted';
     if (
@@ -11604,83 +11763,101 @@ export default function App() {
       req.sender_id === currentUser.id ? req.receiver : req.sender;
     const nowIso = new Date().toISOString();
 
-    try {
-      let { error } = await retryOnNetworkError(
-        async () =>
-          supabase
-            .from('chat_requests')
-            .update({
+    const prevRequestsSnapshot = requestsRef.current;
+    const prevVideosSnapshot = verificationVideos;
+
+    // Optimistically clear the card and Requests badge immediately on tap
+    setRequests((prev) =>
+      prev.map((item) =>
+        item.id === req.id
+          ? {
+              ...item,
               status: 'accepted',
               video_requested: false,
+              request_video_url: null,
+              verification_video_url: null,
+              verification_expires_at: null,
               updated_at: nowIso,
-            })
-            .eq('id', req.id),
-        2,
-        500
+            }
+          : item
+      )
+    );
+    setVerificationVideos((prev) => prev.filter((v) => v.request_id !== req.id));
+    setRecheckDismissedMap(
+      writeRecheckTrackEntry(
+        RECHECK_DISMISSED_PREFIX,
+        currentUser.id,
+        req.id,
+        nowIso
+      )
+    );
+    setRecheckRequestedByMeMap(
+      removeRecheckTrackEntry(
+        RECHECK_REQUESTED_BY_ME_PREFIX,
+        currentUser.id,
+        req.id
+      )
+    );
+    setRecheckAskedOfMeMap(
+      removeRecheckTrackEntry(
+        RECHECK_ASKED_OF_ME_PREFIX,
+        currentUser.id,
+        req.id
+      )
+    );
+    setRecheckUploadedByMeMap(
+      removeRecheckTrackEntry(
+        RECHECK_UPLOADED_BY_ME_PREFIX,
+        currentUser.id,
+        req.id
+      )
+    );
+    setActiveTab('chats');
+    setActiveChatPeerId(peerId);
+
+    try {
+      const { error } = await updateChatRequestClearClip(
+        req.id,
+        'accepted',
+        nowIso
       );
 
-      if (
-        error &&
-        (error.code === '42703' ||
-          error.code === 'PGRST204' ||
-          error.message.includes('video_requested'))
-      ) {
-        const retry = await retryOnNetworkError(
-          async () =>
-            supabase
-              .from('chat_requests')
-              .update({
-                status: 'accepted',
-                updated_at: nowIso,
-              })
-              .eq('id', req.id),
-          1,
-          500
-        );
-        error = retry.error;
-      }
-
       if (!error) {
-        void supabase
-          .from('verification_videos')
-          .update({ status: 'approved' })
-          .eq('request_id', req.id)
-          .then(() => undefined, () => undefined);
-
-        if (isAcceptedRecheck) {
-          setRecheckDismissedMap(
-            writeRecheckTrackEntry(
-              RECHECK_DISMISSED_PREFIX,
-              currentUser.id,
-              req.id,
-              nowIso
-            )
-          );
-          setRecheckRequestedByMeMap(
-            removeRecheckTrackEntry(
-              RECHECK_REQUESTED_BY_ME_PREFIX,
-              currentUser.id,
-              req.id
-            )
-          );
-        }
-
-        setActiveTab('chats');
-        setActiveChatPeerId(peerId);
+        await cleanupVerificationClipResources(req, 'approved');
         showToast(
           isAcceptedRecheck
             ? `${peerProfile?.full_name || 'Family member'} re-verified! Opened chat.`
             : `${peerProfile?.full_name || 'Family member'} moved to My Chats.`
         );
         await loadAppData();
-      } else if (isNetworkError(error)) {
-        showToast(
-          'Network connection lost while accepting request. Please try again.'
-        );
       } else {
-        showToast(error.message);
+        setRequests(prevRequestsSnapshot);
+        setVerificationVideos(prevVideosSnapshot);
+        setRecheckDismissedMap(
+          removeRecheckTrackEntry(
+            RECHECK_DISMISSED_PREFIX,
+            currentUser.id,
+            req.id
+          )
+        );
+        if (isNetworkError(error)) {
+          showToast(
+            'Network connection lost while accepting request. Please try again.'
+          );
+        } else {
+          showToast(error.message);
+        }
       }
     } catch (err) {
+      setRequests(prevRequestsSnapshot);
+      setVerificationVideos(prevVideosSnapshot);
+      setRecheckDismissedMap(
+        removeRecheckTrackEntry(
+          RECHECK_DISMISSED_PREFIX,
+          currentUser.id,
+          req.id
+        )
+      );
       showToast(
         isNetworkError(err)
           ? 'Network connection lost while accepting request. Please try again.'
@@ -11692,75 +11869,121 @@ export default function App() {
   };
 
   const handleRejectRequest = async (req: ChatRequest) => {
+    const isAcceptedRecheck = req.status === 'accepted';
     const peerProfile =
       currentUser && req.sender_id === currentUser.id
         ? req.receiver
         : req.sender;
-    if (isProtectedSuperAdmin(peerProfile)) {
+    if (!isAcceptedRecheck && isProtectedSuperAdmin(peerProfile)) {
       showToast(
         'Super Admin account is permanently protected and cannot be blocked or rejected.'
       );
       return;
     }
 
-    try {
-      let { error } = await retryOnNetworkError(
-        async () =>
-          supabase
-            .from('chat_requests')
-            .update({
-              status: 'rejected',
+    const nowIso = new Date().toISOString();
+    const nextStatus: ChatRequest['status'] = isAcceptedRecheck
+      ? 'accepted'
+      : 'rejected';
+    const prevRequestsSnapshot = requestsRef.current;
+    const prevVideosSnapshot = verificationVideos;
+
+    // Optimistically remove the card and clear badge immediately on tap
+    setRequests((prev) =>
+      prev.map((item) =>
+        item.id === req.id
+          ? {
+              ...item,
+              status: nextStatus,
               video_requested: false,
-              updated_at: new Date().toISOString(),
-            })
-            .eq('id', req.id),
-        2,
-        500
+              request_video_url: null,
+              verification_video_url: null,
+              verification_expires_at: null,
+              updated_at: nowIso,
+            }
+          : item
+      )
+    );
+    setVerificationVideos((prev) => prev.filter((v) => v.request_id !== req.id));
+    if (currentUser) {
+      setRecheckDismissedMap(
+        writeRecheckTrackEntry(
+          RECHECK_DISMISSED_PREFIX,
+          currentUser.id,
+          req.id,
+          nowIso
+        )
+      );
+      setRecheckRequestedByMeMap(
+        removeRecheckTrackEntry(
+          RECHECK_REQUESTED_BY_ME_PREFIX,
+          currentUser.id,
+          req.id
+        )
+      );
+      setRecheckAskedOfMeMap(
+        removeRecheckTrackEntry(
+          RECHECK_ASKED_OF_ME_PREFIX,
+          currentUser.id,
+          req.id
+        )
+      );
+      setRecheckUploadedByMeMap(
+        removeRecheckTrackEntry(
+          RECHECK_UPLOADED_BY_ME_PREFIX,
+          currentUser.id,
+          req.id
+        )
+      );
+    }
+
+    try {
+      const { error } = await updateChatRequestClearClip(
+        req.id,
+        nextStatus,
+        nowIso
       );
 
-      if (
-        error &&
-        (error.code === '42703' ||
-          error.code === 'PGRST204' ||
-          error.message.includes('video_requested'))
-      ) {
-        const retry = await retryOnNetworkError(
-          async () =>
-            supabase
-              .from('chat_requests')
-              .update({
-                status: 'rejected',
-                updated_at: new Date().toISOString(),
-              })
-              .eq('id', req.id),
-          1,
-          500
-        );
-        error = retry.error;
-      }
-
       if (!error) {
-        if (currentUser && req.status === 'accepted') {
-          setRecheckRequestedByMeMap(
+        await cleanupVerificationClipResources(req, 'rejected');
+        showToast(
+          isAcceptedRecheck
+            ? '5s identity re-check dismissed.'
+            : 'Request declined. No chat will open and sender cannot spam again.'
+        );
+        await loadAppData();
+      } else {
+        setRequests(prevRequestsSnapshot);
+        setVerificationVideos(prevVideosSnapshot);
+        if (currentUser) {
+          setRecheckDismissedMap(
             removeRecheckTrackEntry(
-              RECHECK_REQUESTED_BY_ME_PREFIX,
+              RECHECK_DISMISSED_PREFIX,
               currentUser.id,
               req.id
             )
           );
         }
-        showToast(
-          'Request declined. No chat will open and sender cannot spam again.'
-        );
-        await loadAppData();
-      } else if (isNetworkError(error)) {
-        showToast(
-          'Network connection lost while declining request. Please try again.'
-        );
-      } else {
-        showToast(error.message);
+        if (isNetworkError(error)) {
+          showToast(
+            'Network connection lost while declining request. Please try again.'
+          );
+        } else {
+          showToast(error.message);
+        }
       }
     } catch (err) {
+      setRequests(prevRequestsSnapshot);
+      setVerificationVideos(prevVideosSnapshot);
+      if (currentUser) {
+        setRecheckDismissedMap(
+          removeRecheckTrackEntry(
+            RECHECK_DISMISSED_PREFIX,
+            currentUser.id,
+            req.id
+          )
+        );
+      }
       showToast(
         isNetworkError(err)
           ? 'Network connection lost while declining request. Please try again.'
@@ -15825,6 +16048,9 @@ export default function App() {
               ? {
                   ...item,
                   video_requested: true,
+                  request_video_url: null,
+                  verification_video_url: null,
+                  verification_expires_at: null,
                   status: isAlreadyAccepted ? 'accepted' : 'video_requested',
                   updated_at: nowIso,
                 }
