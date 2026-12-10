@@ -5199,6 +5199,217 @@ CREATE POLICY "Only Super Admin deletes device records"
   ON public.user_devices FOR DELETE TO authenticated
   USING (public.is_super_admin());
 
+-- Case-insensitive hardware model normalizer for cross-client (Web PWA <-> Android APK) same-phone matching
+CREATE OR REPLACE FUNCTION public.normalize_device_model_key(
+  p_brand TEXT DEFAULT NULL,
+  p_model TEXT DEFAULT NULL,
+  p_device_type TEXT DEFAULT NULL
+)
+RETURNS TEXT AS $$
+DECLARE
+  v_raw TEXT;
+  v_clean TEXT;
+  v_brand_clean TEXT;
+  v_stripped TEXT;
+BEGIN
+  v_raw := NULLIF(btrim(COALESCE(p_model, '')), '');
+  IF v_raw IS NULL AND p_device_type IS NOT NULL THEN
+    v_raw := substring(p_device_type FROM '\(([^)]+)\)');
+    IF v_raw IS NULL THEN
+      v_raw := p_device_type;
+    END IF;
+  END IF;
+
+  IF v_raw IS NULL THEN
+    RETURN NULL;
+  END IF;
+
+  v_raw := regexp_replace(v_raw, '\s+Build/.*$', '', 'i');
+  v_raw := regexp_replace(v_raw, '\s+MIUI/.*$', '', 'i');
+  v_clean := regexp_replace(lower(btrim(v_raw)), '[^a-z0-9]+', '', 'g');
+
+  IF v_clean = '' OR v_clean IN (
+    'mobile', 'desktop', 'tablet', 'android', 'ios', 'iphone', 'ipad', 'ipod',
+    'unknown', 'generic', 'browser', 'webview', 'k', 'u', 'wv', 'linux'
+  ) THEN
+    RETURN NULL;
+  END IF;
+
+  v_brand_clean := regexp_replace(lower(btrim(COALESCE(p_brand, ''))), '[^a-z0-9]+', '', 'g');
+  IF v_brand_clean <> '' AND left(v_clean, length(v_brand_clean)) = v_brand_clean THEN
+    v_stripped := substr(v_clean, length(v_brand_clean) + 1);
+    IF length(v_stripped) >= 2 THEN
+      v_clean := v_stripped;
+    END IF;
+  END IF;
+
+  v_stripped := regexp_replace(
+    v_clean,
+    '^(oneplus|oppo|nothing|samsung|xiaomi|redmi|poco|vivo|iqoo|realme|google|motorola|honor|huawei|infinix|tecno|itel|nokia|asus|lenovo|sony|lg)+',
+    ''
+  );
+  IF length(v_stripped) >= 2 THEN
+    v_clean := v_stripped;
+  END IF;
+
+  RETURN NULLIF(v_clean, '');
+END;
+$$ LANGUAGE plpgsql IMMUTABLE SET search_path = public;
+
+-- Server-authoritative cross-client (Web PWA <-> Android APK) same-phone auto-trust RPC.
+-- Strictly verifies auth.uid() and ONLY trusts when an already-trusted, unblocked companion row
+-- on the same account shares the same ANDROID_ID or same normalized hardware model key.
+CREATE OR REPLACE FUNCTION public.auto_trust_matching_same_phone_device(
+  p_device_id TEXT,
+  p_device_brand TEXT DEFAULT NULL,
+  p_device_model TEXT DEFAULT NULL,
+  p_device_type TEXT DEFAULT NULL,
+  p_android_id TEXT DEFAULT NULL
+)
+RETURNS BOOLEAN AS $$
+DECLARE
+  v_uid UUID := auth.uid();
+  v_clean_dev_id TEXT := NULLIF(btrim(COALESCE(p_device_id, '')), '');
+  v_target public.user_devices%ROWTYPE;
+  v_target_android_id TEXT;
+  v_target_model_key TEXT;
+  v_has_trusted_companion BOOLEAN := FALSE;
+BEGIN
+  IF v_uid IS NULL OR v_clean_dev_id IS NULL THEN
+    RETURN FALSE;
+  END IF;
+
+  IF NOT EXISTS (
+    SELECT 1
+    FROM public.profiles p
+    WHERE p.id = v_uid
+      AND p.verification_status = 'verified'
+      AND COALESCE(p.is_blocked, FALSE) = FALSE
+      AND COALESCE(p.is_permanently_blocked, FALSE) = FALSE
+  ) THEN
+    RETURN FALSE;
+  END IF;
+
+  SELECT *
+  INTO v_target
+  FROM public.user_devices
+  WHERE user_id = v_uid
+    AND device_id = v_clean_dev_id
+    AND COALESCE(is_blocked, FALSE) = FALSE
+  LIMIT 1;
+
+  IF NOT FOUND THEN
+    RETURN FALSE;
+  END IF;
+
+  v_target_android_id := COALESCE(
+    NULLIF(lower(btrim(COALESCE(p_android_id, ''))), ''),
+    NULLIF(lower(btrim(COALESCE(v_target.android_id, ''))), '')
+  );
+  v_target_model_key := public.normalize_device_model_key(
+    COALESCE(NULLIF(btrim(COALESCE(p_device_brand, '')), ''), v_target.device_brand),
+    COALESCE(NULLIF(btrim(COALESCE(p_device_model, '')), ''), v_target.device_model),
+    COALESCE(NULLIF(btrim(COALESCE(p_device_type, '')), ''), v_target.device_type)
+  );
+
+  SELECT EXISTS (
+    SELECT 1
+    FROM public.user_devices td
+    WHERE td.user_id = v_uid
+      AND td.id <> v_target.id
+      AND td.is_trusted = TRUE
+      AND COALESCE(td.is_blocked, FALSE) = FALSE
+      AND (
+        (
+          v_target_android_id IS NOT NULL
+          AND NULLIF(lower(btrim(COALESCE(td.android_id, ''))), '') = v_target_android_id
+        )
+        OR (
+          (
+            v_target_android_id IS NULL
+            OR NULLIF(lower(btrim(COALESCE(td.android_id, ''))), '') IS NULL
+          )
+          AND v_target_model_key IS NOT NULL
+          AND public.normalize_device_model_key(td.device_brand, td.device_model, td.device_type) = v_target_model_key
+        )
+      )
+  )
+  INTO v_has_trusted_companion;
+
+  IF NOT v_has_trusted_companion THEN
+    RETURN FALSE;
+  END IF;
+
+  UPDATE public.user_devices ud
+  SET is_trusted = TRUE,
+      is_blocked = FALSE,
+      force_logout_at = NULL,
+      updated_at = NOW()
+  WHERE ud.user_id = v_uid
+    AND COALESCE(ud.is_blocked, FALSE) = FALSE
+    AND (
+      ud.id = v_target.id
+      OR (
+        v_target_android_id IS NOT NULL
+        AND NULLIF(lower(btrim(COALESCE(ud.android_id, ''))), '') = v_target_android_id
+      )
+      OR (
+        (
+          v_target_android_id IS NULL
+          OR NULLIF(lower(btrim(COALESCE(ud.android_id, ''))), '') IS NULL
+        )
+        AND v_target_model_key IS NOT NULL
+        AND public.normalize_device_model_key(ud.device_brand, ud.device_model, ud.device_type) = v_target_model_key
+      )
+    );
+
+  RETURN TRUE;
+END;
+$$ LANGUAGE plpgsql SECURITY DEFINER SET search_path = public;
+
+REVOKE ALL ON FUNCTION public.auto_trust_matching_same_phone_device(TEXT, TEXT, TEXT, TEXT, TEXT) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION public.auto_trust_matching_same_phone_device(TEXT, TEXT, TEXT, TEXT, TEXT) TO authenticated;
+
+-- Idempotent One-Time Backfill: auto-heal existing users whose Web PWA and Android APK rows
+-- represent the exact same physical phone model (never trusts genuinely different phone models).
+UPDATE public.user_devices ud
+SET is_trusted = TRUE,
+    force_logout_at = NULL,
+    updated_at = NOW()
+WHERE ud.is_trusted = FALSE
+  AND COALESCE(ud.is_blocked, FALSE) = FALSE
+  AND EXISTS (
+    SELECT 1
+    FROM public.profiles p
+    WHERE p.id = ud.user_id
+      AND p.verification_status = 'verified'
+      AND COALESCE(p.is_blocked, FALSE) = FALSE
+      AND COALESCE(p.is_permanently_blocked, FALSE) = FALSE
+  )
+  AND EXISTS (
+    SELECT 1
+    FROM public.user_devices td
+    WHERE td.user_id = ud.user_id
+      AND td.id <> ud.id
+      AND td.is_trusted = TRUE
+      AND COALESCE(td.is_blocked, FALSE) = FALSE
+      AND (
+        (
+          NULLIF(lower(btrim(COALESCE(ud.android_id, ''))), '') IS NOT NULL
+          AND NULLIF(lower(btrim(COALESCE(td.android_id, ''))), '') = NULLIF(lower(btrim(COALESCE(ud.android_id, ''))), '')
+        )
+        OR (
+          (
+            NULLIF(lower(btrim(COALESCE(ud.android_id, ''))), '') IS NULL
+            OR NULLIF(lower(btrim(COALESCE(td.android_id, ''))), '') IS NULL
+          )
+          AND public.normalize_device_model_key(ud.device_brand, ud.device_model, ud.device_type) IS NOT NULL
+          AND public.normalize_device_model_key(ud.device_brand, ud.device_model, ud.device_type) =
+              public.normalize_device_model_key(td.device_brand, td.device_model, td.device_type)
+        )
+      )
+  );
+
 -- Enable Realtime updates for single-device remote logout & instant new-device trust unlocking
 DO $$
 BEGIN

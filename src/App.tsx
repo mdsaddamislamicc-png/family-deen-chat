@@ -132,6 +132,7 @@ import {
 } from './lib/securityAudit';
 import { parseIslamicCardMarker } from './lib/islamicGreetings';
 import {
+  areSamePhysicalPhoneRecords,
   checkSuperAdminDeviceStatusFast,
   clearDeviceSessionLoginMs,
   clearLocalDeviceOwnerLock,
@@ -942,6 +943,104 @@ const MSG_REACTIONS_PREFIX = 'fdc_msg_reactions_';
 const HIDDEN_MSGS_PREFIX = 'fdc_hidden_msgs_';
 const CLEARED_CHATS_PREFIX = 'fdc_cleared_chats_';
 const LOCAL_MOD_LOGS_PREFIX = 'fdc_local_mod_logs_';
+const RECHECK_REQUESTED_BY_ME_PREFIX = 'fdc_recheck_req_by_me_';
+const RECHECK_ASKED_OF_ME_PREFIX = 'fdc_recheck_asked_me_';
+const RECHECK_UPLOADED_BY_ME_PREFIX = 'fdc_recheck_uploaded_me_';
+const RECHECK_DISMISSED_PREFIX = 'fdc_recheck_dismissed_';
+
+function readRecheckTrackMap(
+  prefix: string,
+  uid: string | null | undefined
+): Record<string, string> {
+  if (!uid || typeof window === 'undefined') return {};
+  try {
+    const raw = window.localStorage.getItem(`${prefix}${uid}`);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as unknown;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return {};
+    }
+    return parsed as Record<string, string>;
+  } catch {
+    return {};
+  }
+}
+
+function writeRecheckTrackEntry(
+  prefix: string,
+  uid: string | null | undefined,
+  requestId: string,
+  stamp: string
+): Record<string, string> {
+  const prev = readRecheckTrackMap(prefix, uid);
+  const next = { ...prev, [requestId]: stamp };
+  if (uid && typeof window !== 'undefined') {
+    try {
+      window.localStorage.setItem(`${prefix}${uid}`, JSON.stringify(next));
+    } catch {
+      // ignore storage quota errors
+    }
+  }
+  return next;
+}
+
+function removeRecheckTrackEntry(
+  prefix: string,
+  uid: string | null | undefined,
+  requestId: string
+): Record<string, string> {
+  const prev = readRecheckTrackMap(prefix, uid);
+  if (!(requestId in prev)) return prev;
+  const next = { ...prev };
+  delete next[requestId];
+  if (uid && typeof window !== 'undefined') {
+    try {
+      window.localStorage.setItem(`${prefix}${uid}`, JSON.stringify(next));
+    } catch {
+      // ignore storage quota errors
+    }
+  }
+  return next;
+}
+
+function notifyVideoVerifyAlertRealtime(
+  targetUserId: string,
+  event: 'request_5s_video' | 'submitted_5s_video',
+  payload: Record<string, unknown>
+): void {
+  if (!targetUserId) return;
+  const alertChan = supabase.channel(`video-verify-alert:${targetUserId}`);
+  void sendRealtimeBroadcastReliable(
+    alertChan as unknown as Parameters<typeof sendRealtimeBroadcastReliable>[0],
+    event,
+    payload,
+    { preferHttpAlso: true }
+  )
+    .then((ok) => {
+      if (ok) {
+        void supabase.removeChannel(alertChan);
+        return;
+      }
+      alertChan.subscribe((status) => {
+        if (status === 'SUBSCRIBED') {
+          void alertChan
+            .send({
+              type: 'broadcast',
+              event,
+              payload,
+            })
+            .finally(() => {
+              void supabase.removeChannel(alertChan);
+            });
+        } else if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT') {
+          void supabase.removeChannel(alertChan);
+        }
+      });
+    })
+    .catch(() => {
+      void supabase.removeChannel(alertChan);
+    });
+}
 
 interface AcceptedChatEntry {
   request: ChatRequest;
@@ -1680,6 +1779,24 @@ export default function App() {
   const [requestedVideoMemberIds, setRequestedVideoMemberIds] = useState<
     Record<string, boolean>
   >({});
+  const [recheckRequestedByMeMap, setRecheckRequestedByMeMap] = useState<
+    Record<string, string>
+  >(() =>
+    readRecheckTrackMap(RECHECK_REQUESTED_BY_ME_PREFIX, initialBootstrap.uid)
+  );
+  const [recheckAskedOfMeMap, setRecheckAskedOfMeMap] = useState<
+    Record<string, string>
+  >(() =>
+    readRecheckTrackMap(RECHECK_ASKED_OF_ME_PREFIX, initialBootstrap.uid)
+  );
+  const [recheckUploadedByMeMap, setRecheckUploadedByMeMap] = useState<
+    Record<string, string>
+  >(() =>
+    readRecheckTrackMap(RECHECK_UPLOADED_BY_ME_PREFIX, initialBootstrap.uid)
+  );
+  const [recheckDismissedMap, setRecheckDismissedMap] = useState<
+    Record<string, string>
+  >(() => readRecheckTrackMap(RECHECK_DISMISSED_PREFIX, initialBootstrap.uid));
   const [deviceSecurityLockState, setDeviceSecurityLockState] = useState<{
     locked: boolean;
     currentDevice: UserDeviceRecord | null;
@@ -3102,9 +3219,7 @@ export default function App() {
       };
     }
 
-    // Fetch directory, moderation logs (Super Admin ONLY), verification videos (Super Admin or Helper Admin), requests, messages, user_devices (Super Admin ONLY), activity_audit_logs (Super Admin ONLY), sos_alerts, and app_settings in parallel with retry
-    const canFetchVerificationVideos =
-      isAdminAuthorized || initialHelperAuthorized;
+    // Fetch directory, moderation logs (Super Admin ONLY), verification videos (scoped per user/request below), requests, messages, user_devices (Super Admin ONLY), activity_audit_logs (Super Admin ONLY), sos_alerts, and app_settings in parallel with retry
     const [
       profilesRes,
       logsRes,
@@ -3162,19 +3277,17 @@ export default function App() {
         2,
         500
       ),
-      canFetchVerificationVideos
-        ? retryOnNetworkError(
-            async () =>
-              supabase
-                .from('verification_videos')
-                .select('*')
-                .gt('expires_at', new Date().toISOString())
-                .order('created_at', { ascending: false })
-                .limit(50),
-            1,
-            500
-          )
-        : Promise.resolve({ data: null, error: null }),
+      retryOnNetworkError(
+        async () =>
+          supabase
+            .from('verification_videos')
+            .select('*')
+            .gt('expires_at', new Date().toISOString())
+            .order('created_at', { ascending: false })
+            .limit(50),
+        1,
+        500
+      ),
       fetchMemberPushDiagnosticsAllowed(),
       fetchRequireAdminApprovalSetting(),
       fetchHelperAdminIdsFromAppSettings(),
@@ -3486,6 +3599,7 @@ export default function App() {
       return changed ? next : prev;
     });
     setModerationLogs(nextModerationLogs);
+    const myRequestIdSet = new Set(nextRequests.map((r) => r.id));
     const resolvedIsHelperAdmin =
       !isAdminAuthorized &&
       isHelperAdminMenuAuthorized(myProfile, mergedHelperIds);
@@ -3495,8 +3609,8 @@ export default function App() {
           ? (verifyVideosRes.data as VerificationVideoRecord[])
           : resolvedIsHelperAdmin
             ? (verifyVideosRes.data as VerificationVideoRecord[]).filter((v) => {
-                if (v.request_id) return false;
-                if (v.user_id === myProfile!.id) return false;
+                if (v.user_id === myProfile!.id) return true;
+                if (v.request_id) return myRequestIdSet.has(v.request_id);
                 const owner = profileMap.get(v.user_id);
                 if (
                   owner &&
@@ -3507,8 +3621,48 @@ export default function App() {
                 }
                 return true;
               })
-            : []
+            : (verifyVideosRes.data as VerificationVideoRecord[]).filter(
+                (v) =>
+                  v.user_id === myProfile!.id ||
+                  (Boolean(v.request_id) && myRequestIdSet.has(v.request_id!))
+              )
         : [];
+
+    const nowEnrichMs = Date.now();
+    const latestUnexpiredVideoByReqId = new Map<
+      string,
+      VerificationVideoRecord
+    >();
+    for (const v of resolvedVerificationVideos) {
+      if (!v.request_id) continue;
+      if (new Date(v.expires_at).getTime() <= nowEnrichMs) continue;
+      if (!latestUnexpiredVideoByReqId.has(v.request_id)) {
+        latestUnexpiredVideoByReqId.set(v.request_id, v);
+      }
+    }
+
+    nextRequests = nextRequests.map((r) => {
+      const matchedVid = latestUnexpiredVideoByReqId.get(r.id);
+      if (!matchedVid) return r;
+      const existingUrl = r.request_video_url || r.verification_video_url;
+      const existingExpMs = r.verification_expires_at
+        ? new Date(r.verification_expires_at).getTime()
+        : 0;
+      const hasValidExisting =
+        Boolean(existingUrl) &&
+        (!r.verification_expires_at || existingExpMs > nowEnrichMs);
+      const vidNewer =
+        new Date(matchedVid.created_at).getTime() >
+        new Date(r.updated_at || r.created_at).getTime();
+      if (hasValidExisting && !vidNewer) return r;
+      return {
+        ...r,
+        request_video_url: matchedVid.video_url,
+        verification_video_url: matchedVid.video_url,
+        verification_expires_at: matchedVid.expires_at,
+      };
+    });
+
     setVerificationVideos(resolvedVerificationVideos);
     setRequests(nextRequests);
     setCachedAcceptedChats(resolvedAcceptedChats);
@@ -4483,13 +4637,26 @@ export default function App() {
       })
       .on('broadcast', { event: 'request_5s_video' }, ({ payload }) => {
         const data = payload as {
-          source?: 'super_admin' | 'chat_request';
+          source?: 'super_admin' | 'chat_request' | 'chat_recheck';
           senderName?: string | null;
+          requestId?: string | null;
         } | null;
+        if (data?.source === 'chat_recheck' && data.requestId) {
+          setRecheckAskedOfMeMap(
+            writeRecheckTrackEntry(
+              RECHECK_ASKED_OF_ME_PREFIX,
+              sessionUserId,
+              data.requestId,
+              new Date().toISOString()
+            )
+          );
+        }
         showToast(
           data?.source === 'super_admin'
             ? 'Super Admin requested a 5-second live camera verification!'
-            : `${data?.senderName || 'A family member'} requested a 5-second live identity check before accepting your chat request.`
+            : data?.source === 'chat_recheck'
+              ? `${data?.senderName || 'A family member'} requested a fresh 5-second identity check in Requests.`
+              : `${data?.senderName || 'A family member'} requested a 5-second live identity check before accepting your chat request.`
         );
         void loadAppData();
       })
@@ -5902,8 +6069,89 @@ export default function App() {
       }
     };
 
+    let lastQueueSig = '';
+    let lastQueuePollAt = 0;
+    const runFastQueueAndRequestPoll = async (forceCheck = false) => {
+      if (disposed) return;
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+      const now = Date.now();
+      if (!forceCheck && now - lastQueuePollAt < 7000) return;
+      lastQueuePollAt = now;
+      try {
+        const actor = currentUserRef.current;
+        const canModProfiles =
+          isSuperAdminMenuAuthorized(actor) ||
+          isHelperAdminMenuAuthorized(actor, helperAdminIdsRef.current);
+        const nowIso = new Date().toISOString();
+        const [profHeadRes, vvHeadRes, reqHeadRes] = await Promise.all([
+          canModProfiles
+            ? supabase
+                .from('profiles')
+                .select('id, verification_status, verification_video_url, updated_at')
+                .neq('verification_status', 'verified')
+                .order('updated_at', { ascending: false })
+                .limit(25)
+            : supabase
+                .from('profiles')
+                .select('id, verification_status, video_verification_requested_at, updated_at')
+                .eq('id', uid)
+                .limit(1),
+          supabase
+            .from('verification_videos')
+            .select('id, user_id, request_id, created_at')
+            .gt('expires_at', nowIso)
+            .order('created_at', { ascending: false })
+            .limit(20),
+          supabase
+            .from('chat_requests')
+            .select('id, status, video_requested, request_video_url, updated_at')
+            .or(`sender_id.eq.${uid},receiver_id.eq.${uid}`)
+            .order('updated_at', { ascending: false })
+            .limit(30),
+        ]);
+        if (disposed) return;
+        const profSig = Array.isArray(profHeadRes.data)
+          ? profHeadRes.data
+              .map(
+                (p: Record<string, unknown>) =>
+                  `${p.id}:${p.verification_status ?? ''}:${p.verification_video_url ?? ''}:${p.video_verification_requested_at ?? ''}:${p.updated_at ?? ''}`
+              )
+              .join('|')
+          : '';
+        const vvSig = Array.isArray(vvHeadRes.data)
+          ? vvHeadRes.data
+              .map(
+                (v: Record<string, unknown>) =>
+                  `${v.id}:${v.request_id ?? ''}:${v.created_at ?? ''}`
+              )
+              .join('|')
+          : '';
+        const reqSig = Array.isArray(reqHeadRes.data)
+          ? reqHeadRes.data
+              .map(
+                (r: Record<string, unknown>) =>
+                  `${r.id}:${r.status ?? ''}:${r.video_requested ?? ''}:${r.request_video_url ?? ''}:${r.updated_at ?? ''}`
+              )
+              .join('|')
+          : '';
+        const nextSig = `${profSig}##${vvSig}##${reqSig}`;
+        if (lastQueueSig && nextSig !== lastQueueSig) {
+          lastQueueSig = nextSig;
+          void loadAppData();
+        } else if (!lastQueueSig) {
+          lastQueueSig = nextSig;
+        }
+      } catch {
+        // Non-fatal: next poll retries silently
+      }
+    };
+
     const runCombinedNativePoll = async () => {
-      await Promise.all([runFastIncomingCallPoll(), runFastMessagePoll()]);
+      await Promise.all([
+        runFastIncomingCallPoll(),
+        runFastMessagePoll(),
+        runFastQueueAndRequestPoll(true),
+      ]);
     };
 
     nativeFastPollRef.current = runCombinedNativePoll;
@@ -5913,6 +6161,7 @@ export default function App() {
     }, CALL_SIGNAL_POLL_INTERVAL_MS);
     const msgIntervalId = window.setInterval(() => {
       void runFastMessagePoll();
+      void runFastQueueAndRequestPoll(false);
     }, 2500);
 
     // Optional instant postgres_changes channel for `public.calls` inserts (no-op if table not created)
@@ -5960,11 +6209,126 @@ export default function App() {
     sessionUserId,
     schemaMissing,
     isNativePollingGateLocked,
+    loadAppData,
     markMessagesDelivered,
     markMessagesReadByIds,
     rememberDismissedCallId,
     sendOneShotCallRoomSignal,
   ]);
+
+  // Reload local 5s re-check tracking maps when active session user changes
+  useEffect(() => {
+    setRecheckRequestedByMeMap(
+      readRecheckTrackMap(RECHECK_REQUESTED_BY_ME_PREFIX, sessionUserId)
+    );
+    setRecheckAskedOfMeMap(
+      readRecheckTrackMap(RECHECK_ASKED_OF_ME_PREFIX, sessionUserId)
+    );
+    setRecheckUploadedByMeMap(
+      readRecheckTrackMap(RECHECK_UPLOADED_BY_ME_PREFIX, sessionUserId)
+    );
+    setRecheckDismissedMap(
+      readRecheckTrackMap(RECHECK_DISMISSED_PREFIX, sessionUserId)
+    );
+  }, [sessionUserId]);
+
+  // Cross-platform (Web PWA + Native) lightweight diff poll for pending profiles, 5s verification videos, and chat requests
+  useEffect(() => {
+    if (!sessionUserId || schemaMissing || isNativePollingGateLocked) {
+      return;
+    }
+    let disposed = false;
+    let inFlight = false;
+    let lastSig = '';
+
+    const checkPendingQueueDiff = async () => {
+      if (disposed || inFlight) return;
+      if (typeof document !== 'undefined' && document.visibilityState !== 'visible') {
+        return;
+      }
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+      inFlight = true;
+      try {
+        const actor = currentUserRef.current;
+        const canModProfiles =
+          isSuperAdminMenuAuthorized(actor) ||
+          isHelperAdminMenuAuthorized(actor, helperAdminIdsRef.current);
+        const nowIso = new Date().toISOString();
+        const [profRes, vvRes, reqRes] = await Promise.all([
+          canModProfiles
+            ? supabase
+                .from('profiles')
+                .select('id, verification_status, verification_video_url, updated_at')
+                .neq('verification_status', 'verified')
+                .order('updated_at', { ascending: false })
+                .limit(25)
+            : supabase
+                .from('profiles')
+                .select('id, verification_status, video_verification_requested_at, updated_at')
+                .eq('id', sessionUserId)
+                .limit(1),
+          supabase
+            .from('verification_videos')
+            .select('id, user_id, request_id, created_at')
+            .gt('expires_at', nowIso)
+            .order('created_at', { ascending: false })
+            .limit(20),
+          supabase
+            .from('chat_requests')
+            .select('id, status, video_requested, request_video_url, updated_at')
+            .or(`sender_id.eq.${sessionUserId},receiver_id.eq.${sessionUserId}`)
+            .order('updated_at', { ascending: false })
+            .limit(30),
+        ]);
+        if (disposed) return;
+        const pSig = Array.isArray(profRes.data)
+          ? profRes.data
+              .map(
+                (p: Record<string, unknown>) =>
+                  `${p.id}:${p.verification_status ?? ''}:${p.verification_video_url ?? ''}:${p.video_verification_requested_at ?? ''}:${p.updated_at ?? ''}`
+              )
+              .join('|')
+          : '';
+        const vSig = Array.isArray(vvRes.data)
+          ? vvRes.data
+              .map(
+                (v: Record<string, unknown>) =>
+                  `${v.id}:${v.request_id ?? ''}:${v.created_at ?? ''}`
+              )
+              .join('|')
+          : '';
+        const rSig = Array.isArray(reqRes.data)
+          ? reqRes.data
+              .map(
+                (r: Record<string, unknown>) =>
+                  `${r.id}:${r.status ?? ''}:${r.video_requested ?? ''}:${r.request_video_url ?? ''}:${r.updated_at ?? ''}`
+              )
+              .join('|')
+          : '';
+        const nextSig = `${pSig}##${vSig}##${rSig}`;
+        if (lastSig && nextSig !== lastSig) {
+          lastSig = nextSig;
+          void loadAppData();
+        } else if (!lastSig) {
+          lastSig = nextSig;
+        }
+      } catch {
+        // Non-fatal: retry on next tick
+      } finally {
+        inFlight = false;
+      }
+    };
+
+    void checkPendingQueueDiff();
+    const intervalId = window.setInterval(() => {
+      void checkPendingQueueDiff();
+    }, 8000);
+
+    return () => {
+      disposed = true;
+      window.clearInterval(intervalId);
+    };
+  }, [sessionUserId, schemaMissing, isNativePollingGateLocked, loadAppData]);
 
   // Mirror active call state into existing presence payload for Super Admin Live Now indicator (read-only)
   useEffect(() => {
@@ -7320,27 +7684,104 @@ export default function App() {
   }, [currentUser, showToast]);
 
   // Derived lists
+  const latestVideoByRequestId = useMemo(() => {
+    const map = new Map<string, VerificationVideoRecord>();
+    const now = Date.now();
+    for (const v of verificationVideos) {
+      if (!v.request_id) continue;
+      if (new Date(v.expires_at).getTime() <= now) continue;
+      if (!map.has(v.request_id)) {
+        map.set(v.request_id, v);
+      }
+    }
+    return map;
+  }, [verificationVideos]);
+
   const incomingRequests = useMemo(() => {
     if (!currentUser) return [];
-    return requests.filter(
-      (r) =>
+    const now = Date.now();
+    return requests.filter((r) => {
+      if (
         r.receiver_id === currentUser.id &&
         (r.status === 'pending' ||
           r.status === 'video_requested' ||
           r.status === 'verification_required')
-    );
-  }, [requests, currentUser]);
+      ) {
+        return true;
+      }
+
+      if (
+        r.status === 'accepted' &&
+        (r.sender_id === currentUser.id || r.receiver_id === currentUser.id)
+      ) {
+        const matchedVid = latestVideoByRequestId.get(r.id);
+        const clipUrl =
+          r.request_video_url ||
+          r.verification_video_url ||
+          matchedVid?.video_url ||
+          null;
+        const clipExpiresAt =
+          r.verification_expires_at || matchedVid?.expires_at || null;
+        const hasValidClip = Boolean(
+          clipUrl &&
+            (!clipExpiresAt || new Date(clipExpiresAt).getTime() > now)
+        );
+        const isAwaitingMyRecheck =
+          r.video_requested === true && Boolean(recheckRequestedByMeMap[r.id]);
+
+        const clipIsForMeToReview =
+          hasValidClip &&
+          (matchedVid
+            ? matchedVid.user_id !== currentUser.id
+            : !recheckUploadedByMeMap[r.id] &&
+              (Boolean(recheckRequestedByMeMap[r.id]) ||
+                r.receiver_id === currentUser.id));
+
+        const stamp = r.updated_at || clipExpiresAt || '';
+        const alreadyDismissed =
+          Boolean(stamp) && recheckDismissedMap[r.id] === stamp;
+
+        return (isAwaitingMyRecheck || clipIsForMeToReview) && !alreadyDismissed;
+      }
+
+      return false;
+    });
+  }, [
+    requests,
+    currentUser,
+    latestVideoByRequestId,
+    recheckRequestedByMeMap,
+    recheckUploadedByMeMap,
+    recheckDismissedMap,
+  ]);
 
   const outgoingVerificationNeeded = useMemo(() => {
     if (!currentUser) return [];
-    return requests.filter(
-      (r) =>
+    return requests.filter((r) => {
+      if (
         r.sender_id === currentUser.id &&
+        r.status !== 'accepted' &&
+        r.status !== 'rejected' &&
+        r.status !== 'blocked' &&
         (r.video_requested === true ||
           r.status === 'video_requested' ||
           r.status === 'verification_required')
-    );
-  }, [requests, currentUser]);
+      ) {
+        return true;
+      }
+      if (
+        r.status === 'accepted' &&
+        r.video_requested === true &&
+        (r.sender_id === currentUser.id || r.receiver_id === currentUser.id)
+      ) {
+        if (recheckRequestedByMeMap[r.id]) return false;
+        return (
+          Boolean(recheckAskedOfMeMap[r.id]) || r.sender_id === currentUser.id
+        );
+      }
+      return false;
+    });
+  }, [requests, currentUser, recheckRequestedByMeMap, recheckAskedOfMeMap]);
 
   const outgoingPendingRequests = useMemo(() => {
     if (!currentUser) return [];
@@ -7351,6 +7792,9 @@ export default function App() {
         !r.video_requested
     );
   }, [requests, currentUser]);
+
+  const requestsTabBadgeCount =
+    incomingRequests.length + outgoingVerificationNeeded.length;
 
   const hiddenMessageIdSet = useMemo(
     () => new Set(hiddenMessageIds),
@@ -8811,8 +9255,11 @@ export default function App() {
       if (action === 'toggle_trust') {
         const nextTrusted = !target.is_trusted;
         updatePayload.is_trusted = nextTrusted;
-        if (nextTrusted && target.is_blocked) {
-          updatePayload.is_blocked = false;
+        if (nextTrusted) {
+          updatePayload.force_logout_at = null;
+          if (target.is_blocked) {
+            updatePayload.is_blocked = false;
+          }
         }
       } else if (action === 'force_logout') {
         updatePayload.force_logout_at = nowIso;
@@ -8846,25 +9293,70 @@ export default function App() {
         return;
       }
 
+      const companionSamePhoneDevices =
+        action === 'toggle_trust' && updatePayload.is_trusted
+          ? userDevices.filter(
+              (d) =>
+                d.id !== deviceRecordId &&
+                d.user_id === target.user_id &&
+                !d.is_blocked &&
+                !d.is_trusted &&
+                areSamePhysicalPhoneRecords(target, d)
+            )
+          : [];
+
+      if (companionSamePhoneDevices.length > 0) {
+        await supabase
+          .from('user_devices')
+          .update({
+            is_trusted: true,
+            is_blocked: false,
+            force_logout_at: null,
+            updated_at: nowIso,
+          })
+          .in(
+            'id',
+            companionSamePhoneDevices.map((d) => d.id)
+          )
+          .then(() => undefined, () => undefined);
+      }
+
+      const companionIdSet = new Set(
+        companionSamePhoneDevices.map((d) => d.id)
+      );
+
       setUserDevices((prev) =>
         prev.map((d) =>
-          d.id === deviceRecordId ? { ...d, ...updatePayload } : d
+          d.id === deviceRecordId
+            ? { ...d, ...updatePayload }
+            : companionIdSet.has(d.id)
+              ? {
+                  ...d,
+                  is_trusted: true,
+                  is_blocked: false,
+                  force_logout_at: null,
+                  updated_at: nowIso,
+                }
+              : d
         )
       );
 
       if (action === 'toggle_trust') {
         if (appSettingsChannelRef.current) {
-          void appSettingsChannelRef.current
-            .send({
-              type: 'broadcast',
-              event: 'device_trust_updated',
-              payload: {
-                userId: target.user_id,
-                deviceId: target.device_id,
-                isTrusted: Boolean(updatePayload.is_trusted),
-              },
-            })
-            .catch(() => undefined);
+          const notifyDevices = [target, ...companionSamePhoneDevices];
+          for (const notifyDev of notifyDevices) {
+            void appSettingsChannelRef.current
+              .send({
+                type: 'broadcast',
+                event: 'device_trust_updated',
+                payload: {
+                  userId: notifyDev.user_id,
+                  deviceId: notifyDev.device_id,
+                  isTrusted: Boolean(updatePayload.is_trusted),
+                },
+              })
+              .catch(() => undefined);
+          }
         }
         showToast(
           updatePayload.is_trusted
@@ -10650,70 +11142,109 @@ export default function App() {
     if (!currentUser) return;
     const nowIso = new Date().toISOString();
 
-    if (videoModalTarget?.requestId) {
-      const targetReqId = videoModalTarget.requestId;
-      const existingReq = requestsRef.current.find((r) => r.id === targetReqId);
-      const nextReqStatus =
-        existingReq?.status === 'accepted' ? 'accepted' : 'pending';
-
-      // Attach on-demand 5s live video directly to this outgoing chat request for the recipient to review
-      let { error: reqUpdateErr } = await retryOnNetworkError(
+    const updateChatRequestVideoWithFallback = async (
+      reqIds: string[],
+      nextReqStatus?: ChatRequest['status']
+    ) => {
+      if (reqIds.length === 0) return { error: null as { message: string } | null };
+      const fullPayload: Record<string, unknown> = {
+        request_video_url: videoUrl,
+        verification_video_url: videoUrl,
+        verification_expires_at: expiresAt,
+        video_requested: false,
+        updated_at: nowIso,
+        ...(nextReqStatus ? { status: nextReqStatus } : {}),
+      };
+      let { error } = await retryOnNetworkError(
         async () =>
-          supabase
-            .from('chat_requests')
-            .update({
-              request_video_url: videoUrl,
-              verification_video_url: videoUrl,
-              verification_expires_at: expiresAt,
-              video_requested: false,
-              status: nextReqStatus,
-              updated_at: nowIso,
-            })
-            .eq('id', targetReqId),
+          supabase.from('chat_requests').update(fullPayload).in('id', reqIds),
         1,
         500
       );
 
       if (
-        reqUpdateErr &&
-        (reqUpdateErr.code === '42703' ||
-          reqUpdateErr.code === 'PGRST204' ||
-          reqUpdateErr.message.includes('request_video_url') ||
-          reqUpdateErr.message.includes('video_requested') ||
-          reqUpdateErr.message.includes('verification_expires_at'))
+        error &&
+        (error.code === '42703' ||
+          error.code === 'PGRST204' ||
+          error.message.includes('request_video_url') ||
+          error.message.includes('video_requested') ||
+          error.message.includes('verification_expires_at'))
       ) {
         const retryLegacy = await supabase
           .from('chat_requests')
           .update({
             verification_video_url: videoUrl,
             verification_expires_at: expiresAt,
-            status: nextReqStatus,
+            ...(nextReqStatus ? { status: nextReqStatus } : {}),
             updated_at: nowIso,
           })
-          .eq('id', targetReqId);
-        reqUpdateErr = retryLegacy.error;
+          .in('id', reqIds);
+        error = retryLegacy.error;
 
         if (
-          reqUpdateErr &&
-          (reqUpdateErr.code === '42703' || reqUpdateErr.code === 'PGRST204')
+          error &&
+          (error.code === '42703' || error.code === 'PGRST204')
         ) {
           const minimalRetry = await supabase
             .from('chat_requests')
             .update({
               verification_video_url: videoUrl,
-              status: nextReqStatus,
+              ...(nextReqStatus ? { status: nextReqStatus } : {}),
               updated_at: nowIso,
             })
-            .eq('id', targetReqId);
-          reqUpdateErr = minimalRetry.error;
+            .in('id', reqIds);
+          error = minimalRetry.error;
         }
       }
+      return { error };
+    };
+
+    if (videoModalTarget?.requestId) {
+      const targetReqId = videoModalTarget.requestId;
+      const existingReq = requestsRef.current.find((r) => r.id === targetReqId);
+      const nextReqStatus =
+        existingReq?.status === 'accepted' ? 'accepted' : 'pending';
+
+      // Attach on-demand 5s live video directly to this chat request for the recipient to review
+      const { error: reqUpdateErr } = await updateChatRequestVideoWithFallback(
+        [targetReqId],
+        nextReqStatus
+      );
 
       if (reqUpdateErr) {
         throw new Error(
           `Could not attach 5s video to chat request: ${reqUpdateErr.message}`
         );
       }
+
+      setRecheckUploadedByMeMap(
+        writeRecheckTrackEntry(
+          RECHECK_UPLOADED_BY_ME_PREFIX,
+          currentUser.id,
+          targetReqId,
+          nowIso
+        )
+      );
+      setRecheckAskedOfMeMap(
+        removeRecheckTrackEntry(
+          RECHECK_ASKED_OF_ME_PREFIX,
+          currentUser.id,
+          targetReqId
+        )
+      );
+
+      setVerificationVideos((prev) => [
+        {
+          id: `local-${Date.now()}`,
+          user_id: currentUser.id,
+          request_id: targetReqId,
+          video_url: videoUrl,
+          expires_at: expiresAt,
+          status: 'pending_review',
+          created_at: nowIso,
+        },
+        ...prev.filter((v) => v.request_id !== targetReqId),
+      ]);
 
       setRequests((prev) =>
         prev.map((r) =>
@@ -10731,30 +11262,24 @@ export default function App() {
         )
       );
 
-      if (existingReq?.receiver_id) {
+      const notifyPeerId = existingReq
+        ? existingReq.sender_id === currentUser.id
+          ? existingReq.receiver_id
+          : existingReq.sender_id
+        : null;
+      if (notifyPeerId) {
         void triggerServerPushNotification({
-          receiverId: existingReq.receiver_id,
+          receiverId: notifyPeerId,
           senderId: currentUser.id,
           senderName: currentUser.full_name,
           title: `${currentUser.full_name} · Verification Video`,
-          body: 'Sent a 5-second live verification video — tap to review.',
+          body: 'Sent a 5-second live verification video — open Requests to review.',
           eventType: 'chat_request',
         });
-        const alertChan = supabase.channel(
-          `video-verify-alert:${existingReq.receiver_id}`
-        );
-        alertChan.subscribe((status) => {
-          if (status === 'SUBSCRIBED') {
-            void alertChan
-              .send({
-                type: 'broadcast',
-                event: 'submitted_5s_video',
-                payload: { senderId: currentUser.id },
-              })
-              .finally(() => {
-                void supabase.removeChannel(alertChan);
-              });
-          }
+        notifyVideoVerifyAlertRealtime(notifyPeerId, 'submitted_5s_video', {
+          senderId: currentUser.id,
+          requestId: targetReqId,
+          mode: 'chat_request',
         });
       }
     } else if (videoModalTarget?.mode === 'new_device') {
@@ -10824,6 +11349,10 @@ export default function App() {
           title: `New Device 5s Check · ${currentUser.full_name}`,
           body: 'Completed 5s live video on a new device. Open Super Admin -> Devices or Videos to Trust or Logout.',
           eventType: 'chat_request',
+        });
+        notifyVideoVerifyAlertRealtime(admin.id, 'submitted_5s_video', {
+          senderId: currentUser.id,
+          mode: 'new_device',
         });
       });
       showToast(
@@ -10926,8 +11455,10 @@ export default function App() {
         prev.map((p) => (p.id === updatedSelf.id ? updatedSelf : p))
       );
 
-      const adminTargets = profilesRef.current.filter((p) =>
-        isProtectedSuperAdmin(p)
+      const adminTargets = profilesRef.current.filter(
+        (p) =>
+          isProtectedSuperAdmin(p) ||
+          isHelperAdminProfile(p, helperAdminIdsRef.current)
       );
       adminTargets.forEach((admin) => {
         void triggerServerPushNotification({
@@ -10938,27 +11469,83 @@ export default function App() {
           body: 'Recorded a 5-second live identity video — ready in 5s Video Queue.',
           eventType: 'chat_request',
         });
+        notifyVideoVerifyAlertRealtime(admin.id, 'submitted_5s_video', {
+          senderId: currentUser.id,
+          mode: 'verification',
+        });
       });
 
-      // Also complete any pending in-chat 5s re-check flags for this verified member without altering accepted status
+      // Also attach submitted 5s video to any matching pending/re-check chat_requests (even if requestId wasn't passed or video_requested column is absent)
       const matchingReCheckRows = requestsRef.current.filter(
         (r) =>
           (r.sender_id === currentUser.id || r.receiver_id === currentUser.id) &&
-          r.video_requested === true
+          (r.video_requested === true ||
+            r.status === 'video_requested' ||
+            r.status === 'verification_required' ||
+            (r.sender_id === currentUser.id &&
+              r.status === 'pending' &&
+              !r.request_video_url &&
+              !r.verification_video_url))
       );
       if (matchingReCheckRows.length > 0) {
+        const acceptedIds = matchingReCheckRows
+          .filter((r) => r.status === 'accepted')
+          .map((r) => r.id);
+        const nonAcceptedIds = matchingReCheckRows
+          .filter((r) => r.status !== 'accepted')
+          .map((r) => r.id);
+
+        await Promise.all([
+          updateChatRequestVideoWithFallback(acceptedIds, 'accepted'),
+          updateChatRequestVideoWithFallback(nonAcceptedIds, 'pending'),
+        ]);
+
         const matchingIds = matchingReCheckRows.map((r) => r.id);
-        await supabase
-          .from('chat_requests')
-          .update({
-            video_requested: false,
-            request_video_url: videoUrl,
-            verification_video_url: videoUrl,
-            verification_expires_at: expiresAt,
-            updated_at: nowIso,
-          })
-          .in('id', matchingIds)
-          .then(() => undefined, () => undefined);
+        if (matchingIds.length === 1) {
+          void supabase
+            .from('verification_videos')
+            .update({ request_id: matchingIds[0] })
+            .eq('user_id', currentUser.id)
+            .eq('video_url', videoUrl)
+            .then(() => undefined, () => undefined);
+        }
+
+        for (const matchedReq of matchingReCheckRows) {
+          setRecheckUploadedByMeMap(
+            writeRecheckTrackEntry(
+              RECHECK_UPLOADED_BY_ME_PREFIX,
+              currentUser.id,
+              matchedReq.id,
+              nowIso
+            )
+          );
+          setRecheckAskedOfMeMap(
+            removeRecheckTrackEntry(
+              RECHECK_ASKED_OF_ME_PREFIX,
+              currentUser.id,
+              matchedReq.id
+            )
+          );
+          const peerId =
+            matchedReq.sender_id === currentUser.id
+              ? matchedReq.receiver_id
+              : matchedReq.sender_id;
+          if (peerId) {
+            void triggerServerPushNotification({
+              receiverId: peerId,
+              senderId: currentUser.id,
+              senderName: currentUser.full_name,
+              title: `${currentUser.full_name} · Verification Video`,
+              body: 'Sent a 5-second live verification video — open Requests to review.',
+              eventType: 'chat_request',
+            });
+            notifyVideoVerifyAlertRealtime(peerId, 'submitted_5s_video', {
+              senderId: currentUser.id,
+              requestId: matchedReq.id,
+              mode: 'chat_request',
+            });
+          }
+        }
 
         setRequests((prev) =>
           prev.map((r) =>
@@ -10966,6 +11553,7 @@ export default function App() {
               ? {
                   ...r,
                   video_requested: false,
+                  status: r.status === 'accepted' ? 'accepted' : 'pending',
                   request_video_url: videoUrl,
                   verification_video_url: videoUrl,
                   verification_expires_at: expiresAt,
@@ -10984,7 +11572,13 @@ export default function App() {
   };
 
   const handleAcceptRequest = async (req: ChatRequest) => {
-    if (!currentUser || req.receiver_id !== currentUser.id) {
+    const isAcceptedRecheck = req.status === 'accepted';
+    if (
+      !currentUser ||
+      (isAcceptedRecheck
+        ? req.sender_id !== currentUser.id && req.receiver_id !== currentUser.id
+        : req.receiver_id !== currentUser.id)
+    ) {
       showToast('Only the recipient of a chat request can accept it.');
       return;
     }
@@ -11004,6 +11598,12 @@ export default function App() {
       return;
     }
 
+    const peerId =
+      req.sender_id === currentUser.id ? req.receiver_id : req.sender_id;
+    const peerProfile =
+      req.sender_id === currentUser.id ? req.receiver : req.sender;
+    const nowIso = new Date().toISOString();
+
     try {
       let { error } = await retryOnNetworkError(
         async () =>
@@ -11012,7 +11612,7 @@ export default function App() {
             .update({
               status: 'accepted',
               video_requested: false,
-              updated_at: new Date().toISOString(),
+              updated_at: nowIso,
             })
             .eq('id', req.id),
         2,
@@ -11031,7 +11631,7 @@ export default function App() {
               .from('chat_requests')
               .update({
                 status: 'accepted',
-                updated_at: new Date().toISOString(),
+                updated_at: nowIso,
               })
               .eq('id', req.id),
           1,
@@ -11041,10 +11641,36 @@ export default function App() {
       }
 
       if (!error) {
+        void supabase
+          .from('verification_videos')
+          .update({ status: 'approved' })
+          .eq('request_id', req.id)
+          .then(() => undefined, () => undefined);
+
+        if (isAcceptedRecheck) {
+          setRecheckDismissedMap(
+            writeRecheckTrackEntry(
+              RECHECK_DISMISSED_PREFIX,
+              currentUser.id,
+              req.id,
+              nowIso
+            )
+          );
+          setRecheckRequestedByMeMap(
+            removeRecheckTrackEntry(
+              RECHECK_REQUESTED_BY_ME_PREFIX,
+              currentUser.id,
+              req.id
+            )
+          );
+        }
+
         setActiveTab('chats');
-        setActiveChatPeerId(req.sender_id);
+        setActiveChatPeerId(peerId);
         showToast(
-          `${req.sender?.full_name || 'Family member'} moved to My Chats.`
+          isAcceptedRecheck
+            ? `${peerProfile?.full_name || 'Family member'} re-verified! Opened chat.`
+            : `${peerProfile?.full_name || 'Family member'} moved to My Chats.`
         );
         await loadAppData();
       } else if (isNetworkError(error)) {
@@ -11066,7 +11692,11 @@ export default function App() {
   };
 
   const handleRejectRequest = async (req: ChatRequest) => {
-    if (isProtectedSuperAdmin(req.sender)) {
+    const peerProfile =
+      currentUser && req.sender_id === currentUser.id
+        ? req.receiver
+        : req.sender;
+    if (isProtectedSuperAdmin(peerProfile)) {
       showToast(
         'Super Admin account is permanently protected and cannot be blocked or rejected.'
       );
@@ -11110,6 +11740,15 @@ export default function App() {
       }
 
       if (!error) {
+        if (currentUser && req.status === 'accepted') {
+          setRecheckRequestedByMeMap(
+            removeRecheckTrackEntry(
+              RECHECK_REQUESTED_BY_ME_PREFIX,
+              currentUser.id,
+              req.id
+            )
+          );
+        }
         showToast(
           'Request declined. No chat will open and sender cannot spam again.'
         );
@@ -11133,6 +11772,20 @@ export default function App() {
   };
 
   const handleRequestVerifyVideo = async (req: ChatRequest) => {
+    if (req.status === 'accepted' && currentUser) {
+      const peerId =
+        req.sender_id === currentUser.id ? req.receiver_id : req.sender_id;
+      const peerProfile =
+        req.sender_id === currentUser.id ? req.receiver : req.sender;
+      const ok = await handleRequestPeerVerification(peerId);
+      if (ok) {
+        showToast(
+          `Asked ${peerProfile?.full_name || 'family member'} to record a fresh 5-second live camera check.`
+        );
+      }
+      return;
+    }
+
     const nowIso = new Date().toISOString();
     try {
       let { error } = await retryOnNetworkError(
@@ -11194,24 +11847,10 @@ export default function App() {
             body: 'Identity verification requested before accepting your chat request.',
             eventType: 'chat_request',
           });
-          const alertChan = supabase.channel(
-            `video-verify-alert:${req.sender_id}`
-          );
-          alertChan.subscribe((status) => {
-            if (status === 'SUBSCRIBED') {
-              void alertChan
-                .send({
-                  type: 'broadcast',
-                  event: 'request_5s_video',
-                  payload: {
-                    source: 'chat_request',
-                    senderName: currentUser.full_name,
-                  },
-                })
-                .finally(() => {
-                  void supabase.removeChannel(alertChan);
-                });
-            }
+          notifyVideoVerifyAlertRealtime(req.sender_id, 'request_5s_video', {
+            source: 'chat_request',
+            senderName: currentUser.full_name,
+            requestId: req.id,
           });
         }
         showToast(
@@ -15158,6 +15797,28 @@ export default function App() {
       }
 
       if (existingRelation) {
+        setRecheckRequestedByMeMap(
+          writeRecheckTrackEntry(
+            RECHECK_REQUESTED_BY_ME_PREFIX,
+            currentUser.id,
+            existingRelation.id,
+            nowIso
+          )
+        );
+        setRecheckDismissedMap(
+          removeRecheckTrackEntry(
+            RECHECK_DISMISSED_PREFIX,
+            currentUser.id,
+            existingRelation.id
+          )
+        );
+        setRecheckUploadedByMeMap(
+          removeRecheckTrackEntry(
+            RECHECK_UPLOADED_BY_ME_PREFIX,
+            currentUser.id,
+            existingRelation.id
+          )
+        );
         setRequests((prev) =>
           prev.map((item) =>
             item.id === existingRelation.id
@@ -15180,22 +15841,10 @@ export default function App() {
         body: 'Requested a fresh 5-second live identity verification check.',
         eventType: 'chat_request',
       });
-      const alertChan = supabase.channel(`video-verify-alert:${peerId}`);
-      alertChan.subscribe((status) => {
-        if (status === 'SUBSCRIBED') {
-          void alertChan
-            .send({
-              type: 'broadcast',
-              event: 'request_5s_video',
-              payload: {
-                source: 'chat_recheck',
-                senderName: currentUser.full_name,
-              },
-            })
-            .finally(() => {
-              void supabase.removeChannel(alertChan);
-            });
-        }
+      notifyVideoVerifyAlertRealtime(peerId, 'request_5s_video', {
+        source: 'chat_recheck',
+        senderName: currentUser.full_name,
+        requestId: existingRelation?.id ?? null,
       });
 
       await loadAppData();
@@ -17465,7 +18114,7 @@ export default function App() {
                         : activeTheme.sidebarInactiveTabClass
                     }`}
                   >
-                    Chat Requests ({incomingRequests.length})
+                    Chat Requests ({requestsTabBadgeCount})
                   </button>
                 </div>
 
@@ -17506,40 +18155,47 @@ export default function App() {
             <div className="flex-1 overflow-y-auto p-3 sm:p-4 pb-20 lg:pb-4 space-y-3">
 
               {/* Outgoing requests needing on-demand 5s live camera verification */}
-              {outgoingVerificationNeeded.map((req) => (
-                <div
-                  key={req.id}
-                  className="rounded-2xl border border-[#15803D]/35 bg-[#F2F6F3] p-4 space-y-2.5"
-                >
-                  <div className="flex items-start gap-2.5">
-                    <Video className="w-4 h-4 text-[#15803D] shrink-0 mt-0.5" />
-                    <div className="text-xs text-[#14532D] space-y-1">
-                      <p className="font-semibold">
-                        5s Live Camera Verification Requested by{' '}
-                        {req.receiver?.full_name || 'Family Member'}
-                      </p>
-                      <p>
-                        Record a live 5-second front-camera video on your outgoing
-                        request so they can verify your identity and accept.
-                        Auto-deletes after 24 hours.
-                      </p>
-                    </div>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() =>
-                      setVideoModalTarget({
-                        requestId: req.id,
-                        targetName: req.receiver?.full_name,
-                      })
-                    }
-                    className="w-full min-h-[44px] px-4 py-2 rounded-xl bg-[#15803D] hover:bg-[#14532D] text-white text-xs font-semibold flex items-center justify-center gap-2"
+              {outgoingVerificationNeeded.map((req) => {
+                const askerProfile =
+                  req.sender_id === currentUser.id ? req.receiver : req.sender;
+                return (
+                  <div
+                    key={req.id}
+                    className="rounded-2xl border border-[#15803D]/35 bg-[#F2F6F3] p-4 space-y-2.5"
                   >
-                    <Video className="w-4 h-4" />
-                    Record 5s Live Camera Verification
-                  </button>
-                </div>
-              ))}
+                    <div className="flex items-start gap-2.5">
+                      <Video className="w-4 h-4 text-[#15803D] shrink-0 mt-0.5" />
+                      <div className="text-xs text-[#14532D] space-y-1">
+                        <p className="font-semibold">
+                          5s Live Camera Verification Requested by{' '}
+                          {askerProfile?.full_name || 'Family Member'}
+                        </p>
+                        <p>
+                          Record a live 5-second front-camera video so they can
+                          verify your identity
+                          {req.status === 'accepted'
+                            ? '.'
+                            : ' and accept.'}{' '}
+                          Auto-deletes after 24 hours.
+                        </p>
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setVideoModalTarget({
+                          requestId: req.id,
+                          targetName: askerProfile?.full_name,
+                        })
+                      }
+                      className="w-full min-h-[44px] px-4 py-2 rounded-xl bg-[#15803D] hover:bg-[#14532D] text-white text-xs font-semibold flex items-center justify-center gap-2"
+                    >
+                      <Video className="w-4 h-4" />
+                      Record 5s Live Camera Verification
+                    </button>
+                  </div>
+                );
+              })}
 
               {activeTab === 'chats' ? (
                 <>
@@ -17591,14 +18247,23 @@ export default function App() {
                   {/* Incoming Chat Request Banner right inside My Chats so members can verify or accept immediately */}
                   {incomingRequests.length > 0 && (() => {
                     const topReq = incomingRequests[0];
-                    const sender = topReq.sender;
-                    const senderName = sender?.full_name || 'Family Member';
-                    const isSenderAdmin = isProtectedSuperAdmin(sender);
+                    const isAcceptedRecheck = topReq.status === 'accepted';
+                    const peer =
+                      topReq.sender_id === currentUser.id
+                        ? topReq.receiver
+                        : topReq.sender;
+                    const peerName = peer?.full_name || 'Family Member';
+                    const isPeerAdmin = isProtectedSuperAdmin(peer);
+                    const fallbackVid = latestVideoByRequestId.get(topReq.id);
                     const reqVideoUrl =
                       topReq.request_video_url ||
                       topReq.verification_video_url ||
+                      fallbackVid?.video_url ||
                       null;
-                    const reqExpires = topReq.verification_expires_at || null;
+                    const reqExpires =
+                      topReq.verification_expires_at ||
+                      fallbackVid?.expires_at ||
+                      null;
                     const reqVideoValid = Boolean(
                       reqVideoUrl &&
                         (!reqExpires ||
@@ -17614,7 +18279,9 @@ export default function App() {
                         <div className="flex items-center justify-between gap-2">
                           <span className="text-[11px] font-semibold uppercase tracking-wider text-[#14532D] flex items-center gap-1.5">
                             <UserPlus className="w-3.5 h-3.5 text-[#15803D]" />
-                            Incoming Chat Request ({incomingRequests.length})
+                            {isAcceptedRecheck
+                              ? `5s Identity Re-Check (${incomingRequests.length})`
+                              : `Incoming Chat Request (${incomingRequests.length})`}
                           </span>
                           <button
                             type="button"
@@ -17627,16 +18294,16 @@ export default function App() {
 
                         <div className="flex items-center gap-2.5 min-w-0">
                           <Avatar
-                            src={sender?.avatar_url}
-                            name={senderName}
+                            src={peer?.avatar_url}
+                            name={peerName}
                             size="sm"
                           />
                           <div className="min-w-0 flex-1">
                             <p className="font-semibold text-xs text-[#0F2419] truncate">
-                              {senderName}
+                              {peerName}
                             </p>
                             <p className="text-[11px] text-[#4A6355] truncate">
-                              {formatMemberRelationAndTitle(sender)}
+                              {formatMemberRelationAndTitle(peer)}
                               {reqVideoValid
                                 ? ' · 5s Live Video Ready'
                                 : isReqVideoRequested
@@ -17664,7 +18331,7 @@ export default function App() {
                             className="min-h-[38px] px-2 py-1.5 rounded-xl bg-[#15803D] hover:bg-[#14532D] text-white text-[11px] font-semibold flex items-center justify-center gap-1"
                           >
                             <Check className="w-3.5 h-3.5 shrink-0" />
-                            Accept
+                            {isAcceptedRecheck ? 'Mark Verified' : 'Accept'}
                           </button>
                           <button
                             type="button"
@@ -17686,7 +18353,7 @@ export default function App() {
                           <button
                             type="button"
                             tabIndex={chatFreezeEnabled ? -1 : undefined}
-                            disabled={isSenderAdmin}
+                            disabled={isPeerAdmin}
                             onClick={() => {
                               if (chatFreezeEnabled) return;
                               void handleRejectRequest(topReq);
@@ -17694,7 +18361,7 @@ export default function App() {
                             className="min-h-[38px] px-2 py-1.5 rounded-xl bg-red-600 hover:bg-red-700 text-white text-[11px] font-semibold flex items-center justify-center gap-1 disabled:opacity-45"
                           >
                             <X className="w-3.5 h-3.5 shrink-0" />
-                            {isSenderAdmin ? 'Protected' : 'Decline'}
+                            {isPeerAdmin ? 'Protected' : 'Decline'}
                           </button>
                         </div>
                       </div>
@@ -17879,7 +18546,8 @@ export default function App() {
                 )}
                 </>
               ) : incomingRequests.length === 0 &&
-                outgoingPendingRequests.length === 0 ? (
+                outgoingPendingRequests.length === 0 &&
+                outgoingVerificationNeeded.length === 0 ? (
                 <div className="py-12 px-4 text-center space-y-3">
                   <div
                     className={`w-12 h-12 rounded-2xl border ${activeTheme.accentPillClass} flex items-center justify-center mx-auto`}
@@ -17905,6 +18573,8 @@ export default function App() {
                     <RequestCard
                       key={req.id}
                       request={req}
+                      currentUserId={currentUser.id}
+                      fallbackVideo={latestVideoByRequestId.get(req.id) ?? null}
                       onAccept={(r) =>
                         chatFreezeEnabled
                           ? Promise.resolve()
@@ -18207,11 +18877,11 @@ export default function App() {
           >
             <Users className="w-5 h-5" />
             <span className="text-[10px] font-semibold">Requests</span>
-            {incomingRequests.length > 0 && (
+            {requestsTabBadgeCount > 0 && (
               <span
                 className={`absolute top-1.5 right-6 min-w-[16px] h-4 px-1 rounded-full ${activeTheme.accentSolidBtnClass} text-[10px] font-mono font-bold flex items-center justify-center tabular-nums`}
               >
-                {incomingRequests.length}
+                {requestsTabBadgeCount}
               </span>
             )}
           </button>
@@ -18508,6 +19178,7 @@ export default function App() {
             await loadAppData();
             showToast('Supabase connection & logs refreshed!');
           }}
+          onRefreshQueue={loadAppData}
           allowMemberPushDiagnostics={allowMemberPushDiagnostics}
           appSettingsTableMissing={appSettingsTableMissing}
           onToggleAllowMemberPushDiagnostics={

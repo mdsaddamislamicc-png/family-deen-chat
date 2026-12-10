@@ -758,7 +758,7 @@ export function normalizePhoneBrandAndModel(
 
   // OnePlus
   if (/oneplus/i.test(candidate)) {
-    return candidate.replace(/oneplus/gi, 'OnePlus').slice(0, 48);
+    return candidate.replace(/oneplus/gi, 'OnePlus').replace(/\s+/g, ' ').trim().slice(0, 48);
   }
   if (ONEPLUS_MODEL_PATTERN.test(candidate)) {
     return `OnePlus ${candidate.toUpperCase()}`.slice(0, 48);
@@ -766,13 +766,13 @@ export function normalizePhoneBrandAndModel(
 
   // Vivo / iQOO
   if (/iqoo/i.test(candidate)) {
-    return candidate.replace(/iqoo/gi, 'iQOO').slice(0, 48);
+    return candidate.replace(/iqoo/gi, 'iQOO').replace(/\s+/g, ' ').trim().slice(0, 48);
   }
   if (/^i\d{4}[a-z]?$/i.test(candidate)) {
     return `iQOO ${candidate.toUpperCase()}`.slice(0, 48);
   }
   if (/\bvivo\b/i.test(candidate)) {
-    return candidate.replace(/\bvivo\b/gi, 'Vivo').slice(0, 48);
+    return candidate.replace(/\bvivo\b/gi, 'Vivo').replace(/\s+/g, ' ').trim().slice(0, 48);
   }
   if (/^(?:v\d{4}[a-z]?|pd\d{4}[a-z]?)$/i.test(candidate)) {
     return `Vivo ${candidate.toUpperCase()}`.slice(0, 48);
@@ -780,16 +780,16 @@ export function normalizePhoneBrandAndModel(
 
   // Xiaomi / Redmi / POCO
   if (/redmi/i.test(candidate)) {
-    return candidate.replace(/redmi/gi, 'Redmi').slice(0, 48);
+    return candidate.replace(/redmi/gi, 'Redmi').replace(/\s+/g, ' ').trim().slice(0, 48);
   }
   if (/poco/i.test(candidate)) {
-    return candidate.replace(/poco/gi, 'POCO').slice(0, 48);
+    return candidate.replace(/poco/gi, 'POCO').replace(/\s+/g, ' ').trim().slice(0, 48);
   }
   if (/xiaomi/i.test(candidate)) {
-    return candidate.replace(/xiaomi/gi, 'Xiaomi').slice(0, 48);
+    return candidate.replace(/xiaomi/gi, 'Xiaomi').replace(/\s+/g, ' ').trim().slice(0, 48);
   }
   if (/^mi\s+/i.test(candidate)) {
-    return `Xiaomi ${candidate}`.slice(0, 48);
+    return `Xiaomi ${candidate}`.replace(/\s+/g, ' ').trim().slice(0, 48);
   }
   if (/^(?:m\d{4}[a-z]\d+[a-z]?|2\d{6}[a-z]{1,3})$/i.test(candidate)) {
     return `Xiaomi ${candidate.toUpperCase()}`.slice(0, 48);
@@ -804,7 +804,7 @@ export function normalizePhoneBrandAndModel(
       .slice(0, 48);
   }
   if (/galaxy/i.test(candidate)) {
-    return `Samsung ${candidate}`.slice(0, 48);
+    return `Samsung ${candidate}`.replace(/\s+/g, ' ').trim().slice(0, 48);
   }
   if (/^(?:sm-[a-z]\d+[a-z0-9]*|gt-[a-z]\d+|sc-\d+[a-z]*)$/i.test(candidate)) {
     return `Samsung ${candidate.toUpperCase()}`.slice(0, 48);
@@ -812,58 +812,312 @@ export function normalizePhoneBrandAndModel(
 
   // Realme
   if (/realme/i.test(candidate)) {
-    return candidate.replace(/realme/gi, 'Realme').slice(0, 48);
+    return candidate.replace(/realme/gi, 'Realme').replace(/\s+/g, ' ').trim().slice(0, 48);
   }
   if (/^rmx\d{4}[a-z0-9]*$/i.test(candidate)) {
     return `Realme ${candidate.toUpperCase()}`.slice(0, 48);
   }
 
-  // Oppo
+  // OPPO (canonical uppercase brand matching Android Build.BRAND formatting)
   if (/oppo/i.test(candidate)) {
-    return candidate.replace(/oppo/gi, 'Oppo').slice(0, 48);
+    return candidate.replace(/oppo/gi, 'OPPO').replace(/\s+/g, ' ').trim().slice(0, 48);
   }
   if (/^(?:cph\d{4}|pg[a-z]\d{2}|pe[a-z]\d{2}|ph[a-z]\d{2}|p[a-z]m\d{2})$/i.test(candidate)) {
-    return `Oppo ${candidate.toUpperCase()}`.slice(0, 48);
+    return `OPPO ${candidate.toUpperCase()}`.slice(0, 48);
   }
 
   // Google Pixel
   if (/^pixel/i.test(candidate)) {
-    return `Google ${candidate}`.slice(0, 48);
+    return `Google ${candidate}`.replace(/\s+/g, ' ').trim().slice(0, 48);
   }
   if (/pixel/i.test(candidate)) {
-    return candidate.slice(0, 48);
+    return candidate.replace(/google/gi, 'Google').replace(/\s+/g, ' ').trim().slice(0, 48);
   }
 
   // Nothing
   if (/nothing/i.test(candidate)) {
-    return candidate.replace(/nothing/gi, 'Nothing').slice(0, 48);
+    return candidate.replace(/nothing/gi, 'Nothing').replace(/\s+/g, ' ').trim().slice(0, 48);
   }
-  if (/^(?:a063|a065|a142|ain\d+)$/i.test(candidate)) {
+  if (/^(?:a059|a063|a065|a142|ain\d+)$/i.test(candidate)) {
     return `Nothing ${candidate.toUpperCase()}`.slice(0, 48);
   }
 
   // Motorola
   if (/motorola/i.test(candidate)) {
-    return candidate.replace(/motorola/gi, 'Motorola').slice(0, 48);
+    return candidate.replace(/motorola/gi, 'Motorola').replace(/\s+/g, ' ').trim().slice(0, 48);
   }
   if (/^moto/i.test(candidate)) {
-    return `Motorola ${candidate}`.slice(0, 48);
+    return `Motorola ${candidate}`.replace(/\s+/g, ' ').trim().slice(0, 48);
   }
   if (/^xt\d{4}/i.test(candidate)) {
     return `Motorola ${candidate.toUpperCase()}`.slice(0, 48);
   }
 
-  // Other recognizable brands
+  // Other recognizable brands (aligned with Android native DeviceHardwareInfoPlugin)
   if (/^nokia/i.test(candidate)) return candidate.replace(/^nokia/i, 'Nokia').slice(0, 48);
-  if (/^honor/i.test(candidate)) return candidate.replace(/^honor/i, 'Honor').slice(0, 48);
+  if (/^honor/i.test(candidate)) return candidate.replace(/^honor/i, 'HONOR').slice(0, 48);
   if (/^huawei/i.test(candidate)) return candidate.replace(/^huawei/i, 'Huawei').slice(0, 48);
   if (/^infinix/i.test(candidate)) return candidate.replace(/^infinix/i, 'Infinix').slice(0, 48);
-  if (/^tecno/i.test(candidate)) return candidate.replace(/^tecno/i, 'Tecno').slice(0, 48);
+  if (/^tecno/i.test(candidate)) return candidate.replace(/^tecno/i, 'TECNO').slice(0, 48);
   if (/^itel/i.test(candidate)) return candidate.replace(/^itel/i, 'Itel').slice(0, 48);
-  if (/^asus/i.test(candidate)) return candidate.replace(/^asus/i, 'Asus').slice(0, 48);
+  if (/^asus/i.test(candidate)) return candidate.replace(/^asus/i, 'ASUS').slice(0, 48);
   if (/^sony/i.test(candidate)) return candidate.replace(/^sony/i, 'Sony').slice(0, 48);
 
-  return candidate.slice(0, 48);
+  return candidate.replace(/\s+/g, ' ').trim().slice(0, 48);
+}
+
+const KNOWN_PHONE_BRANDS = [
+  'OnePlus',
+  'OPPO',
+  'Nothing',
+  'Samsung',
+  'Xiaomi',
+  'Redmi',
+  'POCO',
+  'Vivo',
+  'iQOO',
+  'Realme',
+  'Google',
+  'Motorola',
+  'Nokia',
+  'HONOR',
+  'Huawei',
+  'Infinix',
+  'TECNO',
+  'Itel',
+  'ASUS',
+  'Lenovo',
+  'Sony',
+  'LG',
+];
+
+/**
+ * Extracts consistent `brand` and `exactModel` values for both Web PWA and Native Android APK
+ * so `user_devices.device_brand` and `user_devices.device_model` stay populated uniformly.
+ */
+export function extractBrandAndModelParts(
+  resolvedLabel: string | null | undefined,
+  explicitBrand?: string | null,
+  explicitModel?: string | null
+): { brand: string | null; exactModel: string | null } {
+  const cleanBrand = (explicitBrand || '').replace(/\s+/g, ' ').trim() || null;
+  const cleanModel = (explicitModel || '').replace(/\s+/g, ' ').trim() || null;
+  if (cleanBrand && cleanModel) {
+    const modelNoBrand = cleanModel.toLowerCase().startsWith(cleanBrand.toLowerCase())
+      ? cleanModel.slice(cleanBrand.length).trim() || cleanModel
+      : cleanModel;
+    return { brand: cleanBrand, exactModel: modelNoBrand };
+  }
+
+  const label = (resolvedLabel || '').replace(/\s+/g, ' ').trim();
+  if (!label || /^(?:mobile|desktop|iphone|ipad|ipod)$/i.test(label)) {
+    return { brand: cleanBrand, exactModel: cleanModel };
+  }
+
+  for (const known of KNOWN_PHONE_BRANDS) {
+    if (label.toLowerCase().startsWith(`${known.toLowerCase()} `)) {
+      const rest = label.slice(known.length).trim();
+      return {
+        brand: cleanBrand || known,
+        exactModel: cleanModel || rest || null,
+      };
+    }
+  }
+
+  const firstSpace = label.indexOf(' ');
+  if (firstSpace > 0) {
+    return {
+      brand: cleanBrand || label.slice(0, firstSpace).trim(),
+      exactModel: cleanModel || label.slice(firstSpace + 1).trim() || null,
+    };
+  }
+
+  return {
+    brand: cleanBrand,
+    exactModel: cleanModel || label,
+  };
+}
+
+const GENERIC_CANONICAL_PHONE_KEYS = new Set([
+  'mobile',
+  'desktop',
+  'tablet',
+  'android',
+  'ios',
+  'iphone',
+  'ipad',
+  'ipod',
+  'unknown',
+  'generic',
+  'browser',
+  'webview',
+  'k',
+  'u',
+  'wv',
+  'linux',
+]);
+
+/**
+ * Case-insensitive normalizer strictly for hardware telemetry tokens (brand/model/type/android_id).
+ * Strips whitespace, hyphens, and underscores. Never used for passwords or auth credentials.
+ */
+export function normalizeHardwareToken(raw: string | null | undefined): string {
+  return (raw || '').trim().toLowerCase().replace(/[\s\-_]+/g, '');
+}
+
+export function extractCanonicalPhoneKeys(input: {
+  device_brand?: string | null;
+  device_model?: string | null;
+  device_type?: string | null;
+  user_agent?: string | null;
+}): {
+  brandKey: string | null;
+  modelKey: string | null;
+  fullKey: string | null;
+} {
+  let rawModel = (input.device_model || '').replace(/\s+Build\/.*$/i, '').replace(/\s+MIUI\/.*$/i, '').trim();
+  if (!rawModel && input.device_type) {
+    const paren = input.device_type.match(/\(([^)]+)\)/);
+    rawModel = (paren ? paren[1] : input.device_type).trim();
+  }
+  if (!rawModel && input.user_agent) {
+    rawModel = normalizePhoneBrandAndModel(null, input.user_agent, false) || '';
+  }
+
+  let cleanKey = normalizeHardwareToken(rawModel);
+  if (!cleanKey || GENERIC_CANONICAL_PHONE_KEYS.has(cleanKey)) {
+    return { brandKey: null, modelKey: null, fullKey: null };
+  }
+
+  const brandKeyRaw = normalizeHardwareToken(input.device_brand);
+  let brandKey: string | null = brandKeyRaw || null;
+
+  let modelKey = cleanKey;
+  if (brandKey && modelKey.startsWith(brandKey) && modelKey.length - brandKey.length >= 2) {
+    modelKey = modelKey.slice(brandKey.length);
+  } else {
+    for (const known of KNOWN_PHONE_BRANDS) {
+      const k = normalizeHardwareToken(known);
+      if (modelKey.startsWith(k) && modelKey.length - k.length >= 2) {
+        if (!brandKey) brandKey = k;
+        modelKey = modelKey.slice(k.length);
+        break;
+      }
+    }
+  }
+
+  if (!modelKey || GENERIC_CANONICAL_PHONE_KEYS.has(modelKey)) {
+    return { brandKey: null, modelKey: null, fullKey: null };
+  }
+
+  return {
+    brandKey,
+    modelKey,
+    fullKey: brandKey ? `${brandKey}${modelKey}` : modelKey,
+  };
+}
+
+function resolveOsFamily(os: string | null | undefined): string {
+  const lower = (os || '').trim().toLowerCase();
+  if (lower.startsWith('android')) return 'android';
+  if (lower.startsWith('ios')) return 'ios';
+  if (lower.startsWith('windows')) return 'windows';
+  if (lower.startsWith('mac')) return 'macos';
+  if (lower.startsWith('chromeos')) return 'chromeos';
+  if (lower.startsWith('linux')) return 'linux';
+  return lower || 'unknown';
+}
+
+function areCompatibleDeviceBrands(aBrand: string | null, bBrand: string | null): boolean {
+  if (!aBrand || !bBrand || aBrand === bBrand) return true;
+  const xiaomiGroup = new Set(['xiaomi', 'redmi', 'poco']);
+  if (xiaomiGroup.has(aBrand) && xiaomiGroup.has(bBrand)) return true;
+  const bbkVivoGroup = new Set(['vivo', 'iqoo']);
+  if (bbkVivoGroup.has(aBrand) && bbkVivoGroup.has(bBrand)) return true;
+  return false;
+}
+
+/**
+ * Determines whether two device telemetry snapshots represent the SAME physical phone
+ * across Web PWA and Native Android APK using strictly case-insensitive hardware fields
+ * (`android_id`, `device_brand`, `device_model`, `device_type`).
+ */
+export function areSamePhysicalPhoneRecords(
+  a: {
+    androidId?: string | null;
+    android_id?: string | null;
+    brand?: string | null;
+    device_brand?: string | null;
+    exactModel?: string | null;
+    device_model?: string | null;
+    model?: string | null;
+    deviceType?: string | null;
+    device_type?: string | null;
+    baseType?: string | null;
+    os?: string | null;
+    userAgent?: string | null;
+    user_agent?: string | null;
+  },
+  b: {
+    androidId?: string | null;
+    android_id?: string | null;
+    brand?: string | null;
+    device_brand?: string | null;
+    exactModel?: string | null;
+    device_model?: string | null;
+    model?: string | null;
+    deviceType?: string | null;
+    device_type?: string | null;
+    baseType?: string | null;
+    os?: string | null;
+    userAgent?: string | null;
+    user_agent?: string | null;
+  }
+): boolean {
+  const aAndroidId = (a.androidId ?? a.android_id ?? '').trim().toLowerCase();
+  const bAndroidId = (b.androidId ?? b.android_id ?? '').trim().toLowerCase();
+  if (aAndroidId && bAndroidId) {
+    return aAndroidId === bAndroidId;
+  }
+
+  const aType = (a.deviceType ?? a.device_type ?? a.baseType ?? '').trim().toLowerCase();
+  const bType = (b.deviceType ?? b.device_type ?? b.baseType ?? '').trim().toLowerCase();
+  const aIsDesktop = aType.startsWith('desktop');
+  const bIsDesktop = bType.startsWith('desktop');
+  if (aIsDesktop !== bIsDesktop) {
+    return false;
+  }
+
+  const aOsFamily = resolveOsFamily(a.os);
+  const bOsFamily = resolveOsFamily(b.os);
+  if (
+    aOsFamily !== 'unknown' &&
+    bOsFamily !== 'unknown' &&
+    aOsFamily !== bOsFamily
+  ) {
+    return false;
+  }
+
+  const aKeys = extractCanonicalPhoneKeys({
+    device_brand: a.brand ?? a.device_brand,
+    device_model: a.exactModel ?? a.device_model ?? a.model,
+    device_type: a.deviceType ?? a.device_type,
+    user_agent: a.userAgent ?? a.user_agent,
+  });
+  const bKeys = extractCanonicalPhoneKeys({
+    device_brand: b.brand ?? b.device_brand,
+    device_model: b.exactModel ?? b.device_model ?? b.model,
+    device_type: b.deviceType ?? b.device_type,
+    user_agent: b.userAgent ?? b.user_agent,
+  });
+
+  if (!aKeys.modelKey || !bKeys.modelKey) {
+    return false;
+  }
+  if (aKeys.modelKey !== bKeys.modelKey) {
+    return false;
+  }
+  return areCompatibleDeviceBrands(aKeys.brandKey, bKeys.brandKey);
 }
 
 function detectStaticBrowserAndOs(ua: string): {
@@ -1058,26 +1312,34 @@ export async function detectDeviceEnvironmentAsync(): Promise<DetectedDeviceEnv>
     const nativeBrand = nativeInfo?.brand || nativeInfo?.manufacturer || null;
     const nativeExactModel = nativeInfo?.model || null;
     const nativeCombined = combineBrandAndModel(nativeBrand, nativeExactModel);
-    const nativeNormalized = nativeExactModel
-      ? normalizePhoneBrandAndModel(nativeCombined || nativeExactModel, '', false)
-      : null;
+    const nativeNormalized =
+      nativeCombined || nativeExactModel
+        ? normalizePhoneBrandAndModel(
+            nativeCombined || nativeExactModel,
+            '',
+            false
+          ) || nativeCombined
+        : null;
 
     const hintNormalized = hints?.model
       ? normalizePhoneBrandAndModel(hints.model, ua, isIpadDesktopMode)
       : null;
 
     const resolvedModel =
-      nativeCombined ||
       nativeNormalized ||
+      nativeCombined ||
       hintNormalized ||
       baseline.model;
+
+    const { brand: resolvedBrand, exactModel: resolvedExactModel } =
+      extractBrandAndModelParts(resolvedModel, nativeBrand, nativeExactModel);
 
     return {
       deviceType: resolvedModel ? `${baseType} (${resolvedModel})` : baseType,
       baseType,
       model: resolvedModel,
-      brand: nativeBrand,
-      exactModel: nativeExactModel,
+      brand: resolvedBrand,
+      exactModel: resolvedExactModel,
       androidId: nativeInfo?.androidId || null,
       androidSdkInt: nativeInfo?.androidSdkInt ?? null,
       networkOperator: nativeInfo?.networkOperator || null,
@@ -1100,11 +1362,15 @@ export function resolveDeviceDisplayInfo(
   const isDesktop = rawType.toLowerCase().startsWith('desktop');
   const baseType: 'Mobile' | 'Desktop' = isDesktop ? 'Desktop' : 'Mobile';
 
-  // Prefer native hardware Brand + Exact Model when recorded
-  const nativeCombined = combineBrandAndModel(
+  // Prefer hardware Brand + Exact Model when recorded, normalized identically across Web & APK
+  const rawNativeCombined = combineBrandAndModel(
     device.device_brand,
     device.device_model
   );
+  const nativeCombined = rawNativeCombined
+    ? normalizePhoneBrandAndModel(rawNativeCombined, '', false) ||
+      rawNativeCombined
+    : null;
 
   // Extract explicit model saved inside device_type e.g. "Mobile (OnePlus CPH2447)"
   const parenModelMatch = rawType.match(/^(?:Mobile|Desktop)\s*\(([^)]+)\)$/i);
@@ -1882,28 +2148,40 @@ export async function trustInitialUserDevice(userId: string): Promise<void> {
   try {
     const { data } = await supabase
       .from('user_devices')
-      .select('id, is_trusted, is_blocked')
+      .select(
+        'id, user_id, device_id, device_type, os, browser, user_agent, android_id, device_brand, device_model, is_trusted, is_blocked'
+      )
       .eq('user_id', userId)
       .order('first_seen_at', { ascending: true });
 
-    const rows = (data || []) as Array<{
-      id: string;
-      is_trusted: boolean;
-      is_blocked: boolean;
-    }>;
+    const rows = (data || []) as UserDeviceRecord[];
     if (rows.length === 0) return;
-    if (rows.some((r) => r.is_trusted)) return;
 
-    const firstUnblocked = rows.find((r) => !r.is_blocked);
+    const firstUnblocked =
+      rows.find((r) => r.is_trusted && !r.is_blocked) ||
+      rows.find((r) => !r.is_blocked);
     if (!firstUnblocked) return;
+
+    const idsToTrust = rows
+      .filter(
+        (r) =>
+          !r.is_blocked &&
+          !r.is_trusted &&
+          (r.id === firstUnblocked.id ||
+            areSamePhysicalPhoneRecords(firstUnblocked, r))
+      )
+      .map((r) => r.id);
+
+    if (idsToTrust.length === 0) return;
 
     await supabase
       .from('user_devices')
       .update({
         is_trusted: true,
+        force_logout_at: null,
         updated_at: new Date().toISOString(),
       })
-      .eq('id', firstUnblocked.id);
+      .in('id', idsToTrust);
   } catch {
     // Ignore non-fatal error
   }
@@ -2010,17 +2288,8 @@ export async function syncCurrentUserDeviceSession(params: {
     const nowIso = new Date().toISOString();
 
     const matchesSamePhysicalPhone = (candidate: UserDeviceRecord): boolean => {
-      if (
-        env.androidId &&
-        candidate.android_id &&
-        candidate.android_id.toLowerCase() === env.androidId.toLowerCase()
-      ) {
-        return true;
-      }
-      if (env.model && candidate.device_type === env.deviceType) {
-        return true;
-      }
-      return false;
+      if (candidate.is_blocked) return false;
+      return areSamePhysicalPhoneRecords(env, candidate);
     };
 
     const resolvedNetworkIsp =
@@ -2029,34 +2298,6 @@ export async function syncCurrentUserDeviceSession(params: {
         : env.networkOperator
           ? normalizeTelecomIsp(env.networkOperator)
           : geo.networkIsp;
-
-    // If running on Web/PWA and a newer Android APK session is active on the same phone, cleanly terminate stale Web session (never auto-logout Super Admin)
-    if (!isSuperAdmin && !isNativeCapacitorPlatform() && !isNewSignIn) {
-      const apkRows = previousDevices.filter(
-        (d) => d.browser === 'Android APK' && !d.is_blocked
-      );
-      const supersedingApk = apkRows.find((d) => {
-        const matchesPhone =
-          matchesSamePhysicalPhone(d) ||
-          (apkRows.length === 1 &&
-            env.os.startsWith('Android') &&
-            d.os.startsWith('Android'));
-        if (!matchesPhone) return false;
-        const apkActiveMs = new Date(
-          d.last_active_at || d.first_seen_at
-        ).getTime();
-        return Number.isFinite(apkActiveMs) && apkActiveMs > localLoginMs + 2000;
-      });
-      if (supersedingApk) {
-        return {
-          ...emptyResult,
-          terminated: true,
-          reason: 'force_logout',
-          currentDeviceRecord: existingRow,
-          previousDeviceRecord: supersedingApk,
-        };
-      }
-    }
 
     let syncedCurrentRecord: UserDeviceRecord | null = existingRow;
 
@@ -2255,6 +2496,41 @@ export async function syncCurrentUserDeviceSession(params: {
       };
     }
 
+    const trustedSamePhoneCompanion = previousDevices.find(
+      (d) => !d.is_blocked && d.is_trusted && matchesSamePhysicalPhone(d)
+    );
+
+    if (
+      syncedCurrentRecord &&
+      !syncedCurrentRecord.is_trusted &&
+      !syncedCurrentRecord.is_blocked &&
+      isApprovedAccount &&
+      trustedSamePhoneCompanion
+    ) {
+      try {
+        const { data: autoTrusted, error: autoTrustErr } = await supabase.rpc(
+          'auto_trust_matching_same_phone_device',
+          {
+            p_device_id: deviceId,
+            p_device_brand: env.brand ?? null,
+            p_device_model: env.exactModel ?? env.model ?? null,
+            p_device_type: env.deviceType,
+            p_android_id: env.androidId ?? null,
+          }
+        );
+        if (!autoTrustErr && autoTrusted === true) {
+          syncedCurrentRecord = {
+            ...syncedCurrentRecord,
+            is_trusted: true,
+            is_blocked: false,
+            force_logout_at: null,
+          };
+        }
+      } catch {
+        // Fallback to bidirectional client recognition if RPC migration has not been run yet
+      }
+    }
+
     const isTrustedOnCurrent = Boolean(syncedCurrentRecord?.is_trusted);
     const hasLegacyProfileHardwareHash = Boolean(profileHardwareFingerprint);
     const hasLegacyProfileDeviceHash = Boolean(
@@ -2291,63 +2567,13 @@ export async function syncCurrentUserDeviceSession(params: {
         profileDeviceFingerprint.toLowerCase() !== deviceId.toLowerCase()
     );
 
-    if (isTrustedOnCurrent) {
+    if (isTrustedOnCurrent || trustedSamePhoneCompanion) {
       clearNewDeviceVideoSubmittedLocally(userId, deviceId);
     }
 
-    // Seamless Web-to-APK Handover: when signing into Android APK on the same phone,
-    // cleanly supersede older Chrome/Web PWA sessions & clean up duplicate Web push tokens.
+    // Clean up stale Android Web / PWA push tokens when opening native Android APK
+    // so the phone never gets duplicate notifications, while keeping Web PWA & APK mutually trusted.
     if (isNativeAndroidApk()) {
-      const webRows = previousDevices.filter(
-        (d) => d.browser !== 'Android APK' && !d.is_blocked
-      );
-      const hardwareMatched = webRows.filter((d) => matchesSamePhysicalPhone(d));
-      const fallbackAndroidWeb =
-        hardwareMatched.length > 0
-          ? hardwareMatched
-          : webRows.filter((d) => d.os.startsWith('Android'));
-
-      const supersededWebDevices =
-        hardwareMatched.length > 0
-          ? hardwareMatched
-          : fallbackAndroidWeb.length === 1
-            ? fallbackAndroidWeb
-            : [];
-
-      if (supersededWebDevices.length > 0) {
-        if (isSuperAdmin) {
-          const supersededIds = supersededWebDevices.map((d) => d.id);
-          void supabase
-            .from('user_devices')
-            .update({
-              force_logout_at: nowIso,
-              updated_at: nowIso,
-            })
-            .in('id', supersededIds)
-            .then(() => undefined, () => undefined);
-        }
-
-        try {
-          const handoverChannel = supabase.channel('app-settings-sync');
-          for (const prevWeb of supersededWebDevices) {
-            void handoverChannel
-              .send({
-                type: 'broadcast',
-                event: 'force_device_logout',
-                payload: {
-                  userId,
-                  deviceId: prevWeb.device_id,
-                  reason: 'force_logout',
-                },
-              })
-              .catch(() => undefined);
-          }
-        } catch {
-          // ignore broadcast failure if channel unavailable
-        }
-      }
-
-      // Clean up stale Android Web / PWA push tokens so the phone never gets duplicate notifications
       void supabase
         .from('user_push_tokens')
         .delete()
@@ -2356,16 +2582,21 @@ export async function syncCurrentUserDeviceSession(params: {
         .then(() => undefined, () => undefined);
     }
 
-    const effectivePreviousDevices = isNativeAndroidApk()
-      ? previousDevices.filter((d) => !matchesSamePhysicalPhone(d))
-      : previousDevices;
+    // Bidirectional same-phone recognition (Web <-> APK):
+    // Exclude companion rows representing the exact same physical phone model.
+    const effectivePreviousDevices = previousDevices.filter(
+      (d) => !matchesSamePhysicalPhone(d)
+    );
 
     const isNewUntrustedDevice =
-      !isTrustedOnCurrent && effectivePreviousDevices.length > 0;
+      !isTrustedOnCurrent &&
+      !trustedSamePhoneCompanion &&
+      effectivePreviousDevices.length > 0;
 
     const isSuperAdminNewDevice =
       isSuperAdmin &&
       !isTrustedOnCurrent &&
+      !trustedSamePhoneCompanion &&
       (effectivePreviousDevices.length > 0 ||
         hasDifferentProfileHardware ||
         hasDifferentProfileDevice);
@@ -2387,11 +2618,28 @@ export async function syncCurrentUserDeviceSession(params: {
   }
 }
 
+export function isSamePhoneAsTrustedDevice(
+  device: UserDeviceRecord,
+  allDevices: UserDeviceRecord[]
+): boolean {
+  if (device.is_blocked) return false;
+  if (device.is_trusted) return true;
+  return allDevices.some(
+    (other) =>
+      other.id !== device.id &&
+      other.user_id === device.user_id &&
+      other.is_trusted &&
+      !other.is_blocked &&
+      areSamePhysicalPhoneRecords(device, other)
+  );
+}
+
 export function isDeviceSuspicious(
   device: UserDeviceRecord,
   allDevices: UserDeviceRecord[]
 ): boolean {
   if (device.is_blocked || device.is_trusted) return false;
+  if (isSamePhoneAsTrustedDevice(device, allDevices)) return false;
 
   const userDevices = allDevices.filter((d) => d.user_id === device.user_id);
   const currentLocationKey = [

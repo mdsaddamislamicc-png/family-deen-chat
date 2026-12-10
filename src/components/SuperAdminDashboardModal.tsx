@@ -170,6 +170,7 @@ import {
   getIspBadgeVisual,
   isDeviceLiveOnline,
   isDeviceSuspicious,
+  isSamePhoneAsTrustedDevice,
   resolveDeviceDisplayInfo,
 } from '../lib/deviceTelemetry';
 import {
@@ -286,6 +287,7 @@ interface SuperAdminDashboardModalProps {
     silent?: boolean;
   }) => Promise<FullMediaCleanupSummary>;
   onRetryConnection: () => Promise<void>;
+  onRefreshQueue?: () => Promise<unknown> | void;
   allowMemberPushDiagnostics: boolean;
   appSettingsTableMissing?: boolean;
   onToggleAllowMemberPushDiagnostics: (
@@ -359,6 +361,7 @@ export const SuperAdminDashboardModal: React.FC<
   onInstantPurgeMedia,
   onRunMediaCleanup,
   onRetryConnection,
+  onRefreshQueue,
   allowMemberPushDiagnostics,
   appSettingsTableMissing = false,
   onToggleAllowMemberPushDiagnostics,
@@ -2000,6 +2003,21 @@ export const SuperAdminDashboardModal: React.FC<
     clearBroadcastPendingMedia,
   ]);
 
+  const prevOpenForQueueRef = useRef(false);
+  const prevTabForQueueRef = useRef<AdminTab>(activeTab);
+  useEffect(() => {
+    const justOpened = isOpen && !prevOpenForQueueRef.current;
+    const switchedToQueueTab =
+      isOpen &&
+      prevTabForQueueRef.current !== activeTab &&
+      (activeTab === 'videos' || activeTab === 'pending');
+    prevOpenForQueueRef.current = isOpen;
+    prevTabForQueueRef.current = activeTab;
+    if (justOpened || switchedToQueueTab) {
+      void onRefreshQueue?.();
+    }
+  }, [isOpen, activeTab, onRefreshQueue]);
+
   const reviewedSafeMap = useMemo(
     () => readReviewedSafeLogsMap(),
     [moderationLogs, markingSafeLogId, isOpen]
@@ -2372,7 +2390,10 @@ export const SuperAdminDashboardModal: React.FC<
     if (!isSuperAdminMode) return [];
     const now = Date.now();
     const untrustedDevices = userDevices.filter(
-      (d) => !d.is_blocked && !d.is_trusted
+      (d) =>
+        !d.is_blocked &&
+        !d.is_trusted &&
+        !isSamePhoneAsTrustedDevice(d, userDevices)
     );
 
     const items: Array<{
@@ -7765,10 +7786,13 @@ export const SuperAdminDashboardModal: React.FC<
                     const userDeviceCount = visibleDevices.filter(
                       (d) => d.user_id === device.user_id
                     ).length;
+                    const effectivelyTrustedSamePhone =
+                      isSamePhoneAsTrustedDevice(device, visibleDevices);
                     const isUntrustedMultiDevice =
                       userDeviceCount > 1 &&
                       !device.is_trusted &&
-                      !device.is_blocked;
+                      !device.is_blocked &&
+                      !effectivelyTrustedSamePhone;
 
                     return (
                       <div
@@ -7816,7 +7840,7 @@ export const SuperAdminDashboardModal: React.FC<
                                 <span className="px-1.5 py-0.5 rounded-md text-[10px] font-semibold bg-red-100 text-red-700">
                                   Blocked
                                 </span>
-                              ) : device.is_trusted ? (
+                              ) : device.is_trusted || effectivelyTrustedSamePhone ? (
                                 <span className="px-1.5 py-0.5 rounded-md text-[10px] font-semibold bg-[#DCFCE7] text-[#14532D]">
                                   Trusted
                                 </span>
@@ -10053,14 +10077,25 @@ export const SuperAdminDashboardModal: React.FC<
                 : []),
             ];
 
-            const latestSelectedDeviceVideo = !selectedDevice.is_trusted
-              ? verificationVideos.find(
-                  (v) =>
-                    v.user_id === selectedDevice.user_id &&
-                    !v.request_id &&
-                    new Date(v.expires_at).getTime() > Date.now()
-                ) || null
-              : null;
+            const latestSelectedDeviceVideo =
+              !selectedDevice.is_trusted &&
+              !isSamePhoneAsTrustedDevice(selectedDevice, visibleDevices)
+                ? verificationVideos.find(
+                    (v) =>
+                      v.user_id === selectedDevice.user_id &&
+                      !v.request_id &&
+                      new Date(v.expires_at).getTime() > Date.now() &&
+                      new Date(v.created_at).getTime() >=
+                        new Date(selectedDevice.first_seen_at).getTime() - 120_000
+                  ) ||
+                  verificationVideos.find(
+                    (v) =>
+                      v.user_id === selectedDevice.user_id &&
+                      !v.request_id &&
+                      new Date(v.expires_at).getTime() > Date.now()
+                  ) ||
+                  null
+                : null;
 
             return (
               <div
@@ -10100,7 +10135,11 @@ export const SuperAdminDashboardModal: React.FC<
                           <span className="px-2 py-0.5 rounded-md text-[10px] font-semibold bg-red-100 text-red-700">
                             Blocked
                           </span>
-                        ) : selectedDevice.is_trusted ? (
+                        ) : selectedDevice.is_trusted ||
+                          isSamePhoneAsTrustedDevice(
+                            selectedDevice,
+                            visibleDevices
+                          ) ? (
                           <span className="px-2 py-0.5 rounded-md text-[10px] font-semibold bg-[#DCFCE7] text-[#14532D]">
                             Trusted Device
                           </span>

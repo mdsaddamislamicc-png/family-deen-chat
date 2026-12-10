@@ -50,6 +50,7 @@ import {
   recordDeviceOwnerLocally,
 } from '../lib/deviceTelemetry';
 import {
+  isNativeAndroidApk,
   isNativeEmailHintAvailable,
   isNativePhoneHintAvailable,
   requestNativeEmailHint,
@@ -94,9 +95,12 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
   const simAutoPromptedRef = useRef(false);
   const emailAutoPromptedRef = useRef(false);
 
+  const [isNativeApk] = useState<boolean>(() => isNativeAndroidApk());
   const [mode, setMode] = useState<AuthMode>('login');
   const [signupVerifyMethod, setSignupVerifyMethod] =
-    useState<SignupVerificationMethod>('otp');
+    useState<SignupVerificationMethod>(() =>
+      isNativeAndroidApk() ? 'otp' : 'link'
+    );
   const [signupOtpStep, setSignupOtpStep] = useState(false);
   const [signupOtpCode, setSignupOtpCode] = useState('');
   const [verifyingSignupOtp, setVerifyingSignupOtp] = useState(false);
@@ -306,13 +310,40 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
     setResending(true);
     setErrorMsg(null);
     try {
-      const { error } = await supabase.auth.resend({
-        type: 'signup',
-        email: targetEmail,
-        options: {
-          emailRedirectTo: window.location.origin,
-        },
-      });
+      const trimmedName = fullName.trim();
+      const cleanPhone =
+        formatCombinedPhoneForSave(selectedCountry, phone) || '';
+      const cleanCustomTitle = customTitle.trim() || null;
+
+      let error: { message: string } | null = null;
+      if (targetMethod === 'otp') {
+        const otpRes = await supabase.auth.signInWithOtp({
+          email: targetEmail,
+          options: {
+            shouldCreateUser: true,
+            ...(trimmedName
+              ? {
+                  data: {
+                    full_name: trimmedName,
+                    phone: cleanPhone || null,
+                    family_relation: relation,
+                    custom_title: cleanCustomTitle,
+                  },
+                }
+              : {}),
+          },
+        });
+        error = otpRes.error;
+      } else {
+        const resendRes = await supabase.auth.resend({
+          type: 'signup',
+          email: targetEmail,
+          options: {
+            emailRedirectTo: window.location.origin,
+          },
+        });
+        error = resendRes.error;
+      }
       if (error) {
         const lower = error.message.toLowerCase();
         if (lower.includes('rate limit') || lower.includes('too many')) {
@@ -404,13 +435,13 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
       let verifiedRes = await supabase.auth.verifyOtp({
         email: targetEmail,
         token: cleanOtp,
-        type: 'signup',
+        type: 'email',
       });
       if (verifiedRes.error) {
         const fallbackRes = await supabase.auth.verifyOtp({
           email: targetEmail,
           token: cleanOtp,
-          type: 'email',
+          type: 'signup',
         });
         if (!fallbackRes.error) {
           verifiedRes = fallbackRes;
@@ -443,6 +474,26 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
       }
 
       if (verifiedUser) {
+        if (verifiedSession && (password.length >= 6 || trimmedName)) {
+          await supabase.auth
+            .updateUser({
+              ...(password.length >= 6 ? { password } : {}),
+              ...(trimmedName || cleanPhone || cleanCustomTitle
+                ? {
+                    data: {
+                      ...(trimmedName ? { full_name: trimmedName } : {}),
+                      ...(cleanPhone ? { phone: cleanPhone } : {}),
+                      ...(trimmedName ? { family_relation: relation } : {}),
+                      ...(cleanCustomTitle
+                        ? { custom_title: cleanCustomTitle }
+                        : {}),
+                    },
+                  }
+                : {}),
+            })
+            .catch(() => undefined);
+        }
+
         let uploadedAvatarUrl: string | null = null;
         if (avatarBlob && verifiedSession) {
           try {
@@ -749,6 +800,58 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
           return;
         }
 
+        if (signupVerifyMethod === 'otp') {
+          const { error: otpErr } =
+            await supabase.auth.signInWithOtp({
+              email: trimmedEmail,
+              options: {
+                shouldCreateUser: true,
+                data: {
+                  full_name: trimmedName,
+                  phone: cleanPhone || null,
+                  family_relation: relation,
+                  custom_title: cleanCustomTitle,
+                },
+              },
+            });
+          if (otpErr) {
+            const lower = otpErr.message.toLowerCase();
+            if (lower.includes('rate limit') || lower.includes('too many')) {
+              throw new Error(
+                'Email rate limit reached. Wait 60 seconds and check your Inbox or Spam folder for the latest 6-digit code.'
+              );
+            }
+            throw otpErr;
+          }
+
+          recordDeviceOwnerLocally({
+            deviceId: cloneCheck.deviceId,
+            deviceFingerprint: cloneCheck.deviceId,
+            email: trimmedEmail,
+            phone: cleanPhone || null,
+            userId: null,
+            isApproved: false,
+          });
+
+          if (avatarPreview) {
+            savePendingSignupAvatar(trimmedEmail, avatarPreview);
+          }
+
+          setPendingConfirmEmail(trimmedEmail);
+          setPendingSignupDeviceId(cloneCheck.deviceId);
+          setShowPassword(false);
+          setSignupOtpCode('');
+          setOtpResendCooldown(SIGNUP_OTP_RESEND_COOLDOWN_SEC);
+          setSignupOtpStep(true);
+          setNoticeMsg(
+            `6-digit verification code sent to ${trimmedEmail}. Gmail Inbox (ya Spam folder) check karke neeche code daalein — app se bahar jaane ki zaroorat nahi.`
+          );
+          window.setTimeout(() => {
+            signupOtpInputRef.current?.focus();
+          }, 90);
+          return;
+        }
+
         const { data, error } = await supabase.auth.signUp({
           email: trimmedEmail,
           password,
@@ -880,29 +983,17 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
         setPendingSignupDeviceId(cloneCheck.deviceId);
         setShowPassword(false);
 
-        if (signupVerifyMethod === 'otp') {
-          setSignupOtpCode('');
-          setOtpResendCooldown(SIGNUP_OTP_RESEND_COOLDOWN_SEC);
-          setSignupOtpStep(true);
-          setNoticeMsg(
-            `6-digit verification code sent to ${trimmedEmail}. Gmail Inbox (ya Spam folder) check karke neeche code daalein — browser mein jaane ki zaroorat nahi.`
-          );
-          window.setTimeout(() => {
-            signupOtpInputRef.current?.focus();
-          }, 90);
-        } else {
-          setSignupOtpStep(false);
-          setNoticeMsg(
-            requireAdminApproval
-              ? avatarPreview
-                ? `Confirmation link sent to ${trimmedEmail}. Confirm your email, then sign back in on this same browser/app so your selected profile photo uploads automatically before Super Admin approval.`
-                : `Confirmation link sent to ${trimmedEmail}. Confirm your email first, then sign in to enter the Super Admin approval queue.`
-              : avatarPreview
-                ? `Confirmation link sent to ${trimmedEmail}. Confirm your email, then sign back in on this same browser/app so your selected profile photo uploads automatically and opens your account.`
-                : `Confirmation link sent to ${trimmedEmail}. Confirm your email first, then sign in directly to your family account.`
-          );
-          setMode('login');
-        }
+        setSignupOtpStep(false);
+        setNoticeMsg(
+          requireAdminApproval
+            ? avatarPreview
+              ? `Confirmation link sent to ${trimmedEmail}. Confirm your email, then sign back in on this same browser/app so your selected profile photo uploads automatically before Super Admin approval.`
+              : `Confirmation link sent to ${trimmedEmail}. Confirm your email first, then sign in to enter the Super Admin approval queue.`
+            : avatarPreview
+              ? `Confirmation link sent to ${trimmedEmail}. Confirm your email, then sign back in on this same browser/app so your selected profile photo uploads automatically and opens your account.`
+              : `Confirmation link sent to ${trimmedEmail}. Confirm your email first, then sign in directly to your family account.`
+        );
+        setMode('login');
       }
     } catch (err) {
       const msg =
@@ -1574,7 +1665,8 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                   </div>
                   <div className="min-w-0 flex-1">
                     <p className="text-xs font-semibold text-[#14532D]">
-                      Option A · 6-Digit Email OTP (Recommended)
+                      Option A · 6-Digit Email OTP{' '}
+                      {isNativeApk ? '(Recommended for Android App)' : '(In-App Code)'}
                     </p>
                     <p className="text-[11px] text-[#4A6355] mt-0.5 leading-relaxed">
                       Email par 6-digit code aayega — bina browser khole app ke andar hi verify karein.
@@ -1604,7 +1696,8 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                   </div>
                   <div className="min-w-0 flex-1">
                     <p className="text-xs font-semibold text-[#0F2419]">
-                      Option B · Email Confirmation Link
+                      Option B · Email Confirmation Link{' '}
+                      {!isNativeApk ? '(Recommended for Web)' : ''}
                     </p>
                     <p className="text-[11px] text-[#4A6355] mt-0.5 leading-relaxed">
                       Email mein aaye confirmation link par click karke apna account verify karein.
