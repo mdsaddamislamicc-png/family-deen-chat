@@ -5860,6 +5860,34 @@ public class ScreenSecurityPlugin extends Plugin {
     }
 
     @PluginMethod
+    public void openAppLocationSettings(PluginCall call) {
+        Context ctx = getContext();
+        boolean opened = ctx != null && launchAppLocationSettings(ctx);
+        JSObject res = new JSObject();
+        res.put("opened", opened);
+        call.resolve(res);
+    }
+
+    private static boolean launchAppLocationSettings(Context ctx) {
+        try {
+            Intent detailsIntent = new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS);
+            detailsIntent.setData(Uri.parse("package:" + ctx.getPackageName()));
+            detailsIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            ctx.startActivity(detailsIntent);
+            return true;
+        } catch (Throwable ignored) {
+            try {
+                Intent locIntent = new Intent(Settings.ACTION_LOCATION_SOURCE_SETTINGS);
+                locIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                ctx.startActivity(locIntent);
+                return true;
+            } catch (Throwable innerIgnored) {
+                return false;
+            }
+        }
+    }
+
+    @PluginMethod
     public void setCallAudioRoute(PluginCall call) {
         boolean speaker = Boolean.TRUE.equals(call.getBoolean("speaker", false));
         boolean applied = false;

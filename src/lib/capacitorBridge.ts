@@ -111,6 +111,7 @@ interface ScreenSecurityPluginInterface {
   }>;
   openFullScreenIntentSettings(): Promise<{ opened?: boolean }>;
   openAppNotificationSettings(): Promise<{ opened?: boolean }>;
+  openAppLocationSettings(): Promise<{ opened?: boolean }>;
   authStorageGet(options: { key: string }): Promise<{ value?: string | null }>;
   authStorageSet(options: {
     key: string;
@@ -847,6 +848,18 @@ export async function openNativeAppNotificationSettings(): Promise<boolean> {
   }
 }
 
+export async function openNativeAppLocationSettings(): Promise<boolean> {
+  if (!isNativeAndroidApk() || !isCapacitorPluginAvailable('ScreenSecurity')) {
+    return false;
+  }
+  try {
+    const res = await ScreenSecurity.openAppLocationSettings();
+    return Boolean(res?.opened);
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Native Android Background Playlist Engine (MediaPlayer + MediaSession + TextToSpeech)
  */
@@ -1344,6 +1357,235 @@ export async function getCapacitorCurrentPosition(options?: {
     return null;
   } catch {
     return null;
+  }
+}
+
+export interface CapacitorPrecisePositionResult {
+  latitude: number | null;
+  longitude: number | null;
+  accuracy: number | null;
+  approximateOnly: boolean;
+  permissionDenied: boolean;
+  error: string | null;
+}
+
+export async function getCapacitorPrecisePosition(options?: {
+  targetAccuracyMeters?: number;
+  maxWaitMs?: number;
+  coarseRejectMeters?: number;
+  onProgress?: (fix: {
+    latitude: number;
+    longitude: number;
+    accuracy: number;
+  }) => void;
+}): Promise<CapacitorPrecisePositionResult> {
+  if (!isCapacitorPluginAvailable('Geolocation')) {
+    return {
+      latitude: null,
+      longitude: null,
+      accuracy: null,
+      approximateOnly: false,
+      permissionDenied: false,
+      error: 'Native geolocation plugin is unavailable.',
+    };
+  }
+
+  try {
+    let perm = await CapacitorGeolocation.checkPermissions();
+    if (perm.location !== 'granted') {
+      try {
+        perm = await CapacitorGeolocation.requestPermissions({
+          permissions: ['location'],
+        });
+      } catch {
+        // Keep current permission status if re-request throws
+      }
+    }
+
+    if (perm.location !== 'granted' && perm.coarseLocation !== 'granted') {
+      return {
+        latitude: null,
+        longitude: null,
+        accuracy: null,
+        approximateOnly: false,
+        permissionDenied: true,
+        error:
+          'Location permission was denied. Allow Precise Location in App Settings.',
+      };
+    }
+
+    // Android 12+ Approximate-only mode: warn caller instead of silently returning coarse coordinates
+    if (perm.location !== 'granted' && perm.coarseLocation === 'granted') {
+      let approxCoords: {
+        latitude: number;
+        longitude: number;
+        accuracy: number;
+      } | null = null;
+      try {
+        const pos = await CapacitorGeolocation.getCurrentPosition({
+          enableHighAccuracy: false,
+          timeout: 5000,
+          maximumAge: 0,
+        });
+        if (
+          typeof pos?.coords?.latitude === 'number' &&
+          typeof pos?.coords?.longitude === 'number'
+        ) {
+          approxCoords = {
+            latitude: pos.coords.latitude,
+            longitude: pos.coords.longitude,
+            accuracy: Number.isFinite(pos.coords.accuracy)
+              ? Math.max(1, Math.round(pos.coords.accuracy))
+              : 500,
+          };
+        }
+      } catch {
+        // ignore approximate fetch failure
+      }
+      return {
+        latitude: approxCoords?.latitude ?? null,
+        longitude: approxCoords?.longitude ?? null,
+        accuracy: approxCoords?.accuracy ?? null,
+        approximateOnly: true,
+        permissionDenied: false,
+        error:
+          'Only Approximate location is granted. Enable Precise Location in App Settings for an exact GPS pinpoint.',
+      };
+    }
+
+    const targetAccuracy = options?.targetAccuracyMeters ?? 30;
+    const maxWaitMs = options?.maxWaitMs ?? 9500;
+    const coarseRejectMeters = options?.coarseRejectMeters ?? 150;
+
+    return await new Promise<CapacitorPrecisePositionResult>((resolve) => {
+      let settled = false;
+      let watchId: string | null = null;
+      let bestFix: {
+        latitude: number;
+        longitude: number;
+        accuracy: number;
+      } | null = null;
+      let bestNonCoarseFix: {
+        latitude: number;
+        longitude: number;
+        accuracy: number;
+      } | null = null;
+
+      const finish = (result: CapacitorPrecisePositionResult) => {
+        if (settled) return;
+        settled = true;
+        window.clearTimeout(timer);
+        if (watchId !== null) {
+          const idToClear = watchId;
+          watchId = null;
+          void CapacitorGeolocation.clearWatch({ id: idToClear }).catch(
+            () => undefined
+          );
+        }
+        resolve(result);
+      };
+
+      const timer = window.setTimeout(() => {
+        const chosen = bestNonCoarseFix || bestFix;
+        if (chosen) {
+          finish({
+            latitude: chosen.latitude,
+            longitude: chosen.longitude,
+            accuracy: chosen.accuracy,
+            approximateOnly: false,
+            permissionDenied: false,
+            error: null,
+          });
+        } else {
+          finish({
+            latitude: null,
+            longitude: null,
+            accuracy: null,
+            approximateOnly: false,
+            permissionDenied: false,
+            error:
+              'Could not lock GPS signal yet. Ensure Device Location is ON and retry.',
+          });
+        }
+      }, maxWaitMs);
+
+      void CapacitorGeolocation.watchPosition(
+        {
+          enableHighAccuracy: true,
+          timeout: 12000,
+          maximumAge: 0,
+          minimumUpdateInterval: 500,
+          interval: 1000,
+          enableLocationFallback: true,
+        },
+        (pos, err) => {
+          if (settled) return;
+          if (err && !pos) {
+            return;
+          }
+          if (
+            pos &&
+            typeof pos.coords?.latitude === 'number' &&
+            typeof pos.coords?.longitude === 'number' &&
+            Number.isFinite(pos.coords.latitude) &&
+            Number.isFinite(pos.coords.longitude)
+          ) {
+            const acc = Number.isFinite(pos.coords.accuracy)
+              ? Math.max(1, Math.round(pos.coords.accuracy))
+              : 999;
+            const fix = {
+              latitude: pos.coords.latitude,
+              longitude: pos.coords.longitude,
+              accuracy: acc,
+            };
+            if (!bestFix || acc < bestFix.accuracy) {
+              bestFix = fix;
+            }
+            if (acc <= coarseRejectMeters && (!bestNonCoarseFix || acc < bestNonCoarseFix.accuracy)) {
+              bestNonCoarseFix = fix;
+            }
+            options?.onProgress?.(fix);
+            if (acc <= targetAccuracy) {
+              finish({
+                latitude: fix.latitude,
+                longitude: fix.longitude,
+                accuracy: fix.accuracy,
+                approximateOnly: false,
+                permissionDenied: false,
+                error: null,
+              });
+            }
+          }
+        }
+      )
+        .then((id) => {
+          if (settled) {
+            void CapacitorGeolocation.clearWatch({ id }).catch(() => undefined);
+          } else {
+            watchId = id;
+          }
+        })
+        .catch(() => {
+          finish({
+            latitude: null,
+            longitude: null,
+            accuracy: null,
+            approximateOnly: false,
+            permissionDenied: false,
+            error:
+              'Unable to start GPS tracking. Enable Precise Location in App Settings.',
+          });
+        });
+    });
+  } catch {
+    return {
+      latitude: null,
+      longitude: null,
+      accuracy: null,
+      approximateOnly: false,
+      permissionDenied: false,
+      error: 'Unable to access native GPS location.',
+    };
   }
 }
 

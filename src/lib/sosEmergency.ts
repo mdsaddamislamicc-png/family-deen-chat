@@ -1,6 +1,7 @@
 import {
   buildBackendApiUrl,
   getCapacitorCurrentPosition,
+  getCapacitorPrecisePosition,
   isNativeCapacitorPlatform,
   startNativeEmergencySiren,
   stopNativeEmergencySiren,
@@ -317,6 +318,205 @@ export async function captureCurrentGpsLocation(): Promise<{
       };
     }
   }
+}
+
+export interface PreciseLocationPinResult {
+  location: CapturedGpsLocation | null;
+  accuracyMeters: number | null;
+  isApproximate: boolean;
+  approximateOnly: boolean;
+  permissionDenied: boolean;
+  error: string | null;
+}
+
+export async function capturePreciseLocationPin(options?: {
+  targetAccuracyMeters?: number;
+  maxWaitMs?: number;
+  coarseRejectMeters?: number;
+  onProgress?: (progress: { accuracyMeters: number }) => void;
+}): Promise<PreciseLocationPinResult> {
+  const targetAccuracy = options?.targetAccuracyMeters ?? 30;
+  const maxWaitMs = options?.maxWaitMs ?? 9500;
+  const coarseRejectMeters = options?.coarseRejectMeters ?? 150;
+
+  if (isNativeCapacitorPlatform()) {
+    const nativeRes = await getCapacitorPrecisePosition({
+      targetAccuracyMeters: targetAccuracy,
+      maxWaitMs,
+      coarseRejectMeters,
+      onProgress: (fix) => options?.onProgress?.({ accuracyMeters: fix.accuracy }),
+    });
+    const hasCoords =
+      typeof nativeRes.latitude === 'number' &&
+      typeof nativeRes.longitude === 'number' &&
+      Number.isFinite(nativeRes.latitude) &&
+      Number.isFinite(nativeRes.longitude);
+    const acc = nativeRes.accuracy;
+    return {
+      location: hasCoords
+        ? {
+            latitude: nativeRes.latitude!,
+            longitude: nativeRes.longitude!,
+            accuracyMeters: acc,
+            capturedAt: new Date().toISOString(),
+          }
+        : null,
+      accuracyMeters: acc,
+      isApproximate:
+        nativeRes.approximateOnly || (acc !== null && acc > 80),
+      approximateOnly: nativeRes.approximateOnly,
+      permissionDenied: nativeRes.permissionDenied,
+      error: nativeRes.error,
+    };
+  }
+
+  if (typeof navigator === 'undefined' || !('geolocation' in navigator)) {
+    return {
+      location: null,
+      accuracyMeters: null,
+      isApproximate: false,
+      approximateOnly: false,
+      permissionDenied: false,
+      error: 'GPS geolocation is not supported on this browser.',
+    };
+  }
+
+  return await new Promise<PreciseLocationPinResult>((resolve) => {
+    let settled = false;
+    let watchId: number | null = null;
+    let bestFix: {
+      latitude: number;
+      longitude: number;
+      accuracy: number;
+    } | null = null;
+    let bestNonCoarseFix: {
+      latitude: number;
+      longitude: number;
+      accuracy: number;
+    } | null = null;
+    let lastErrorCode: number | null = null;
+
+    const finish = (result: PreciseLocationPinResult) => {
+      if (settled) return;
+      settled = true;
+      window.clearTimeout(timer);
+      if (watchId !== null) {
+        try {
+          navigator.geolocation.clearWatch(watchId);
+        } catch {
+          // ignore
+        }
+        watchId = null;
+      }
+      resolve(result);
+    };
+
+    const timer = window.setTimeout(() => {
+      const chosen = bestNonCoarseFix || bestFix;
+      if (chosen) {
+        finish({
+          location: {
+            latitude: chosen.latitude,
+            longitude: chosen.longitude,
+            accuracyMeters: chosen.accuracy,
+            capturedAt: new Date().toISOString(),
+          },
+          accuracyMeters: chosen.accuracy,
+          isApproximate: chosen.accuracy > 80,
+          approximateOnly: false,
+          permissionDenied: false,
+          error: null,
+        });
+      } else {
+        finish({
+          location: null,
+          accuracyMeters: null,
+          isApproximate: false,
+          approximateOnly: false,
+          permissionDenied: lastErrorCode === 1,
+          error:
+            lastErrorCode === 1
+              ? 'Location permission was denied. Enable Precise Location in browser settings.'
+              : 'Could not lock exact GPS pinpoint yet. Check browser/device location settings and retry.',
+        });
+      }
+    }, maxWaitMs);
+
+    try {
+      watchId = navigator.geolocation.watchPosition(
+        (pos) => {
+          if (settled) return;
+          if (
+            Number.isFinite(pos.coords.latitude) &&
+            Number.isFinite(pos.coords.longitude)
+          ) {
+            const acc = Number.isFinite(pos.coords.accuracy)
+              ? Math.max(1, Math.round(pos.coords.accuracy))
+              : 999;
+            const fix = {
+              latitude: pos.coords.latitude,
+              longitude: pos.coords.longitude,
+              accuracy: acc,
+            };
+            if (!bestFix || acc < bestFix.accuracy) {
+              bestFix = fix;
+            }
+            if (
+              acc <= coarseRejectMeters &&
+              (!bestNonCoarseFix || acc < bestNonCoarseFix.accuracy)
+            ) {
+              bestNonCoarseFix = fix;
+            }
+            options?.onProgress?.({ accuracyMeters: acc });
+            if (acc <= targetAccuracy) {
+              finish({
+                location: {
+                  latitude: fix.latitude,
+                  longitude: fix.longitude,
+                  accuracyMeters: fix.accuracy,
+                  capturedAt: new Date().toISOString(),
+                },
+                accuracyMeters: fix.accuracy,
+                isApproximate: false,
+                approximateOnly: false,
+                permissionDenied: false,
+                error: null,
+              });
+            }
+          }
+        },
+        (err) => {
+          if (settled) return;
+          lastErrorCode = err.code;
+          if (err.code === 1) {
+            finish({
+              location: null,
+              accuracyMeters: null,
+              isApproximate: false,
+              approximateOnly: false,
+              permissionDenied: true,
+              error:
+                'Location permission was denied. Enable Precise Location in browser settings.',
+            });
+          }
+        },
+        {
+          enableHighAccuracy: true,
+          timeout: 12000,
+          maximumAge: 0,
+        }
+      );
+    } catch {
+      finish({
+        location: null,
+        accuracyMeters: null,
+        isApproximate: false,
+        approximateOnly: false,
+        permissionDenied: false,
+        error: 'Unable to start GPS tracking on this browser.',
+      });
+    }
+  });
 }
 
 const OVERPASS_ENDPOINTS = [

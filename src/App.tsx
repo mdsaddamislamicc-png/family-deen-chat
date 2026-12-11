@@ -25,6 +25,7 @@ import {
   MapPin,
   MessageCircle,
   Navigation,
+  Radio,
   RefreshCw,
   Search,
   Send,
@@ -32,6 +33,7 @@ import {
   ShieldCheck,
   ShieldOff,
   Sparkles,
+  Square,
   UserPlus,
   Users,
   Video,
@@ -133,6 +135,15 @@ import {
   stripExternalUrlsForModeration,
 } from './lib/securityAudit';
 import { parseIslamicCardMarker } from './lib/islamicGreetings';
+import {
+  buildLiveLocationMarker,
+  formatLiveLocationRemaining,
+  isLiveLocationPayloadActive,
+  type LiveLocationPayload,
+  type LiveLocationWatchController,
+  parseLiveLocationMarker,
+  startLiveLocationWatch,
+} from './lib/liveLocation';
 import {
   areSamePhysicalPhoneRecords,
   checkSuperAdminDeviceStatusFast,
@@ -10046,6 +10057,153 @@ export default function App() {
     };
   }, [sessionUserId, myOwnActiveSafeCheckIn?.id, myOwnActiveSafeCheckIn?.status]);
 
+  // WhatsApp-Style In-Chat Live Location Manager (persists across chat switches & tabs while app is open)
+  const [liveLocationSession, setLiveLocationSession] = useState<{
+    messageId: string;
+    peerId: string;
+    peerName: string;
+    payload: LiveLocationPayload;
+  } | null>(null);
+  const liveLocationWatchRef = useRef<LiveLocationWatchController | null>(null);
+  const liveLocationSessionRef = useRef(liveLocationSession);
+  liveLocationSessionRef.current = liveLocationSession;
+  const liveLocationDeletedIdsRef = useRef<Set<string>>(new Set());
+  const [focusChatMessageId, setFocusChatMessageId] = useState<string | null>(
+    null
+  );
+  const clearFocusChatMessageId = useCallback(() => {
+    setFocusChatMessageId(null);
+  }, []);
+
+  const handleStopLiveLocation = useCallback(
+    async (targetMessageId?: string, reason: 'stopped' | 'expired' = 'stopped') => {
+      const active = liveLocationSessionRef.current;
+      const msgIdToStop = targetMessageId || active?.messageId;
+      if (!msgIdToStop) return;
+
+      if (active && active.messageId === msgIdToStop && liveLocationWatchRef.current) {
+        const controller = liveLocationWatchRef.current;
+        liveLocationWatchRef.current = null;
+        await controller.stop(reason);
+        setLiveLocationSession(null);
+        return;
+      }
+
+      // Fallback when user taps Stop on an older message row (e.g. after app reload)
+      const uid = currentUserRef.current?.id;
+      const existingMsg = messagesRef.current.find((m) => m.id === msgIdToStop);
+      if (!uid || !existingMsg || isDeletedMessage(existingMsg)) return;
+      const parsed = parseLiveLocationMarker(existingMsg.content);
+      if (!parsed.isLiveLocation || !parsed.payload) return;
+      const nowIso = new Date().toISOString();
+      const stoppedPayload: LiveLocationPayload = {
+        ...parsed.payload,
+        status: reason,
+        speedMps: 0,
+        stoppedAt: nowIso,
+        updatedAt: nowIso,
+      };
+      const nextContent = buildLiveLocationMarker(stoppedPayload);
+      setMessages((prev) =>
+        prev.map((m) =>
+          m.id === msgIdToStop ? { ...m, content: nextContent } : m
+        )
+      );
+      if (!msgIdToStop.startsWith('temp-')) {
+        await supabase
+          .from('messages')
+          .update({ content: nextContent })
+          .eq('id', msgIdToStop)
+          .eq('sender_id', uid)
+          .then(() => undefined, () => undefined);
+      }
+    },
+    []
+  );
+
+  const handleStartLiveLocationWatch = useCallback(
+    (savedMsg: ChatMessage, initialPayload: LiveLocationPayload) => {
+      const senderUid = currentUserRef.current?.id;
+      if (!senderUid) return;
+
+      // Stop any prior active live location watch cleanly before starting a new one
+      if (liveLocationWatchRef.current) {
+        const prevController = liveLocationWatchRef.current;
+        liveLocationWatchRef.current = null;
+        void prevController.stop('stopped');
+      }
+
+      const peerId =
+        savedMsg.sender_id === senderUid
+          ? savedMsg.receiver_id
+          : savedMsg.sender_id;
+      const peerName =
+        profilesRef.current.find((p) => p.id === peerId)?.full_name ||
+        'Family Member';
+
+      liveLocationDeletedIdsRef.current.delete(savedMsg.id);
+      setLiveLocationSession({
+        messageId: savedMsg.id,
+        peerId,
+        peerName,
+        payload: initialPayload,
+      });
+
+      const controller = startLiveLocationWatch({
+        initialPayload,
+        onLocalUpdate: (nextPayload, markerContent) => {
+          if (liveLocationDeletedIdsRef.current.has(savedMsg.id)) return;
+          setLiveLocationSession((prev) =>
+            prev && prev.messageId === savedMsg.id
+              ? { ...prev, payload: nextPayload }
+              : prev
+          );
+          setMessages((prev) =>
+            prev.map((m) =>
+              m.id === savedMsg.id && !isDeletedMessage(m)
+                ? { ...m, content: markerContent }
+                : m
+            )
+          );
+        },
+        onFlush: async (_nextPayload, markerContent) => {
+          if (liveLocationDeletedIdsRef.current.has(savedMsg.id)) return;
+          const currentRow = messagesRef.current.find(
+            (m) => m.id === savedMsg.id
+          );
+          if (currentRow && isDeletedMessage(currentRow)) return;
+          if (!savedMsg.id.startsWith('temp-')) {
+            await supabase
+              .from('messages')
+              .update({ content: markerContent })
+              .eq('id', savedMsg.id)
+              .eq('sender_id', senderUid);
+          }
+        },
+        onEnded: () => {
+          if (liveLocationWatchRef.current === controller) {
+            liveLocationWatchRef.current = null;
+          }
+          setLiveLocationSession((prev) =>
+            prev && prev.messageId === savedMsg.id ? null : prev
+          );
+        },
+      });
+      liveLocationWatchRef.current = controller;
+    },
+    []
+  );
+
+  useEffect(() => {
+    return () => {
+      if (liveLocationWatchRef.current) {
+        const ctrl = liveLocationWatchRef.current;
+        liveLocationWatchRef.current = null;
+        void ctrl.stop('stopped');
+      }
+    };
+  }, [sessionUserId]);
+
   // Gentle Non-SOS Chimes for Safe Check-In Location Changes, Overdue Journeys & Guardian Safety Questions
   useEffect(() => {
     const verified =
@@ -10678,6 +10836,9 @@ export default function App() {
 
   // Handlers
   const handleSignOut = async () => {
+    if (liveLocationSessionRef.current || liveLocationWatchRef.current) {
+      await handleStopLiveLocation(undefined, 'stopped').catch(() => undefined);
+    }
     const uidToClear = currentUser?.id;
     if (uidToClear) {
       everVerifiedUidsRef.current.delete(uidToClear);
@@ -12954,7 +13115,7 @@ export default function App() {
   const handleSendMessage = async (
     content: string,
     media?: ChatMediaPayload
-  ) => {
+  ): Promise<ChatMessage | void> => {
     if (!currentUser || !activeChatPeerId) return;
 
     if (emergencyKillSwitchRef.current) {
@@ -13660,6 +13821,10 @@ export default function App() {
         const cardPreviewMatch = !gifPreviewMatch.isGif
           ? parseIslamicCardMarker(bodyWithoutQuote)
           : { isCard: false, card: null, caption: bodyWithoutQuote };
+        const liveLocPreviewMatch =
+          !gifPreviewMatch.isGif && !cardPreviewMatch.isCard
+            ? parseLiveLocationMarker(bodyWithoutQuote)
+            : { isLiveLocation: false, payload: null, caption: bodyWithoutQuote };
         const pushPreview = isModeratedPreview
           ? 'Message checked by Family Safety AI'
           : finalMedia
@@ -13674,9 +13839,11 @@ export default function App() {
               ? cardPreviewMatch.card
                 ? `Sent ${cardPreviewMatch.card.title} greeting card`
                 : 'Sent an Islamic greeting card'
-              : gifPreviewMatch.isGif
-                ? 'Sent a GIF'
-                : trimmedContent.slice(0, 120) || 'New family message';
+              : liveLocPreviewMatch.isLiveLocation
+                ? 'Started sharing live location'
+                : gifPreviewMatch.isGif
+                  ? 'Sent a GIF'
+                  : trimmedContent.slice(0, 120) || 'New family message';
         void triggerServerPushNotification({
           receiverId: activeChatPeerId,
           senderId: currentUser.id,
@@ -13688,6 +13855,7 @@ export default function App() {
           messageId: saved.id,
         });
       }
+      return saved;
     }
   };
 
@@ -14131,6 +14299,16 @@ export default function App() {
 
       // Delete for everyone (sender only)
       if (msg.sender_id !== uid) return;
+
+      liveLocationDeletedIdsRef.current.add(msg.id);
+      if (liveLocationSessionRef.current?.messageId === msg.id) {
+        if (liveLocationWatchRef.current) {
+          const ctrl = liveLocationWatchRef.current;
+          liveLocationWatchRef.current = null;
+          void ctrl.stop('stopped');
+        }
+        setLiveLocationSession(null);
+      }
 
       if (shouldDeleteLocalMedia) {
         void deleteMessageDeviceMedia(uid, msg.id, msg.media_url);
@@ -17308,6 +17486,56 @@ export default function App() {
         }
       />
 
+      {/* Slim WhatsApp-Style Top Return Bar for Active In-Chat Live Location */}
+      {currentUser &&
+        isVerifiedUser &&
+        !isRegularMemberBlocked &&
+        !isNewDeviceLocked &&
+        liveLocationSession && (
+          <div
+            role="status"
+            className="bg-[#14532D] text-white border-b border-emerald-400/25 px-3 sm:px-4 py-1.5 flex items-center justify-between gap-2 text-xs shadow-xs"
+          >
+            <button
+              type="button"
+              onClick={() => {
+                setActiveChatPeerId(liveLocationSession.peerId);
+                setFocusChatMessageId(liveLocationSession.messageId);
+                window.setTimeout(() => {
+                  const el = document.getElementById(
+                    `chat-msg-${liveLocationSession.messageId}`
+                  );
+                  el?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+                }, 100);
+              }}
+              className="flex items-center gap-2 min-w-0 flex-1 text-left py-0.5 hover:opacity-95 active:opacity-85 transition-opacity"
+            >
+              <span className="w-2 h-2 rounded-full bg-[#22C55E] animate-pulse shrink-0" />
+              <Radio className="w-3.5 h-3.5 text-emerald-300 shrink-0" />
+              <span className="truncate font-semibold">
+                Sharing Live Location with {liveLocationSession.peerName}
+              </span>
+              <span className="hidden sm:inline text-emerald-200/90 text-[11px] shrink-0">
+                · {formatLiveLocationRemaining(liveLocationSession.payload)}
+              </span>
+              <span className="text-emerald-200 underline underline-offset-2 text-[11px] shrink-0">
+                Tap to open map
+              </span>
+            </button>
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                void handleStopLiveLocation(liveLocationSession.messageId);
+              }}
+              className="min-h-[28px] px-2.5 py-1 rounded-lg bg-red-600 hover:bg-red-700 text-white text-[11px] font-bold inline-flex items-center gap-1 shrink-0 transition-colors"
+            >
+              <Square className="w-2.5 h-2.5 fill-current" />
+              <span>Stop</span>
+            </button>
+          </div>
+        )}
+
       {/* Prompt to set Dual Vault Passwords if not configured yet */}
       {currentUser &&
         canOpenSuperAdminDashboard &&
@@ -18874,6 +19102,12 @@ export default function App() {
                                   ? `🕌 ${cardLast.card.title}`
                                   : '🕌 Islamic Greeting';
                               }
+                              const liveLocLast = parseLiveLocationMarker(bodyLast);
+                              if (liveLocLast.isLiveLocation && liveLocLast.payload) {
+                                return isLiveLocationPayloadActive(liveLocLast.payload)
+                                  ? '📍 Live Location'
+                                  : '📍 Live Location Ended';
+                              }
                               return (
                                 lastMessage.content ||
                                 (lastMessage.media_url
@@ -19216,6 +19450,11 @@ export default function App() {
                 }
                 onSubmitModerationAppeal={handleSubmitModerationAppeal}
                 onCooldownExpired={handleAutoLiftExpiredCooldown}
+                activeLiveLocationMessageId={liveLocationSession?.messageId ?? null}
+                onStartLiveLocationWatch={handleStartLiveLocationWatch}
+                onStopLiveLocation={handleStopLiveLocation}
+                focusMessageId={focusChatMessageId}
+                onClearFocusMessageId={clearFocusChatMessageId}
               />
             ) : (
               <div

@@ -26,6 +26,7 @@ import {
   PhoneMissed,
   Play,
   Plus,
+  Radio,
   Reply,
   Search,
   Send,
@@ -59,6 +60,7 @@ import {
   buildBackendApiUrl,
   isNativeAndroidApk,
   openExternalUrlSafely,
+  openNativeAppLocationSettings,
 } from '../lib/capacitorBridge';
 import {
   CompressedImageResult,
@@ -123,13 +125,22 @@ import {
 } from '../lib/islamicGreetings';
 import { Avatar } from './Avatar';
 import { ComposerMediaDrawer } from './ComposerMediaDrawer';
-import {
-  DeenMediaEditorModal,
-  type EditedMediaSendItem,
-} from './DeenMediaEditorModal';
+import { DeenMediaEditorModal, type EditedMediaSendItem } from './DeenMediaEditorModal';
+import { LiveLocationMapCard } from './LiveLocationMapCard';
 import { MessageStatusTicks } from './MessageStatusTicks';
+import {
+  buildLiveLocationMarker,
+  createInitialLiveLocationPayload,
+  isLiveLocationPayloadActive,
+  type LiveLocationDurationMode,
+  type LiveLocationPayload,
+  parseLiveLocationMarker,
+} from '../lib/liveLocation';
 import { extractCoordinatesFromText } from '../lib/safeCheckIn';
-import { captureCurrentGpsLocation } from '../lib/sosEmergency';
+import {
+  capturePreciseLocationPin,
+  reverseGeocodeSosAddress,
+} from '../lib/sosEmergency';
 import { triggerServerPushNotification } from '../lib/pushNotifications';
 import { detectSuspiciousInjection } from '../lib/securityVault';
 import {
@@ -172,7 +183,7 @@ interface ChatWindowProps {
   onSendMessage: (
     content: string,
     media?: ChatMediaPayload
-  ) => Promise<void>;
+  ) => Promise<ChatMessage | void>;
   onToggleReaction?: (messageId: string, emoji: string) => Promise<void> | void;
   onDeleteMessage?: (
     msg: ChatMessage,
@@ -200,6 +211,14 @@ interface ChatWindowProps {
     appealText: string
   ) => Promise<{ ok: boolean; error?: string; sentAt?: string }>;
   onCooldownExpired?: () => Promise<void> | void;
+  activeLiveLocationMessageId?: string | null;
+  onStartLiveLocationWatch?: (
+    msg: ChatMessage,
+    payload: LiveLocationPayload
+  ) => void;
+  onStopLiveLocation?: (messageId?: string) => Promise<void> | void;
+  focusMessageId?: string | null;
+  onClearFocusMessageId?: () => void;
 }
 
 const MAX_VOICE_NOTE_SECONDS = 120;
@@ -852,6 +871,10 @@ function buildReplyPreviewSnippet(
   const cardParsed = !gifParsed.isGif
     ? parseIslamicCardMarker(cleanRaw)
     : { isCard: false, card: null, caption: cleanRaw };
+  const liveLocParsed =
+    !gifParsed.isGif && !cardParsed.isCard
+      ? parseLiveLocationMarker(cleanRaw)
+      : { isLiveLocation: false, payload: null, caption: cleanRaw };
   const cleanBody = cleanRaw.replace(/\s+/g, ' ').trim();
   if (msg.media_url && !isMediaExpiredOrBroken) {
     if (isPdfDocumentMedia(msg)) {
@@ -874,6 +897,11 @@ function buildReplyPreviewSnippet(
       ? `🕌 ${cardParsed.card.title} · ${cardParsed.caption}`
       : `🕌 ${cardParsed.card.title}`;
     return label.length > 80 ? `${label.slice(0, 77)}...` : label;
+  }
+  if (liveLocParsed.isLiveLocation && liveLocParsed.payload) {
+    return isLiveLocationPayloadActive(liveLocParsed.payload)
+      ? '📍 Live Location'
+      : '📍 Live Location Ended';
   }
   if (gifParsed.isGif) {
     const label = gifParsed.caption ? `🎞️ GIF · ${gifParsed.caption}` : '🎞️ GIF';
@@ -1223,6 +1251,11 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
   onAdminInstantPurgeMedia,
   onSubmitModerationAppeal,
   onCooldownExpired,
+  activeLiveLocationMessageId = null,
+  onStartLiveLocationWatch,
+  onStopLiveLocation,
+  focusMessageId = null,
+  onClearFocusMessageId,
 }) => {
   const activeTheme = getChatTheme(wallpaperId);
   const effectiveWallpaperClass = wallpaperId
@@ -1242,6 +1275,22 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
   } | null>(null);
   const [uploadingPdf, setUploadingPdf] = useState(false);
   const [sharingLocation, setSharingLocation] = useState(false);
+  const [locationLockAccuracyMeters, setLocationLockAccuracyMeters] = useState<
+    number | null
+  >(null);
+  const [liveLocationPickerOpen, setLiveLocationPickerOpen] = useState(false);
+  const [startingLiveLocation, setStartingLiveLocation] = useState(false);
+  const [liveLocationAccuracyMeters, setLiveLocationAccuracyMeters] = useState<
+    number | null
+  >(null);
+  const [pendingApproximateLocation, setPendingApproximateLocation] = useState<{
+    latitude: number | null;
+    longitude: number | null;
+    accuracyMeters: number | null;
+    approximateOnly: boolean;
+    streetLabel: string | null;
+  } | null>(null);
+  const [sendingApproximatePin, setSendingApproximatePin] = useState(false);
   const [mediaError, setMediaError] = useState<string | null>(null);
   const [brokenMediaIds, setBrokenMediaIds] = useState<Record<string, boolean>>(
     {}
@@ -2312,6 +2361,23 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
     () => setForwardMessages([]),
     38
   );
+  useEffect(() => {
+    if (!focusMessageId) return;
+    const timer = window.setTimeout(() => {
+      const targetEl = document.getElementById(`chat-msg-${focusMessageId}`);
+      if (targetEl) {
+        targetEl.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      }
+      onClearFocusMessageId?.();
+    }, 120);
+    return () => window.clearTimeout(timer);
+  }, [focusMessageId, messages.length, peer.id, onClearFocusMessageId]);
+
+  useBackHandler(
+    liveLocationPickerOpen && !startingLiveLocation,
+    () => setLiveLocationPickerOpen(false),
+    36
+  );
   useBackHandler(Boolean(activeLinkUrl), () => setActiveLinkUrl(null), 35);
   useBackHandler(
     showClearChatDialog && !clearingChat,
@@ -2782,6 +2848,10 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
     const cardParsed = !gifParsed.isGif
       ? parseIslamicCardMarker(bodyForMarkers)
       : { isCard: false, card: null, caption: bodyForMarkers };
+    const liveLocParsed =
+      !gifParsed.isGif && !cardParsed.isCard
+        ? parseLiveLocationMarker(bodyForMarkers)
+        : { isLiveLocation: false, payload: null, caption: bodyForMarkers };
     return (
       isPdfDocumentMedia(msg)
         ? parsePdfDocumentMeta(rawBody).caption
@@ -2789,7 +2859,9 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
           ? gifParsed.caption
           : cardParsed.isCard
             ? cardParsed.caption || cardParsed.card?.title || ''
-            : bodyForMarkers
+            : liveLocParsed.isLiveLocation && liveLocParsed.payload
+              ? `https://www.google.com/maps?q=${liveLocParsed.payload.lat.toFixed(6)},${liveLocParsed.payload.lng.toFixed(6)}`
+              : bodyForMarkers
     ).trim();
   };
 
@@ -3371,29 +3443,201 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
     await processSelectedPdfFile(file);
   };
 
+  const sendFormattedLocationPin = async (params: {
+    latitude: number;
+    longitude: number;
+    accuracyMeters: number | null;
+    streetLabel: string | null;
+    isApproximate?: boolean;
+  }) => {
+    const mapsUrl = `https://www.google.com/maps?q=${params.latitude.toFixed(6)},${params.longitude.toFixed(6)}`;
+    const accTag =
+      params.accuracyMeters !== null
+        ? `±${params.accuracyMeters}m${params.isApproximate ? ' Approx' : ' GPS'}`
+        : null;
+    const cleanStreet = params.streetLabel?.trim() || null;
+    const headerLine = cleanStreet
+      ? accTag
+        ? `📍 ${cleanStreet} (${accTag})`
+        : `📍 ${cleanStreet}`
+      : accTag
+        ? `📍 Shared Location Pin (${accTag})`
+        : '📍 Shared Location Pin';
+    await warmOrRefreshSupabaseSession(false);
+    await onSendMessage(`${headerLine}\n${mapsUrl}`);
+  };
+
   const handleShareCurrentLocation = async () => {
-    if (sharingLocation || sending) return;
+    if (sharingLocation || sending || sendingApproximatePin) return;
     setShowAttachMenu(false);
     setShowInputEmojiPicker(false);
     setMediaError(null);
+    setPendingApproximateLocation(null);
+    setLocationLockAccuracyMeters(null);
     setSharingLocation(true);
     try {
-      const gps = await captureCurrentGpsLocation();
+      const gps = await capturePreciseLocationPin({
+        targetAccuracyMeters: 30,
+        maxWaitMs: 9500,
+        coarseRejectMeters: 150,
+        onProgress: ({ accuracyMeters }) => {
+          setLocationLockAccuracyMeters(accuracyMeters);
+        },
+      });
+      const isPoorAccuracy =
+        gps.approximateOnly ||
+        (gps.location !== null &&
+          gps.accuracyMeters !== null &&
+          gps.accuracyMeters > 100);
+
+      if (isPoorAccuracy) {
+        const rev = gps.location
+          ? await reverseGeocodeSosAddress(
+              gps.location.latitude,
+              gps.location.longitude
+            ).catch(() => null)
+          : null;
+        setPendingApproximateLocation({
+          latitude: gps.location?.latitude ?? null,
+          longitude: gps.location?.longitude ?? null,
+          accuracyMeters: gps.accuracyMeters,
+          approximateOnly: gps.approximateOnly,
+          streetLabel: rev?.formattedAddress ?? null,
+        });
+        return;
+      }
+
       if (!gps.location) {
+        if (gps.permissionDenied && isNativeAndroidApk()) {
+          setPendingApproximateLocation({
+            latitude: null,
+            longitude: null,
+            accuracyMeters: null,
+            approximateOnly: true,
+            streetLabel: null,
+          });
+          return;
+        }
         setMediaError(
-          gps.error || 'Could not lock GPS coordinates. Please allow Location access.'
+          gps.error ||
+            'Could not lock GPS coordinates. Please allow Precise Location access.'
         );
         return;
       }
-      const mapsUrl = `https://www.google.com/maps?q=${gps.location.latitude.toFixed(6)},${gps.location.longitude.toFixed(6)}`;
-      await warmOrRefreshSupabaseSession(false);
-      await onSendMessage(`📍 Shared Location Pin\n${mapsUrl}`);
+
+      const rev = await reverseGeocodeSosAddress(
+        gps.location.latitude,
+        gps.location.longitude
+      ).catch(() => null);
+      await sendFormattedLocationPin({
+        latitude: gps.location.latitude,
+        longitude: gps.location.longitude,
+        accuracyMeters: gps.accuracyMeters,
+        streetLabel: rev?.formattedAddress ?? null,
+        isApproximate: false,
+      });
     } catch (err) {
       setMediaError(
         err instanceof Error ? err.message : 'Unable to share current location.'
       );
     } finally {
       setSharingLocation(false);
+      setLocationLockAccuracyMeters(null);
+    }
+  };
+
+  const handleConfirmSendApproximateLocation = async () => {
+    if (
+      !pendingApproximateLocation ||
+      pendingApproximateLocation.latitude === null ||
+      pendingApproximateLocation.longitude === null ||
+      sendingApproximatePin ||
+      sending
+    ) {
+      return;
+    }
+    setSendingApproximatePin(true);
+    try {
+      await sendFormattedLocationPin({
+        latitude: pendingApproximateLocation.latitude,
+        longitude: pendingApproximateLocation.longitude,
+        accuracyMeters: pendingApproximateLocation.accuracyMeters,
+        streetLabel: pendingApproximateLocation.streetLabel,
+        isApproximate: true,
+      });
+      setPendingApproximateLocation(null);
+    } catch (err) {
+      setMediaError(
+        err instanceof Error ? err.message : 'Unable to share current location.'
+      );
+    } finally {
+      setSendingApproximatePin(false);
+    }
+  };
+
+  const handleStartLiveLocationShare = async (
+    durationMode: LiveLocationDurationMode
+  ) => {
+    if (startingLiveLocation || sharingLocation || sending) return;
+    setLiveLocationPickerOpen(false);
+    setShowAttachMenu(false);
+    setShowInputEmojiPicker(false);
+    setMediaError(null);
+    setLiveLocationAccuracyMeters(null);
+    setStartingLiveLocation(true);
+    try {
+      const gps = await capturePreciseLocationPin({
+        targetAccuracyMeters: 35,
+        maxWaitMs: 9500,
+        coarseRejectMeters: 200,
+        onProgress: ({ accuracyMeters }) => {
+          setLiveLocationAccuracyMeters(accuracyMeters);
+        },
+      });
+      if (!gps.location) {
+        if (gps.permissionDenied && isNativeAndroidApk()) {
+          setPendingApproximateLocation({
+            latitude: null,
+            longitude: null,
+            accuracyMeters: null,
+            approximateOnly: true,
+            streetLabel: null,
+          });
+          return;
+        }
+        setMediaError(
+          gps.error ||
+            'Could not lock GPS signal for Live Location. Ensure Location is ON.'
+        );
+        return;
+      }
+
+      const payload = createInitialLiveLocationPayload({
+        lat: gps.location.latitude,
+        lng: gps.location.longitude,
+        accuracyMeters: gps.accuracyMeters,
+        durationMode,
+      });
+      const markerText = buildLiveLocationMarker(payload);
+      await warmOrRefreshSupabaseSession(false);
+      const savedMsg = await onSendMessage(markerText);
+      if (savedMsg) {
+        onStartLiveLocationWatch?.(savedMsg, payload);
+        notifyUser(
+          durationMode === '15m'
+            ? 'Live Location active for 15 minutes.'
+            : durationMode === '1h'
+              ? 'Live Location active for 1 hour.'
+              : 'Live Location active until stopped.'
+        );
+      }
+    } catch (err) {
+      setMediaError(
+        err instanceof Error ? err.message : 'Unable to start Live Location.'
+      );
+    } finally {
+      setStartingLiveLocation(false);
+      setLiveLocationAccuracyMeters(null);
     }
   };
 
@@ -4738,17 +4982,28 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
               !isMsgDeleted && !callHistory && !isPdf && !gifParsed.isGif
                 ? parseIslamicCardMarker(displayBodyText)
                 : { isCard: false, card: null, caption: displayBodyText };
+            const liveLocParsed =
+              !isMsgDeleted &&
+              !callHistory &&
+              !isPdf &&
+              !gifParsed.isGif &&
+              !cardParsed.isCard
+                ? parseLiveLocationMarker(displayBodyText)
+                : { isLiveLocation: false, payload: null, caption: displayBodyText };
             const renderedTextBody = gifParsed.isGif
               ? gifParsed.caption
               : cardParsed.isCard
                 ? cardParsed.caption
-                : displayBodyText;
+                : liveLocParsed.isLiveLocation
+                  ? liveLocParsed.caption
+                  : displayBodyText;
             const sharedLocationPin =
               !isMsgDeleted &&
               !callHistory &&
               !isPdf &&
               !gifParsed.isGif &&
               !cardParsed.isCard &&
+              !liveLocParsed.isLiveLocation &&
               renderedTextBody
                 ? extractCoordinatesFromText(renderedTextBody)
                 : null;
@@ -4761,6 +5016,7 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
                 parsedContent?.quoteAuthor ||
                 cardParsed.isCard ||
                 gifParsed.isGif ||
+                liveLocParsed.isLiveLocation ||
                 sharedLocationPin ||
                 (renderedTextBody && renderedTextBody.trim().length > 0)
             );
@@ -4839,6 +5095,7 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
                   </div>
                 )}
                 <div
+                  id={`chat-msg-${msg.id}`}
                   className={`relative flex flex-col ${
                     isMine ? 'items-end' : 'items-start'
                   } ${
@@ -5727,6 +5984,24 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
                         />
                       )}
 
+                      {liveLocParsed.isLiveLocation && liveLocParsed.payload && (
+                        <LiveLocationMapCard
+                          payload={liveLocParsed.payload}
+                          senderName={
+                            isMine ? currentUser.full_name : peer.full_name
+                          }
+                          isMine={isMine}
+                          isDarkTheme={activeTheme.isDark}
+                          onStopLiveLocation={
+                            isMine &&
+                            isLiveLocationPayloadActive(liveLocParsed.payload) &&
+                            onStopLiveLocation
+                              ? () => onStopLiveLocation(msg.id)
+                              : undefined
+                          }
+                        />
+                      )}
+
                       {gifParsed.isGif && gifParsed.gifUrl && (
                         brokenMediaIds[msg.id] ? (
                           <div
@@ -5848,24 +6123,64 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
                                 <MapPin className="w-4 h-4" />
                               </div>
                               <div className="min-w-0">
-                                <p className="text-xs font-bold truncate">
-                                  {sharedLocationPin.labelHint ||
-                                    (isMine
-                                      ? 'Shared Location Pin'
-                                      : `${peer.full_name}'s Location Pin`)}
-                                </p>
-                                <p
-                                  className={`text-[10px] font-mono tabular-nums truncate ${
-                                    isMine
-                                      ? 'text-white/80'
-                                      : activeTheme.isDark
-                                        ? 'text-[#B7DEC5]'
-                                        : 'text-[#4A6355]'
-                                  }`}
-                                >
-                                  {sharedLocationPin.lat.toFixed(5)},{' '}
-                                  {sharedLocationPin.lng.toFixed(5)}
-                                </p>
+                                {(() => {
+                                  const accMatch = (
+                                    renderedTextBody || ''
+                                  ).match(
+                                    /\((±\d+m(?:\s*(?:GPS|Approx))?)\)/i
+                                  );
+                                  const accLabel = accMatch ? accMatch[1] : null;
+                                  const isApproxBadge = Boolean(
+                                    accLabel && /approx/i.test(accLabel)
+                                  );
+                                  const cleanTitle = (
+                                    sharedLocationPin.labelHint || ''
+                                  )
+                                    .replace(
+                                      /\s*\(±\d+m(?:\s*(?:GPS|Approx))?\)\s*/i,
+                                      ''
+                                    )
+                                    .trim();
+                                  return (
+                                    <>
+                                      <p className="text-xs font-bold truncate">
+                                        {cleanTitle ||
+                                          (isMine
+                                            ? 'Shared Location Pin'
+                                            : `${peer.full_name}'s Location Pin`)}
+                                      </p>
+                                      <div className="flex flex-wrap items-center gap-1.5 mt-0.5">
+                                        <p
+                                          className={`text-[10px] font-mono tabular-nums truncate ${
+                                            isMine
+                                              ? 'text-white/80'
+                                              : activeTheme.isDark
+                                                ? 'text-[#B7DEC5]'
+                                                : 'text-[#4A6355]'
+                                          }`}
+                                        >
+                                          {sharedLocationPin.lat.toFixed(5)},{' '}
+                                          {sharedLocationPin.lng.toFixed(5)}
+                                        </p>
+                                        {accLabel && (
+                                          <span
+                                            className={`inline-flex items-center px-1.5 py-0.5 rounded-md text-[9px] font-bold leading-none ${
+                                              isApproxBadge
+                                                ? isMine
+                                                  ? 'bg-amber-400/25 text-amber-100 border border-amber-200/40'
+                                                  : 'bg-amber-100 text-amber-900 border border-amber-300'
+                                                : isMine
+                                                  ? 'bg-white/20 text-white border border-white/25'
+                                                  : 'bg-emerald-50 text-[#15803D] border border-emerald-200'
+                                            }`}
+                                          >
+                                            {accLabel}
+                                          </span>
+                                        )}
+                                      </div>
+                                    </>
+                                  );
+                                })()}
                               </div>
                             </div>
                             {(() => {
@@ -6183,6 +6498,7 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
         uploadingPdf ||
         uploadingVoice ||
         sharingLocation ||
+        pendingApproximateLocation ||
         mediaError) && (
         <div
           className={`px-3 py-2 ${activeTheme.composerBarClass} border-t shrink-0 space-y-1.5`}
@@ -6245,8 +6561,79 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
           {sharingLocation && (
             <p className="text-xs text-[#14532D] font-medium flex items-center gap-1.5">
               <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
-              Locking GPS &amp; sharing location pin...
+              <span>
+                Locking exact GPS pinpoint...
+                {locationLockAccuracyMeters !== null ? (
+                  <span className="ml-1 font-mono tabular-nums font-bold">
+                    ±{locationLockAccuracyMeters}m
+                  </span>
+                ) : null}
+              </span>
             </p>
+          )}
+          {startingLiveLocation && (
+            <p className="text-xs text-[#14532D] font-medium flex items-center gap-1.5">
+              <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+              <span>
+                Starting Live Location road map...
+                {liveLocationAccuracyMeters !== null ? (
+                  <span className="ml-1 font-mono tabular-nums font-bold">
+                    ±{liveLocationAccuracyMeters}m
+                  </span>
+                ) : null}
+              </span>
+            </p>
+          )}
+          {pendingApproximateLocation && !sharingLocation && (
+            <div className="rounded-xl border border-amber-300 bg-amber-50 px-3 py-2.5 space-y-2">
+              <div className="flex items-start justify-between gap-2">
+                <div className="flex items-start gap-2 min-w-0">
+                  <AlertTriangle className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" />
+                  <p className="text-xs font-medium text-amber-950 leading-snug">
+                    {pendingApproximateLocation.accuracyMeters !== null
+                      ? `Only approximate location (±${pendingApproximateLocation.accuracyMeters}m) is available — enable Precise Location for exact pin, or tap Send Anyway.`
+                      : 'Only approximate location is allowed — enable Precise Location in App Settings for an exact GPS pinpoint.'}
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setPendingApproximateLocation(null)}
+                  aria-label="Dismiss location warning"
+                  className="p-1 text-amber-700 hover:text-amber-900 shrink-0"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                {isNativeAndroidApk() && (
+                  <button
+                    type="button"
+                    onClick={() => void openNativeAppLocationSettings()}
+                    className="min-h-[32px] px-2.5 py-1 rounded-lg bg-[#15803D] hover:bg-[#14532D] text-white text-[11px] font-bold transition-colors"
+                  >
+                    Enable Precise Location
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => void handleShareCurrentLocation()}
+                  className="min-h-[32px] px-2.5 py-1 rounded-lg bg-white border border-amber-300 hover:bg-amber-100 text-amber-950 text-[11px] font-semibold transition-colors"
+                >
+                  Retry GPS
+                </button>
+                {pendingApproximateLocation.latitude !== null &&
+                  pendingApproximateLocation.longitude !== null && (
+                    <button
+                      type="button"
+                      disabled={sendingApproximatePin}
+                      onClick={() => void handleConfirmSendApproximateLocation()}
+                      className="min-h-[32px] px-2.5 py-1 rounded-lg bg-amber-600 hover:bg-amber-700 disabled:opacity-60 text-white text-[11px] font-semibold transition-colors"
+                    >
+                      {sendingApproximatePin ? 'Sending...' : 'Send Anyway'}
+                    </button>
+                  )}
+              </div>
+            </div>
           )}
           {mediaError && (
             <div className="flex items-center justify-between gap-2 text-xs text-red-700 font-medium">
@@ -6440,6 +6827,29 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
                 </span>
                 <span className={`block text-[11px] ${activeTheme.sidebarMutedTextClass} truncate`}>
                   Send GPS pin for Check-Out
+                </span>
+              </span>
+            </button>
+
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => {
+                setShowAttachMenu(false);
+                setShowInputEmojiPicker(false);
+                setLiveLocationPickerOpen(true);
+              }}
+              className={`w-full px-3.5 py-2.5 flex items-center gap-3 text-left ${activeTheme.floatingHoverClass} transition-colors`}
+            >
+              <span className="w-9 h-9 rounded-xl bg-emerald-500/15 text-[#15803D] border border-[#15803D]/25 flex items-center justify-center shrink-0">
+                <Radio className="w-4 h-4" />
+              </span>
+              <span className="min-w-0 flex-1">
+                <span className={`block text-sm font-semibold ${activeTheme.sidebarPrimaryTextClass} truncate`}>
+                  Share Live Location
+                </span>
+                <span className={`block text-[11px] ${activeTheme.sidebarMutedTextClass} truncate`}>
+                  WhatsApp-style live map · 15m, 1h or until stopped
                 </span>
               </span>
             </button>
@@ -7263,6 +7673,104 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
           </div>
         </div>
       )}
+      {/* WhatsApp-Style Live Location Duration Picker Sheet */}
+      {liveLocationPickerOpen && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="live-location-duration-title"
+          onClick={() => {
+            if (!startingLiveLocation) setLiveLocationPickerOpen(false);
+          }}
+          className="fixed inset-0 z-50 bg-black/50 backdrop-blur-[1px] flex items-end sm:items-center justify-center p-0 sm:p-4"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="w-full sm:max-w-sm rounded-t-3xl sm:rounded-3xl bg-white border border-[#E2EBE4] shadow-2xl overflow-hidden"
+          >
+            <div className="sm:hidden w-10 h-1.5 bg-[#D4E2D7] rounded-full mx-auto mt-3" />
+            <div className="px-5 pt-4 pb-3 border-b border-[#E2EBE4] bg-[#FAFBF9] flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2.5 min-w-0">
+                <div className="w-9 h-9 rounded-xl bg-emerald-50 border border-[#15803D]/25 text-[#15803D] flex items-center justify-center shrink-0">
+                  <Radio className="w-5 h-5" />
+                </div>
+                <div className="min-w-0">
+                  <h3
+                    id="live-location-duration-title"
+                    className="text-sm font-semibold text-[#0F2419] truncate"
+                  >
+                    Share Live Location
+                  </h3>
+                  <p className="text-[11px] text-[#4A6355] truncate">
+                    Live moving road pin with {peer.full_name}
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setLiveLocationPickerOpen(false)}
+                aria-label="Close duration picker"
+                className="min-h-[36px] min-w-[36px] rounded-xl text-[#4A6355] hover:bg-[#E2EBE4]/60 flex items-center justify-center shrink-0"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            {activeLiveLocationMessageId && (
+              <div className="mx-4 mt-3 rounded-xl bg-amber-50 border border-amber-200 px-3 py-2 text-[11px] text-amber-900">
+                Starting a new live share will automatically stop your previous active live map.
+              </div>
+            )}
+
+            <div className="p-3.5 space-y-2">
+              <button
+                type="button"
+                onClick={() => void handleStartLiveLocationShare('15m')}
+                className="w-full min-h-[48px] px-4 py-2.5 rounded-2xl border border-[#E2EBE4] hover:bg-[#F2F6F3] active:scale-[0.99] text-left flex items-center justify-between gap-3 transition-all"
+              >
+                <div>
+                  <p className="text-sm font-semibold text-[#0F2419]">15 Minutes</p>
+                  <p className="text-[11px] text-[#4A6355]">Quick trip or nearby errand</p>
+                </div>
+                <Clock className="w-4 h-4 text-[#15803D] shrink-0" />
+              </button>
+
+              <button
+                type="button"
+                onClick={() => void handleStartLiveLocationShare('1h')}
+                className="w-full min-h-[48px] px-4 py-2.5 rounded-2xl border border-[#E2EBE4] hover:bg-[#F2F6F3] active:scale-[0.99] text-left flex items-center justify-between gap-3 transition-all"
+              >
+                <div>
+                  <p className="text-sm font-semibold text-[#0F2419]">1 Hour</p>
+                  <p className="text-[11px] text-[#4A6355]">Standard family journey</p>
+                </div>
+                <Clock className="w-4 h-4 text-[#15803D] shrink-0" />
+              </button>
+
+              <button
+                type="button"
+                onClick={() => void handleStartLiveLocationShare('until_stopped')}
+                className="w-full min-h-[48px] px-4 py-2.5 rounded-2xl border border-[#15803D]/30 bg-emerald-50/50 hover:bg-emerald-50 active:scale-[0.99] text-left flex items-center justify-between gap-3 transition-all"
+              >
+                <div>
+                  <p className="text-sm font-semibold text-[#14532D]">Until Stopped</p>
+                  <p className="text-[11px] text-[#4A6355]">Live until you tap Stop (8h safety cap)</p>
+                </div>
+                <Navigation className="w-4 h-4 text-[#15803D] shrink-0" />
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setLiveLocationPickerOpen(false)}
+                className="w-full min-h-[42px] px-4 py-2 rounded-2xl hover:bg-[#FAFBF9] text-center text-xs font-semibold text-[#4A6355] transition-colors"
+              >
+                Cancel
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* Safe Link Preview & Browser Shield Modal (After 2-Minute Quarantine Passes) */}
       {activeLinkUrl && (
         <div
