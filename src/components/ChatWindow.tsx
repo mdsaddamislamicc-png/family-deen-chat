@@ -134,6 +134,7 @@ import {
   isLiveLocationPayloadActive,
   type LiveLocationDurationMode,
   type LiveLocationPayload,
+  type LiveLocationPeerPin,
   parseLiveLocationMarker,
 } from '../lib/liveLocation';
 import { extractCoordinatesFromText } from '../lib/safeCheckIn';
@@ -217,6 +218,14 @@ interface ChatWindowProps {
     payload: LiveLocationPayload
   ) => void;
   onStopLiveLocation?: (messageId?: string) => Promise<void> | void;
+  activeJoinedLiveLocationMessageId?: string | null;
+  joiningLiveLocationMessageId?: string | null;
+  liveLocationPeerOverlays?: Record<string, LiveLocationPeerPin | null>;
+  onJoinLiveLocation?: (
+    msg: ChatMessage,
+    payload: LiveLocationPayload
+  ) => Promise<void> | void;
+  onStopJoinedLiveLocation?: (messageId?: string) => Promise<void> | void;
   focusMessageId?: string | null;
   onClearFocusMessageId?: () => void;
 }
@@ -1254,6 +1263,11 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
   activeLiveLocationMessageId = null,
   onStartLiveLocationWatch,
   onStopLiveLocation,
+  activeJoinedLiveLocationMessageId = null,
+  joiningLiveLocationMessageId = null,
+  liveLocationPeerOverlays = {},
+  onJoinLiveLocation,
+  onStopJoinedLiveLocation,
   focusMessageId = null,
   onClearFocusMessageId,
 }) => {
@@ -2040,7 +2054,8 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
       if (
         isDeletedMessage(m) ||
         isModerationRemovedContent(m.content) ||
-        !m.content
+        !m.content ||
+        parseLiveLocationMarker(m.content).isLiveLocation
       ) {
         continue;
       }
@@ -2102,7 +2117,8 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
       if (
         isDeletedMessage(m) ||
         isModerationRemovedContent(m.content) ||
-        !m.content
+        !m.content ||
+        parseLiveLocationMarker(m.content).isLiveLocation
       ) {
         continue;
       }
@@ -3617,6 +3633,8 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
         lng: gps.location.longitude,
         accuracyMeters: gps.accuracyMeters,
         durationMode,
+        senderName: currentUser.full_name,
+        senderAvatarUrl: currentUser.avatar_url,
       });
       const markerText = buildLiveLocationMarker(payload);
       await warmOrRefreshSupabaseSession(false);
@@ -4904,14 +4922,21 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
               : '';
 
             const isMine = msg.sender_id === currentUser.id;
+            const isStructuredLiveLocMsg = Boolean(
+              msg.content &&
+                !isDeletedMessage(msg) &&
+                parseLiveLocationMarker(msg.content).isLiveLocation
+            );
             const hasExternalUrlsInBubble = Boolean(
               msg.content &&
+                !isStructuredLiveLocMsg &&
                 extractChatExternalUrls(
                   stripVerifiedGifMarkersForLinkScan(msg.content)
                 ).length > 0
             );
             const hasUnsafeLinkBlocked = Boolean(
               msg.content &&
+                !isStructuredLiveLocMsg &&
                 !isDeletedMessage(msg) &&
                 !isModerationRemovedContent(msg.content) &&
                 !hasExternalUrlsInBubble &&
@@ -5984,23 +6009,131 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
                         />
                       )}
 
-                      {liveLocParsed.isLiveLocation && liveLocParsed.payload && (
-                        <LiveLocationMapCard
-                          payload={liveLocParsed.payload}
-                          senderName={
-                            isMine ? currentUser.full_name : peer.full_name
-                          }
-                          isMine={isMine}
-                          isDarkTheme={activeTheme.isDark}
-                          onStopLiveLocation={
-                            isMine &&
-                            isLiveLocationPayloadActive(liveLocParsed.payload) &&
-                            onStopLiveLocation
-                              ? () => onStopLiveLocation(msg.id)
-                              : undefined
-                          }
-                        />
-                      )}
+                      {liveLocParsed.isLiveLocation && liveLocParsed.payload && (() => {
+                        const livePayload = liveLocParsed.payload!;
+                        const cardIsActive =
+                          isLiveLocationPayloadActive(livePayload);
+                        // Auto-link if the other participant in this chat also has an active live location message
+                        const counterpartActiveMsg = cardIsActive
+                          ? [...messages]
+                              .reverse()
+                              .find((other) => {
+                                if (
+                                  other.id === msg.id ||
+                                  other.sender_id === msg.sender_id ||
+                                  isDeletedMessage(other)
+                                ) {
+                                  return false;
+                                }
+                                const otherParsed = parseLiveLocationMarker(
+                                  other.content
+                                );
+                                return Boolean(
+                                  otherParsed.isLiveLocation &&
+                                    otherParsed.payload &&
+                                    isLiveLocationPayloadActive(
+                                      otherParsed.payload
+                                    )
+                                );
+                              })
+                          : undefined;
+                        const counterpartPayload = counterpartActiveMsg
+                          ? parseLiveLocationMarker(counterpartActiveMsg.content)
+                              .payload
+                          : null;
+                        const counterpartPeerPin: LiveLocationPeerPin | null =
+                          counterpartPayload
+                            ? {
+                                userId: isMine ? peer.id : currentUser.id,
+                                name: isMine
+                                  ? peer.full_name
+                                  : currentUser.full_name,
+                                avatarUrl: isMine
+                                  ? peer.avatar_url
+                                  : currentUser.avatar_url,
+                                lat: counterpartPayload.lat,
+                                lng: counterpartPayload.lng,
+                                acc: counterpartPayload.acc,
+                                speedMps: counterpartPayload.speedMps,
+                                heading: counterpartPayload.heading,
+                                updatedAt: counterpartPayload.updatedAt,
+                                trail: counterpartPayload.trail,
+                              }
+                            : null;
+                        const overlayPin =
+                          liveLocationPeerOverlays[msg.id] ??
+                          counterpartPeerPin ??
+                          null;
+                        const isJoinedOnThisCard =
+                          !isMine &&
+                          cardIsActive &&
+                          (activeJoinedLiveLocationMessageId === msg.id ||
+                            Boolean(
+                              activeLiveLocationMessageId &&
+                                counterpartActiveMsg?.id ===
+                                  activeLiveLocationMessageId
+                            ));
+                        return (
+                          <LiveLocationMapCard
+                            payload={livePayload}
+                            senderName={
+                              isMine ? currentUser.full_name : peer.full_name
+                            }
+                            senderAvatarUrl={
+                              isMine ? currentUser.avatar_url : peer.avatar_url
+                            }
+                            peerName={
+                              isMine ? peer.full_name : currentUser.full_name
+                            }
+                            peerAvatarUrl={
+                              isMine ? peer.avatar_url : currentUser.avatar_url
+                            }
+                            peerOverlay={overlayPin}
+                            isMine={isMine}
+                            isJoinedByMe={isJoinedOnThisCard}
+                            joiningLiveMap={
+                              !isMine && joiningLiveLocationMessageId === msg.id
+                            }
+                            isDarkTheme={activeTheme.isDark}
+                            onStopLiveLocation={
+                              isMine && cardIsActive && onStopLiveLocation
+                                ? () => onStopLiveLocation(msg.id)
+                                : undefined
+                            }
+                            onJoinLiveLocation={
+                              !isMine && cardIsActive && onJoinLiveLocation
+                                ? () => onJoinLiveLocation(msg, livePayload)
+                                : undefined
+                            }
+                            onStopJoinedPin={
+                              !isMine &&
+                              cardIsActive &&
+                              isJoinedOnThisCard &&
+                              onStopJoinedLiveLocation
+                                ? () => {
+                                    if (
+                                      activeJoinedLiveLocationMessageId ===
+                                      msg.id
+                                    ) {
+                                      return onStopJoinedLiveLocation(msg.id);
+                                    }
+                                    if (
+                                      activeLiveLocationMessageId &&
+                                      counterpartActiveMsg?.id ===
+                                        activeLiveLocationMessageId &&
+                                      onStopLiveLocation
+                                    ) {
+                                      return onStopLiveLocation(
+                                        activeLiveLocationMessageId
+                                      );
+                                    }
+                                    return undefined;
+                                  }
+                                : undefined
+                            }
+                          />
+                        );
+                      })()}
 
                       {gifParsed.isGif && gifParsed.gifUrl && (
                         brokenMediaIds[msg.id] ? (

@@ -140,9 +140,13 @@ import {
   formatLiveLocationRemaining,
   isLiveLocationPayloadActive,
   type LiveLocationPayload,
+  type LiveLocationPeerPin,
   type LiveLocationWatchController,
   parseLiveLocationMarker,
+  type PeerJoinLocationWatchController,
+  sanitizeLiveLocationPeerPin,
   startLiveLocationWatch,
+  startPeerJoinLocationWatch,
 } from './lib/liveLocation';
 import {
   areSamePhysicalPhoneRecords,
@@ -298,6 +302,7 @@ import {
   acknowledgeSosAlertInDb,
   buildGoogleMapsPinUrl,
   captureCurrentGpsLocation,
+  capturePreciseLocationPin,
   dispatchOrQueueSosAlert,
   processSosRetryQueue,
   QueuedSosAlertJob,
@@ -4385,6 +4390,24 @@ export default function App() {
                 return next;
               });
             }
+            if (joinedLiveLocationSessionRef.current?.messageId === updated.id) {
+              const updatedLive = parseLiveLocationMarker(updated.content);
+              if (
+                deleted ||
+                modRemoved ||
+                (updatedLive.isLiveLocation &&
+                  updatedLive.payload &&
+                  !isLiveLocationPayloadActive(updatedLive.payload))
+              ) {
+                if (joinedLiveWatchRef.current) {
+                  const joinCtrl = joinedLiveWatchRef.current;
+                  joinedLiveWatchRef.current = null;
+                  void joinCtrl.stop();
+                } else {
+                  setJoinedLiveLocationSession(null);
+                }
+              }
+            }
             setMessages((prev) =>
               prev.map((m) => {
                 if (m.id !== updated.id) return m;
@@ -4410,6 +4433,15 @@ export default function App() {
           const oldRow = payload.old as { id?: string } | null;
           if (oldRow?.id) {
             const removedId = oldRow.id;
+            if (joinedLiveLocationSessionRef.current?.messageId === removedId) {
+              if (joinedLiveWatchRef.current) {
+                const joinCtrl = joinedLiveWatchRef.current;
+                joinedLiveWatchRef.current = null;
+                void joinCtrl.stop();
+              } else {
+                setJoinedLiveLocationSession(null);
+              }
+            }
             setMessages((prev) => prev.filter((m) => m.id !== removedId));
             void deleteMessageDeviceMedia(sessionUserId, removedId);
             setRestoredMessages((prev) =>
@@ -10057,7 +10089,7 @@ export default function App() {
     };
   }, [sessionUserId, myOwnActiveSafeCheckIn?.id, myOwnActiveSafeCheckIn?.status]);
 
-  // WhatsApp-Style In-Chat Live Location Manager (persists across chat switches & tabs while app is open)
+  // WhatsApp-Style In-Chat Dual-Participant Live Location Manager (persists across chat switches & tabs while app is open)
   const [liveLocationSession, setLiveLocationSession] = useState<{
     messageId: string;
     peerId: string;
@@ -10068,12 +10100,51 @@ export default function App() {
   const liveLocationSessionRef = useRef(liveLocationSession);
   liveLocationSessionRef.current = liveLocationSession;
   const liveLocationDeletedIdsRef = useRef<Set<string>>(new Set());
+
+  const [liveLocationPeerOverlays, setLiveLocationPeerOverlays] = useState<
+    Record<string, LiveLocationPeerPin | null>
+  >({});
+  const [joinedLiveLocationSession, setJoinedLiveLocationSession] = useState<{
+    messageId: string;
+    peerId: string;
+    peerName: string;
+    hostPayload: LiveLocationPayload;
+    peerPin: LiveLocationPeerPin;
+  } | null>(null);
+  const joinedLiveLocationSessionRef = useRef(joinedLiveLocationSession);
+  joinedLiveLocationSessionRef.current = joinedLiveLocationSession;
+  const joinedLiveWatchRef = useRef<PeerJoinLocationWatchController | null>(null);
+  const [joiningLiveLocationMessageId, setJoiningLiveLocationMessageId] =
+    useState<string | null>(null);
+  const liveLocChannelsRef = useRef<
+    Map<string, ReturnType<typeof supabase.channel>>
+  >(new Map());
+
   const [focusChatMessageId, setFocusChatMessageId] = useState<string | null>(
     null
   );
   const clearFocusChatMessageId = useCallback(() => {
     setFocusChatMessageId(null);
   }, []);
+
+  const sendLiveLocBroadcast = useCallback(
+    (
+      messageId: string,
+      event: string,
+      payload: Record<string, unknown>
+    ) => {
+      const ch = liveLocChannelsRef.current.get(messageId);
+      if (!ch) return;
+      void ch
+        .send({
+          type: 'broadcast',
+          event,
+          payload,
+        })
+        .catch(() => undefined);
+    },
+    []
+  );
 
   const handleStopLiveLocation = useCallback(
     async (targetMessageId?: string, reason: 'stopped' | 'expired' = 'stopped') => {
@@ -10109,6 +10180,9 @@ export default function App() {
           m.id === msgIdToStop ? { ...m, content: nextContent } : m
         )
       );
+      sendLiveLocBroadcast(msgIdToStop, 'sender_pin_update', {
+        payload: stoppedPayload,
+      });
       if (!msgIdToStop.startsWith('temp-')) {
         await supabase
           .from('messages')
@@ -10118,7 +10192,41 @@ export default function App() {
           .then(() => undefined, () => undefined);
       }
     },
-    []
+    [sendLiveLocBroadcast]
+  );
+
+  const handleStopJoinedLiveLocation = useCallback(
+    async (targetMessageId?: string) => {
+      const activeJoined = joinedLiveLocationSessionRef.current;
+      const msgIdToStop = targetMessageId || activeJoined?.messageId;
+      if (!msgIdToStop) return;
+
+      if (
+        activeJoined &&
+        activeJoined.messageId === msgIdToStop &&
+        joinedLiveWatchRef.current
+      ) {
+        const controller = joinedLiveWatchRef.current;
+        joinedLiveWatchRef.current = null;
+        await controller.stop();
+        return;
+      }
+
+      const uid = currentUserRef.current?.id;
+      if (uid) {
+        sendLiveLocBroadcast(msgIdToStop, 'peer_pin_stop', { userId: uid });
+      }
+      setLiveLocationPeerOverlays((prev) => {
+        if (!(msgIdToStop in prev)) return prev;
+        const next = { ...prev };
+        delete next[msgIdToStop];
+        return next;
+      });
+      setJoinedLiveLocationSession((prev) =>
+        prev && prev.messageId === msgIdToStop ? null : prev
+      );
+    },
+    [sendLiveLocBroadcast]
   );
 
   const handleStartLiveLocationWatch = useCallback(
@@ -10165,6 +10273,9 @@ export default function App() {
                 : m
             )
           );
+          sendLiveLocBroadcast(savedMsg.id, 'sender_pin_update', {
+            payload: nextPayload,
+          });
         },
         onFlush: async (_nextPayload, markerContent) => {
           if (liveLocationDeletedIdsRef.current.has(savedMsg.id)) return;
@@ -10180,7 +10291,10 @@ export default function App() {
               .eq('sender_id', senderUid);
           }
         },
-        onEnded: () => {
+        onEnded: (finalPayload) => {
+          sendLiveLocBroadcast(savedMsg.id, 'sender_pin_update', {
+            payload: finalPayload,
+          });
           if (liveLocationWatchRef.current === controller) {
             liveLocationWatchRef.current = null;
           }
@@ -10191,8 +10305,399 @@ export default function App() {
       });
       liveLocationWatchRef.current = controller;
     },
-    []
+    [sendLiveLocBroadcast]
   );
+
+  const handleJoinLiveLocation = useCallback(
+    async (msg: ChatMessage, hostPayload: LiveLocationPayload) => {
+      const me = currentUserRef.current;
+      if (!me || !isLiveLocationPayloadActive(hostPayload)) return;
+      if (joiningLiveLocationMessageId === msg.id) return;
+
+      setJoiningLiveLocationMessageId(msg.id);
+      try {
+        if (joinedLiveWatchRef.current) {
+          const prevCtrl = joinedLiveWatchRef.current;
+          joinedLiveWatchRef.current = null;
+          await prevCtrl.stop().catch(() => undefined);
+        }
+
+        let initialPinRaw: LiveLocationPeerPin | null = null;
+        const activeOwn = liveLocationSessionRef.current;
+        if (
+          activeOwn &&
+          activeOwn.peerId === msg.sender_id &&
+          isLiveLocationPayloadActive(activeOwn.payload)
+        ) {
+          initialPinRaw = {
+            userId: me.id,
+            name: me.full_name || 'Family Member',
+            avatarUrl: me.avatar_url || null,
+            lat: activeOwn.payload.lat,
+            lng: activeOwn.payload.lng,
+            acc: activeOwn.payload.acc,
+            speedMps: activeOwn.payload.speedMps,
+            heading: activeOwn.payload.heading,
+            updatedAt: new Date().toISOString(),
+            trail: activeOwn.payload.trail,
+          };
+        } else {
+          const gps = await capturePreciseLocationPin({
+            targetAccuracyMeters: 35,
+            maxWaitMs: 9500,
+            coarseRejectMeters: 200,
+          });
+          if (!gps.location) {
+            showToast(
+              gps.error || 'Could not acquire GPS fix to join live map.'
+            );
+            return;
+          }
+          const resolvedAcc =
+            typeof gps.accuracyMeters === 'number'
+              ? gps.accuracyMeters
+              : gps.location.accuracyMeters;
+          initialPinRaw = {
+            userId: me.id,
+            name: me.full_name || 'Family Member',
+            avatarUrl: me.avatar_url || null,
+            lat: gps.location.latitude,
+            lng: gps.location.longitude,
+            acc:
+              typeof resolvedAcc === 'number'
+                ? Math.max(1, Math.round(resolvedAcc))
+                : null,
+            speedMps: 0,
+            heading: null,
+            updatedAt: new Date().toISOString(),
+            trail: [[gps.location.latitude, gps.location.longitude]],
+          };
+        }
+
+        const cleanInitialPin = sanitizeLiveLocationPeerPin(initialPinRaw);
+        if (!cleanInitialPin) {
+          showToast('Invalid GPS coordinates for live map.');
+          return;
+        }
+
+        const hostName =
+          hostPayload.senderName?.trim() ||
+          profilesRef.current.find((p) => p.id === msg.sender_id)?.full_name ||
+          'Family Member';
+
+        setLiveLocationPeerOverlays((prev) => ({
+          ...prev,
+          [msg.id]: cleanInitialPin,
+        }));
+        setJoinedLiveLocationSession({
+          messageId: msg.id,
+          peerId: msg.sender_id,
+          peerName: hostName,
+          hostPayload,
+          peerPin: cleanInitialPin,
+        });
+
+        sendLiveLocBroadcast(msg.id, 'peer_pin_update', {
+          pin: cleanInitialPin,
+        });
+        sendLiveLocBroadcast(msg.id, 'peer_request_sync', {
+          requesterId: me.id,
+        });
+
+        const controller = startPeerJoinLocationWatch({
+          initialPin: cleanInitialPin,
+          expiresAtIso: hostPayload.expiresAt,
+          onUpdate: (nextPin, shouldBroadcast) => {
+            setLiveLocationPeerOverlays((prev) => ({
+              ...prev,
+              [msg.id]: nextPin,
+            }));
+            setJoinedLiveLocationSession((prev) =>
+              prev && prev.messageId === msg.id
+                ? { ...prev, peerPin: nextPin }
+                : prev
+            );
+            if (shouldBroadcast) {
+              sendLiveLocBroadcast(msg.id, 'peer_pin_update', {
+                pin: nextPin,
+              });
+            }
+          },
+          onStop: () => {
+            sendLiveLocBroadcast(msg.id, 'peer_pin_stop', { userId: me.id });
+            setLiveLocationPeerOverlays((prev) => {
+              if (!(msg.id in prev)) return prev;
+              const next = { ...prev };
+              delete next[msg.id];
+              return next;
+            });
+            setJoinedLiveLocationSession((prev) =>
+              prev && prev.messageId === msg.id ? null : prev
+            );
+          },
+        });
+        joinedLiveWatchRef.current = controller;
+      } finally {
+        setJoiningLiveLocationMessageId((prev) =>
+          prev === msg.id ? null : prev
+        );
+      }
+    },
+    [joiningLiveLocationMessageId, sendLiveLocBroadcast, showToast]
+  );
+
+  // Single-owner channel registry for active dual-participant Live Location cards
+  const monitoredLiveMsgIds = useMemo(() => {
+    if (!sessionUserId) return [] as string[];
+    const ids = new Set<string>();
+    if (
+      liveLocationSession?.messageId &&
+      !liveLocationSession.messageId.startsWith('temp-')
+    ) {
+      ids.add(liveLocationSession.messageId);
+    }
+    if (
+      joinedLiveLocationSession?.messageId &&
+      !joinedLiveLocationSession.messageId.startsWith('temp-')
+    ) {
+      ids.add(joinedLiveLocationSession.messageId);
+    }
+    let chatActiveCount = 0;
+    for (
+      let i = activeChatMessages.length - 1;
+      i >= 0 && chatActiveCount < 3;
+      i -= 1
+    ) {
+      const m = activeChatMessages[i];
+      if (!m || m.id.startsWith('temp-') || isDeletedMessage(m)) continue;
+      const parsed = parseLiveLocationMarker(m.content);
+      if (
+        parsed.isLiveLocation &&
+        parsed.payload &&
+        isLiveLocationPayloadActive(parsed.payload)
+      ) {
+        ids.add(m.id);
+        chatActiveCount += 1;
+      }
+    }
+    return Array.from(ids);
+  }, [
+    sessionUserId,
+    liveLocationSession?.messageId,
+    joinedLiveLocationSession?.messageId,
+    activeChatMessages,
+  ]);
+  const monitoredLiveMsgIdsKey = monitoredLiveMsgIds.join('|');
+
+  useEffect(() => {
+    if (!sessionUserId) {
+      for (const ch of liveLocChannelsRef.current.values()) {
+        void supabase.removeChannel(ch);
+      }
+      liveLocChannelsRef.current.clear();
+      return;
+    }
+
+    const desiredIds = new Set(
+      monitoredLiveMsgIdsKey ? monitoredLiveMsgIdsKey.split('|') : []
+    );
+
+    // Tear down channels no longer monitored
+    for (const [id, ch] of liveLocChannelsRef.current.entries()) {
+      if (!desiredIds.has(id)) {
+        liveLocChannelsRef.current.delete(id);
+        void supabase.removeChannel(ch);
+      }
+    }
+
+    // Subscribe to newly monitored live-location channels
+    for (const id of desiredIds) {
+      if (liveLocChannelsRef.current.has(id)) continue;
+      const channel = supabase.channel(`live-loc:${id}`, {
+        config: { broadcast: { self: false } },
+      });
+      channel
+        .on('broadcast', { event: 'peer_pin_update' }, (evt) => {
+          const incomingPin = sanitizeLiveLocationPeerPin(
+            (evt?.payload as { pin?: unknown } | undefined)?.pin
+          );
+          if (!incomingPin) return;
+          setLiveLocationPeerOverlays((prev) => ({
+            ...prev,
+            [id]: incomingPin,
+          }));
+          if (
+            liveLocationSessionRef.current?.messageId === id &&
+            liveLocationWatchRef.current
+          ) {
+            liveLocationWatchRef.current.setPeerPin(incomingPin, false);
+          }
+        })
+        .on('broadcast', { event: 'peer_pin_stop' }, () => {
+          setLiveLocationPeerOverlays((prev) => {
+            if (!(id in prev)) return prev;
+            const next = { ...prev };
+            delete next[id];
+            return next;
+          });
+          if (
+            liveLocationSessionRef.current?.messageId === id &&
+            liveLocationWatchRef.current
+          ) {
+            liveLocationWatchRef.current.setPeerPin(null, true);
+          }
+        })
+        .on('broadcast', { event: 'sender_pin_update' }, (evt) => {
+          const senderPayload = (
+            evt?.payload as { payload?: LiveLocationPayload } | undefined
+          )?.payload;
+          if (
+            !senderPayload ||
+            senderPayload.v !== 1 ||
+            typeof senderPayload.id !== 'string' ||
+            !Number.isFinite(senderPayload.lat) ||
+            !Number.isFinite(senderPayload.lng)
+          ) {
+            return;
+          }
+          const markerContent = buildLiveLocationMarker(senderPayload);
+          setMessages((prev) =>
+            prev.map((m) =>
+              m.id === id && !isDeletedMessage(m)
+                ? { ...m, content: markerContent }
+                : m
+            )
+          );
+          setJoinedLiveLocationSession((prev) =>
+            prev && prev.messageId === id
+              ? { ...prev, hostPayload: senderPayload }
+              : prev
+          );
+          if (
+            joinedLiveLocationSessionRef.current?.messageId === id &&
+            !isLiveLocationPayloadActive(senderPayload)
+          ) {
+            if (joinedLiveWatchRef.current) {
+              const joinCtrl = joinedLiveWatchRef.current;
+              joinedLiveWatchRef.current = null;
+              void joinCtrl.stop();
+            } else {
+              setJoinedLiveLocationSession(null);
+            }
+          }
+        })
+        .on('broadcast', { event: 'peer_request_sync' }, () => {
+          if (liveLocationSessionRef.current?.messageId === id) {
+            const latest =
+              liveLocationWatchRef.current?.getLatestPayload() ||
+              liveLocationSessionRef.current.payload;
+            void channel
+              .send({
+                type: 'broadcast',
+                event: 'sender_pin_update',
+                payload: { payload: latest },
+              })
+              .catch(() => undefined);
+          }
+          if (joinedLiveLocationSessionRef.current?.messageId === id) {
+            const latestPin =
+              joinedLiveWatchRef.current?.getLatestPin() ||
+              joinedLiveLocationSessionRef.current.peerPin;
+            void channel
+              .send({
+                type: 'broadcast',
+                event: 'peer_pin_update',
+                payload: { pin: latestPin },
+              })
+              .catch(() => undefined);
+          }
+        })
+        .subscribe((status) => {
+          if (status === 'SUBSCRIBED') {
+            if (joinedLiveLocationSessionRef.current?.messageId === id) {
+              const latestPin =
+                joinedLiveWatchRef.current?.getLatestPin() ||
+                joinedLiveLocationSessionRef.current.peerPin;
+              void channel
+                .send({
+                  type: 'broadcast',
+                  event: 'peer_pin_update',
+                  payload: { pin: latestPin },
+                })
+                .catch(() => undefined);
+              void channel
+                .send({
+                  type: 'broadcast',
+                  event: 'peer_request_sync',
+                  payload: { requesterId: sessionUserId },
+                })
+                .catch(() => undefined);
+            }
+            if (liveLocationSessionRef.current?.messageId === id) {
+              const latest =
+                liveLocationWatchRef.current?.getLatestPayload() ||
+                liveLocationSessionRef.current.payload;
+              void channel
+                .send({
+                  type: 'broadcast',
+                  event: 'sender_pin_update',
+                  payload: { payload: latest },
+                })
+                .catch(() => undefined);
+            }
+          }
+        });
+      liveLocChannelsRef.current.set(id, channel);
+    }
+  }, [sessionUserId, monitoredLiveMsgIdsKey]);
+
+  // Auto-link own active live location onto incoming peer live location card in the same chat
+  useEffect(() => {
+    const me = currentUserRef.current;
+    if (!me || !liveLocationSession || !isLiveLocationPayloadActive(liveLocationSession.payload)) {
+      return;
+    }
+    const incomingPeerLiveMsg = [...activeChatMessages]
+      .reverse()
+      .find((m) => {
+        if (
+          m.sender_id !== liveLocationSession.peerId ||
+          m.id.startsWith('temp-') ||
+          isDeletedMessage(m)
+        ) {
+          return false;
+        }
+        const parsed = parseLiveLocationMarker(m.content);
+        return Boolean(
+          parsed.isLiveLocation &&
+            parsed.payload &&
+            isLiveLocationPayloadActive(parsed.payload)
+        );
+      });
+    if (!incomingPeerLiveMsg) return;
+
+    const myPin = sanitizeLiveLocationPeerPin({
+      userId: me.id,
+      name: me.full_name || 'Family Member',
+      avatarUrl: me.avatar_url || null,
+      lat: liveLocationSession.payload.lat,
+      lng: liveLocationSession.payload.lng,
+      acc: liveLocationSession.payload.acc,
+      speedMps: liveLocationSession.payload.speedMps,
+      heading: liveLocationSession.payload.heading,
+      updatedAt: liveLocationSession.payload.updatedAt,
+      trail: liveLocationSession.payload.trail,
+    });
+    if (!myPin) return;
+
+    setLiveLocationPeerOverlays((prev) => ({
+      ...prev,
+      [incomingPeerLiveMsg.id]: myPin,
+    }));
+    sendLiveLocBroadcast(incomingPeerLiveMsg.id, 'peer_pin_update', {
+      pin: myPin,
+    });
+  }, [activeChatMessages, liveLocationSession, sendLiveLocBroadcast]);
 
   useEffect(() => {
     return () => {
@@ -10201,6 +10706,15 @@ export default function App() {
         liveLocationWatchRef.current = null;
         void ctrl.stop('stopped');
       }
+      if (joinedLiveWatchRef.current) {
+        const joinCtrl = joinedLiveWatchRef.current;
+        joinedLiveWatchRef.current = null;
+        void joinCtrl.stop();
+      }
+      for (const ch of liveLocChannelsRef.current.values()) {
+        void supabase.removeChannel(ch);
+      }
+      liveLocChannelsRef.current.clear();
     };
   }, [sessionUserId]);
 
@@ -10838,6 +11352,9 @@ export default function App() {
   const handleSignOut = async () => {
     if (liveLocationSessionRef.current || liveLocationWatchRef.current) {
       await handleStopLiveLocation(undefined, 'stopped').catch(() => undefined);
+    }
+    if (joinedLiveLocationSessionRef.current || joinedLiveWatchRef.current) {
+      await handleStopJoinedLiveLocation().catch(() => undefined);
     }
     const uidToClear = currentUser?.id;
     if (uidToClear) {
@@ -13262,12 +13779,16 @@ export default function App() {
       }
     }
 
-    const externalUrlsInMessage = content.trim()
-      ? extractChatExternalUrls(content)
-      : [];
+    const isStructuredLiveLoc = parseLiveLocationMarker(
+      content.trim()
+    ).isLiveLocation;
+    const externalUrlsInMessage =
+      content.trim() && !isStructuredLiveLoc
+        ? extractChatExternalUrls(content)
+        : [];
     const hasExternalUrlsInMessage = externalUrlsInMessage.length > 0;
 
-    if (content.trim()) {
+    if (content.trim() && !isStructuredLiveLoc) {
       const moderationText = hasExternalUrlsInMessage
         ? stripExternalUrlsForModeration(content)
         : content;
@@ -17491,50 +18012,100 @@ export default function App() {
         isVerifiedUser &&
         !isRegularMemberBlocked &&
         !isNewDeviceLocked &&
-        liveLocationSession && (
-          <div
-            role="status"
-            className="bg-[#14532D] text-white border-b border-emerald-400/25 px-3 sm:px-4 py-1.5 flex items-center justify-between gap-2 text-xs shadow-xs"
-          >
-            <button
-              type="button"
-              onClick={() => {
-                setActiveChatPeerId(liveLocationSession.peerId);
-                setFocusChatMessageId(liveLocationSession.messageId);
-                window.setTimeout(() => {
-                  const el = document.getElementById(
-                    `chat-msg-${liveLocationSession.messageId}`
-                  );
-                  el?.scrollIntoView({ behavior: 'smooth', block: 'center' });
-                }, 100);
-              }}
-              className="flex items-center gap-2 min-w-0 flex-1 text-left py-0.5 hover:opacity-95 active:opacity-85 transition-opacity"
+        (liveLocationSession || joinedLiveLocationSession) && (() => {
+          const isHostActive = Boolean(liveLocationSession);
+          const activeBannerPeerId = liveLocationSession
+            ? liveLocationSession.peerId
+            : joinedLiveLocationSession!.peerId;
+          const activeBannerMsgId = liveLocationSession
+            ? liveLocationSession.messageId
+            : joinedLiveLocationSession!.messageId;
+          const activeBannerPeerName = liveLocationSession
+            ? liveLocationSession.peerName
+            : joinedLiveLocationSession!.peerName;
+          const activeBannerPayload = liveLocationSession
+            ? liveLocationSession.payload
+            : joinedLiveLocationSession!.hostPayload;
+          const isDualActive = Boolean(
+            (liveLocationSession &&
+              (liveLocationSession.payload.peer ||
+                liveLocationPeerOverlays[liveLocationSession.messageId])) ||
+              joinedLiveLocationSession
+          );
+
+          return (
+            <div
+              role="status"
+              className={`${
+                isHostActive
+                  ? 'bg-[#14532D] border-emerald-400/25'
+                  : 'bg-[#1E3A8A] border-blue-400/25'
+              } text-white border-b px-3 sm:px-4 py-1.5 flex items-center justify-between gap-2 text-xs shadow-xs`}
             >
-              <span className="w-2 h-2 rounded-full bg-[#22C55E] animate-pulse shrink-0" />
-              <Radio className="w-3.5 h-3.5 text-emerald-300 shrink-0" />
-              <span className="truncate font-semibold">
-                Sharing Live Location with {liveLocationSession.peerName}
-              </span>
-              <span className="hidden sm:inline text-emerald-200/90 text-[11px] shrink-0">
-                · {formatLiveLocationRemaining(liveLocationSession.payload)}
-              </span>
-              <span className="text-emerald-200 underline underline-offset-2 text-[11px] shrink-0">
-                Tap to open map
-              </span>
-            </button>
-            <button
-              type="button"
-              onClick={(e) => {
-                e.stopPropagation();
-                void handleStopLiveLocation(liveLocationSession.messageId);
-              }}
-              className="min-h-[28px] px-2.5 py-1 rounded-lg bg-red-600 hover:bg-red-700 text-white text-[11px] font-bold inline-flex items-center gap-1 shrink-0 transition-colors"
-            >
-              <Square className="w-2.5 h-2.5 fill-current" />
-              <span>Stop</span>
-            </button>
-          </div>
-        )}
+              <button
+                type="button"
+                onClick={() => {
+                  setActiveChatPeerId(activeBannerPeerId);
+                  setFocusChatMessageId(activeBannerMsgId);
+                  window.setTimeout(() => {
+                    const el = document.getElementById(
+                      `chat-msg-${activeBannerMsgId}`
+                    );
+                    el?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+                  }, 100);
+                }}
+                className="flex items-center gap-2 min-w-0 flex-1 text-left py-0.5 hover:opacity-95 active:opacity-85 transition-opacity"
+              >
+                <span
+                  className={`w-2 h-2 rounded-full ${
+                    isHostActive ? 'bg-[#22C55E]' : 'bg-blue-400'
+                  } animate-pulse shrink-0`}
+                />
+                <Radio
+                  className={`w-3.5 h-3.5 ${
+                    isHostActive ? 'text-emerald-300' : 'text-blue-300'
+                  } shrink-0`}
+                />
+                <span className="truncate font-semibold">
+                  {isDualActive
+                    ? `Dual Live Map with ${activeBannerPeerName}`
+                    : `Sharing Live Location with ${activeBannerPeerName}`}
+                </span>
+                <span
+                  className={`hidden sm:inline ${
+                    isHostActive ? 'text-emerald-200/90' : 'text-blue-200/90'
+                  } text-[11px] shrink-0`}
+                >
+                  · {formatLiveLocationRemaining(activeBannerPayload)}
+                </span>
+                <span
+                  className={`${
+                    isHostActive ? 'text-emerald-200' : 'text-blue-200'
+                  } underline underline-offset-2 text-[11px] shrink-0`}
+                >
+                  Tap to open map
+                </span>
+              </button>
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  if (liveLocationSession) {
+                    void handleStopLiveLocation(liveLocationSession.messageId);
+                  } else if (joinedLiveLocationSession) {
+                    void handleStopJoinedLiveLocation(
+                      joinedLiveLocationSession.messageId
+                    );
+                  }
+                }}
+                className="min-h-[28px] px-2.5 py-1 rounded-lg bg-red-600 hover:bg-red-700 text-white text-[11px] font-bold inline-flex items-center gap-1 shrink-0 transition-colors"
+              >
+                <Square className="w-2.5 h-2.5 fill-current" />
+                <span>{isHostActive ? 'Stop' : 'Stop My Pin'}</span>
+              </button>
+            </div>
+          );
+        })()}
 
       {/* Prompt to set Dual Vault Passwords if not configured yet */}
       {currentUser &&
@@ -19453,6 +20024,13 @@ export default function App() {
                 activeLiveLocationMessageId={liveLocationSession?.messageId ?? null}
                 onStartLiveLocationWatch={handleStartLiveLocationWatch}
                 onStopLiveLocation={handleStopLiveLocation}
+                activeJoinedLiveLocationMessageId={
+                  joinedLiveLocationSession?.messageId ?? null
+                }
+                joiningLiveLocationMessageId={joiningLiveLocationMessageId}
+                liveLocationPeerOverlays={liveLocationPeerOverlays}
+                onJoinLiveLocation={handleJoinLiveLocation}
+                onStopJoinedLiveLocation={handleStopJoinedLiveLocation}
                 focusMessageId={focusChatMessageId}
                 onClearFocusMessageId={clearFocusChatMessageId}
               />
