@@ -106,10 +106,12 @@ import { ChatWallpaperId, getChatTheme } from '../lib/chatThemes';
 import { useBackHandler } from '../lib/backNavigation';
 import {
   buildGifMessageMarker,
+  extractChatExternalUrls,
   inspectChatLinkSafety,
   inspectSingleChatUrl,
   LINK_FIREWALL_REMOVED_MESSAGE,
   LINK_QUARANTINE_HOLD_MS,
+  LINK_WARNING_POLICY_TEXT,
   parseGifMessageMarker,
   stripVerifiedGifMarkersForLinkScan,
 } from '../lib/securityAudit';
@@ -1966,6 +1968,22 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
   const isSuperAdminActor = isProtectedSuperAdmin(currentUser);
 
   const [linkNowMs, setLinkNowMs] = useState<number>(() => Date.now());
+  const [linkInspectionByUrl, setLinkInspectionByUrl] = useState<
+    Record<
+      string,
+      {
+        safe: boolean;
+        verdict: 'safe' | 'unsafe';
+        normalizedUrl: string | null;
+        hostname: string | null;
+        categoryLabel: string;
+        siteType: string;
+        reasonLabel: string | null;
+        warningMessage: string | null;
+      }
+    >
+  >({});
+  const requestedLinkInspectionsRef = useRef<Set<string>>(new Set());
 
   const latestQuarantineExpiryMs = useMemo(() => {
     let maxExpiry = 0;
@@ -1979,8 +1997,14 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
       }
       const linkInspectTarget = stripVerifiedGifMarkersForLinkScan(m.content);
       if (!linkInspectTarget) continue;
-      const inspection = inspectChatLinkSafety(linkInspectTarget);
-      if (!inspection.hasLinks || inspection.hasUnsafeLinks) continue;
+      const externalUrls = extractChatExternalUrls(linkInspectTarget);
+      const inspection =
+        externalUrls.length === 0
+          ? inspectChatLinkSafety(linkInspectTarget)
+          : null;
+      if (externalUrls.length === 0 && (!inspection?.hasLinks || inspection.hasUnsafeLinks)) {
+        continue;
+      }
       const createdMs = new Date(m.created_at).getTime();
       if (Number.isFinite(createdMs)) {
         const expiry = createdMs + LINK_QUARANTINE_HOLD_MS;
@@ -2024,6 +2048,131 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
   }, [hasActiveExpiringMedia]);
 
   useEffect(() => {
+    const urlsToInspect: string[] = [];
+    for (const m of messages) {
+      if (
+        isDeletedMessage(m) ||
+        isModerationRemovedContent(m.content) ||
+        !m.content
+      ) {
+        continue;
+      }
+      const extracted = extractChatExternalUrls(
+        stripVerifiedGifMarkersForLinkScan(m.content)
+      );
+      for (const rawUrl of extracted) {
+        const lowerUrl = rawUrl.toLowerCase();
+        if (
+          lowerUrl.includes('.supabase.co/storage/') ||
+          lowerUrl.includes('.supabase.in/storage/') ||
+          lowerUrl.includes('/chat-media/') ||
+          lowerUrl.includes('/verification-videos/')
+        ) {
+          continue;
+        }
+        if (requestedLinkInspectionsRef.current.has(rawUrl)) continue;
+        requestedLinkInspectionsRef.current.add(rawUrl);
+        urlsToInspect.push(rawUrl);
+      }
+    }
+
+    if (urlsToInspect.length === 0) return;
+
+    let cancelled = false;
+    const inspectEndpoint = buildBackendApiUrl('/api/inspect-link');
+
+    void (async () => {
+      let accessToken: string | null = null;
+      if (inspectEndpoint) {
+        try {
+          const { data: sessData } = await supabase.auth.getSession();
+          accessToken = sessData?.session?.access_token ?? null;
+        } catch {
+          accessToken = null;
+        }
+      }
+
+      for (const rawUrl of urlsToInspect) {
+        if (cancelled) return;
+        const localVerdict = inspectSingleChatUrl(rawUrl);
+        let resolvedEntry = {
+          safe: localVerdict.safe,
+          verdict: localVerdict.verdict,
+          normalizedUrl: localVerdict.normalizedUrl,
+          hostname: localVerdict.hostname,
+          categoryLabel: localVerdict.categoryLabel,
+          siteType: localVerdict.siteType,
+          reasonLabel: localVerdict.reasonLabel,
+          warningMessage: localVerdict.safe ? null : LINK_WARNING_POLICY_TEXT,
+        };
+
+        if (inspectEndpoint && accessToken) {
+          try {
+            const resp = await fetch(inspectEndpoint, {
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/json',
+                Authorization: `Bearer ${accessToken}`,
+              },
+              body: JSON.stringify({ url: rawUrl }),
+            });
+            if (resp.ok) {
+              const json = (await resp.json()) as Partial<typeof resolvedEntry> & {
+                skipped?: boolean;
+              };
+              if (!json.skipped && typeof json.safe === 'boolean') {
+                resolvedEntry = {
+                  safe: json.safe && localVerdict.safe,
+                  verdict:
+                    json.safe && localVerdict.safe ? 'safe' : 'unsafe',
+                  normalizedUrl:
+                    json.safe && localVerdict.safe
+                      ? json.normalizedUrl || localVerdict.normalizedUrl
+                      : null,
+                  hostname: json.hostname || localVerdict.hostname,
+                  categoryLabel:
+                    !json.safe && json.categoryLabel
+                      ? json.categoryLabel
+                      : !localVerdict.safe
+                        ? localVerdict.categoryLabel
+                        : json.categoryLabel || localVerdict.categoryLabel,
+                  siteType:
+                    !json.safe && json.siteType
+                      ? json.siteType
+                      : !localVerdict.safe
+                        ? localVerdict.siteType
+                        : json.siteType || localVerdict.siteType,
+                  reasonLabel:
+                    !json.safe && json.reasonLabel
+                      ? json.reasonLabel
+                      : localVerdict.reasonLabel,
+                  warningMessage:
+                    json.safe && localVerdict.safe
+                      ? null
+                      : json.warningMessage || LINK_WARNING_POLICY_TEXT,
+                };
+              }
+            }
+          } catch {
+            // Offline or unreachable server — deterministic local verdict stays authoritative
+          }
+        }
+
+        if (!cancelled) {
+          setLinkInspectionByUrl((prev) => ({
+            ...prev,
+            [rawUrl]: resolvedEntry,
+          }));
+        }
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [messages]);
+
+  useEffect(() => {
     if (!onAutoPurgeUnsafeLink) return;
     for (const m of messages) {
       if (
@@ -2031,6 +2180,12 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
         isModerationRemovedContent(m.content) ||
         !m.content ||
         m.id.startsWith('temp-')
+      ) {
+        continue;
+      }
+      if (
+        extractChatExternalUrls(stripVerifiedGifMarkersForLinkScan(m.content))
+          .length > 0
       ) {
         continue;
       }
@@ -2741,6 +2896,13 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
 
     const regex = new RegExp(CHAT_URL_PATTERN.source, 'gi');
     const nodes: React.ReactNode[] = [];
+    const unsafeWarnings: Array<{
+      token: string;
+      hostname: string;
+      categoryLabel: string;
+      warningMessage: string;
+    }> = [];
+    const seenUnsafeTokens = new Set<string>();
     let lastIndex = 0;
     let match: RegExpExecArray | null;
     let tokenIdx = 0;
@@ -2754,24 +2916,28 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
 
       const rawMatched = match[0];
       const { urlToken, trailing } = splitTrailingUrlPunctuation(rawMatched);
-      const urlVerdict = inspectSingleChatUrl(urlToken);
+      const localVerdict = inspectSingleChatUrl(urlToken);
+      const serverVerdict = linkInspectionByUrl[urlToken];
+      const isUnsafe = Boolean(
+        !localVerdict.safe || (serverVerdict && !serverVerdict.safe)
+      );
       const safeUrl =
-        urlVerdict.safe && urlVerdict.normalizedUrl
-          ? urlVerdict.normalizedUrl
+        !isUnsafe && (serverVerdict?.normalizedUrl || localVerdict.normalizedUrl)
+          ? serverVerdict?.normalizedUrl || localVerdict.normalizedUrl
           : null;
 
-      if (safeUrl && isInQuarantineHold) {
+      if (isInQuarantineHold) {
         renderedQuarantineHoldNotice = true;
         nodes.push(
           <span
             key={`quarantine-link-${startIndex}-${tokenIdx++}`}
             aria-disabled="true"
-            className={`inline-block rounded-lg px-2 py-0.5 text-xs font-mono break-all pointer-events-none select-none opacity-75 border ${
+            className={`inline-block rounded-lg px-2 py-0.5 text-xs font-mono break-all pointer-events-none select-none cursor-not-allowed border ${
               isMine
-                ? 'bg-white/10 border-white/20 text-white/75'
+                ? 'bg-white/10 border-white/20 text-white/65'
                 : activeTheme.isDark
-                  ? 'bg-white/10 border-white/15 text-[#9EB5AC]'
-                  : 'bg-[#E5ECE7] border-[#CBD8CF] text-[#5B6E62]'
+                  ? 'bg-slate-800/75 border-slate-600/60 text-slate-400'
+                  : 'bg-slate-200/80 border-slate-300 text-slate-500'
             }`}
           >
             {urlToken}
@@ -2779,6 +2945,44 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
         );
         if (trailing) {
           nodes.push(trailing);
+        }
+      } else if (isUnsafe) {
+        const displayHost =
+          serverVerdict?.hostname || localVerdict.hostname || urlToken;
+        const categoryLabel =
+          (serverVerdict && !serverVerdict.safe && serverVerdict.categoryLabel) ||
+          localVerdict.categoryLabel ||
+          'Prohibited / Unsafe Website';
+        const warningMessage =
+          (serverVerdict && !serverVerdict.safe && serverVerdict.warningMessage) ||
+          LINK_WARNING_POLICY_TEXT;
+
+        nodes.push(
+          <span
+            key={`blocked-link-${startIndex}-${tokenIdx++}`}
+            aria-disabled="true"
+            className={`inline-block rounded-md px-1.5 py-0.5 text-xs font-mono break-all line-through pointer-events-none select-none cursor-not-allowed border ${
+              isMine
+                ? 'bg-red-950/45 border-red-300/40 text-red-100/90'
+                : activeTheme.isDark
+                  ? 'bg-red-950/60 border-red-500/40 text-red-300'
+                  : 'bg-red-100 border-red-300 text-red-800'
+            }`}
+          >
+            {urlToken}
+          </span>
+        );
+        if (trailing) {
+          nodes.push(trailing);
+        }
+        if (!seenUnsafeTokens.has(urlToken)) {
+          seenUnsafeTokens.add(urlToken);
+          unsafeWarnings.push({
+            token: urlToken,
+            hostname: displayHost,
+            categoryLabel,
+            warningMessage,
+          });
         }
       } else if (safeUrl) {
         nodes.push(
@@ -2798,10 +3002,12 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
               setShowSafetyMenu(false);
               setActiveLinkUrl(safeUrl);
             }}
-            className={`inline text-left underline underline-offset-2 break-all cursor-pointer font-medium transition-opacity active:opacity-75 ${
+            className={`inline text-left underline underline-offset-2 break-all cursor-pointer font-semibold transition-opacity active:opacity-75 ${
               isMine
                 ? activeTheme.outgoingLinkClass
-                : activeTheme.incomingLinkClass
+                : activeTheme.isDark
+                  ? activeTheme.incomingLinkClass
+                  : 'text-[#0F2419] decoration-[#15803D] hover:text-[#15803D]'
             }`}
           >
             {urlToken}
@@ -2810,15 +3016,6 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
         if (trailing) {
           nodes.push(trailing);
         }
-      } else if (!urlVerdict.safe) {
-        nodes.push(
-          <span
-            key={`blocked-link-${startIndex}-${tokenIdx++}`}
-            className="inline-block rounded-md px-1.5 py-0.5 text-[11px] font-medium bg-red-500/15 text-red-700 pointer-events-none select-none"
-          >
-            [Unsafe Link Blocked]
-          </span>
-        );
       } else {
         nodes.push(rawMatched);
       }
@@ -2839,16 +3036,46 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
               ? 'bg-white/10 border-white/20 text-white/85'
               : activeTheme.isDark
                 ? 'bg-white/10 border-white/15 text-[#CBD5E1]'
-                : 'bg-[#F2F6F3] border-[#D4E2D7] text-[#4A6355]'
+                : 'bg-slate-100 border-slate-300 text-slate-600'
           }`}
         >
           <Clock className="w-3 h-3 shrink-0" />
           <span>
-            Security Scan Hold · {remainingMm}:{remainingSs} remaining —
-            unclickable while inspecting domain &amp; IP-grabber risk
+            Security Scan Hold {remainingMm}:{remainingSs} — inspecting link safety...
           </span>
         </span>
       );
+    }
+
+    if (unsafeWarnings.length > 0) {
+      unsafeWarnings.forEach((warn, warnIdx) => {
+        nodes.push(
+          <span
+            key={`red-warning-card-${warnIdx}-${warn.hostname}`}
+            role="alert"
+            className="mt-2 block rounded-xl border border-red-300 bg-red-50 px-3 py-2.5 text-left text-red-950 shadow-xs pointer-events-none select-none"
+          >
+            <span className="flex items-start gap-2">
+              <span className="w-7 h-7 rounded-lg bg-red-600 text-white flex items-center justify-center shrink-0 mt-0.5">
+                <ShieldOff className="w-4 h-4" />
+              </span>
+              <span className="min-w-0 flex-1 space-y-1 block">
+                <span className="flex flex-wrap items-center gap-1.5">
+                  <span className="text-[10px] font-bold uppercase tracking-wider px-1.5 py-0.5 rounded bg-red-600 text-white">
+                    {warn.categoryLabel}
+                  </span>
+                  <span className="text-[11px] font-mono font-semibold text-red-800 truncate">
+                    {warn.hostname}
+                  </span>
+                </span>
+                <span className="block text-xs font-semibold leading-snug text-red-900">
+                  {warn.warningMessage}
+                </span>
+              </span>
+            </span>
+          </span>
+        );
+      });
     }
 
     return nodes.length > 0 ? nodes : text;
@@ -3799,8 +4026,10 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
         notifyUser('Unsafe script/code pattern blocked in caption.');
         return;
       }
+      const hasForwardExternalUrls =
+        extractChatExternalUrls(trimmedCaption).length > 0;
       const linkSafety = inspectChatLinkSafety(trimmedCaption);
-      if (linkSafety.hasUnsafeLinks) {
+      if (linkSafety.hasUnsafeLinks && !hasForwardExternalUrls) {
         notifyUser('Unsafe or unverified link blocked by Family Safety AI.');
         return;
       }
@@ -4431,10 +4660,17 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
               : '';
 
             const isMine = msg.sender_id === currentUser.id;
+            const hasExternalUrlsInBubble = Boolean(
+              msg.content &&
+                extractChatExternalUrls(
+                  stripVerifiedGifMarkersForLinkScan(msg.content)
+                ).length > 0
+            );
             const hasUnsafeLinkBlocked = Boolean(
               msg.content &&
                 !isDeletedMessage(msg) &&
                 !isModerationRemovedContent(msg.content) &&
+                !hasExternalUrlsInBubble &&
                 inspectChatLinkSafety(msg.content).hasUnsafeLinks
             );
             const isMsgModerationRemoved =

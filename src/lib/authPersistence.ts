@@ -1,11 +1,20 @@
 import { Capacitor } from '@capacitor/core';
 import { Preferences } from '@capacitor/preferences';
 
+export interface NativeAuthTokenSnapshot {
+  userId?: string | null;
+  accessToken: string | null;
+  refreshToken: string | null;
+  expiresAtMs?: number;
+  updatedAtMs?: number;
+}
+
 export interface NativeAuthStorageBridge {
   getItem(key: string): Promise<string | null>;
   setItem(key: string, value: string): Promise<void>;
   removeItem(key: string): Promise<void>;
   clear(): Promise<void>;
+  getLatestTokens?: () => Promise<NativeAuthTokenSnapshot | null>;
 }
 
 export interface PersistedSessionTokens {
@@ -55,6 +64,8 @@ export interface RestorableSupabaseAuth {
 }
 
 export const PERMANENT_SESSION_BACKUP_KEY = 'fdc_permanent_session_backup_v1';
+const DURABLE_LAST_UID_KEY = 'fdc_last_uid';
+const DURABLE_PROFILE_PREFIX = 'cached_profile_';
 const MAX_KEY_LENGTH = 256;
 const IDB_NAME = 'fdc_auth_persistence_v1';
 const IDB_STORE = 'auth_kv';
@@ -465,24 +476,94 @@ function parseBackupPayload(raw: string | null): PersistedSessionTokens | null {
   return null;
 }
 
+function decodeJwtExpSec(jwt: string | null | undefined): number | null {
+  if (!jwt || typeof jwt !== 'string') return null;
+  const parts = jwt.split('.');
+  if (parts.length < 2) return null;
+  try {
+    const base64Url = parts[1].replace(/-/g, '+').replace(/_/g, '/');
+    const padLen = (4 - (base64Url.length % 4)) % 4;
+    const padded = base64Url + '='.repeat(padLen);
+    const decoded =
+      typeof atob === 'function'
+        ? atob(padded)
+        : Buffer.from(padded, 'base64').toString('utf8');
+    const payload = JSON.parse(decoded) as { exp?: unknown } | null;
+    return typeof payload?.exp === 'number' && Number.isFinite(payload.exp)
+      ? payload.exp
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+function patchRawSessionJsonTokens(
+  prevRawJson: string | undefined,
+  accessToken: string,
+  refreshToken: string,
+  expiresAtSec?: number
+): string | undefined {
+  if (!prevRawJson || prevRawJson.length < 20) return undefined;
+  try {
+    const parsed = JSON.parse(prevRawJson) as Record<string, unknown> | null;
+    if (!parsed || typeof parsed !== 'object') return undefined;
+    const resolvedExp =
+      typeof expiresAtSec === 'number' && Number.isFinite(expiresAtSec)
+        ? expiresAtSec
+        : decodeJwtExpSec(accessToken) ?? undefined;
+
+    if (typeof parsed.access_token === 'string' || 'access_token' in parsed) {
+      parsed.access_token = accessToken;
+    }
+    if (typeof parsed.refresh_token === 'string' || 'refresh_token' in parsed) {
+      parsed.refresh_token = refreshToken;
+    }
+    if (resolvedExp !== undefined && 'expires_at' in parsed) {
+      parsed.expires_at = resolvedExp;
+    }
+    const nested = parsed.currentSession as Record<string, unknown> | undefined;
+    if (nested && typeof nested === 'object') {
+      nested.access_token = accessToken;
+      nested.refresh_token = refreshToken;
+      if (resolvedExp !== undefined) {
+        nested.expires_at = resolvedExp;
+      }
+    }
+    return JSON.stringify(parsed);
+  } catch {
+    return undefined;
+  }
+}
+
 export function persistPermanentSessionBackup(
-  tokens: { access_token: string; refresh_token: string },
+  tokens: {
+    access_token: string;
+    refresh_token: string;
+    expires_at?: number;
+  },
   storageKey?: string,
   rawSessionJson?: string
-): void {
+): Promise<void> {
   const access = (tokens.access_token || '').trim();
   const refresh = (tokens.refresh_token || '').trim();
-  if (!access || !refresh) return;
+  if (!access || !refresh) return Promise.resolve();
   if (rawSessionJson && isUnconfirmedSignupSessionRaw(rawSessionJson)) {
-    return;
+    return Promise.resolve();
   }
 
-  // Preserve previously recorded storageKey/rawSessionJson when called from onAuthStateChange
+  // Always patch tokens inside preserved rawSessionJson so stale refresh_tokens never linger
   const prev =
     parseBackupPayload(memoryStore.get(PERMANENT_SESSION_BACKUP_KEY) ?? null) ||
     parseBackupPayload(safeLocalGet(PERMANENT_SESSION_BACKUP_KEY));
   const resolvedStorageKey = storageKey || prev?.storageKey;
-  const resolvedRawJson = rawSessionJson || prev?.rawSessionJson;
+  const resolvedRawJson =
+    rawSessionJson ||
+    patchRawSessionJsonTokens(
+      prev?.rawSessionJson,
+      access,
+      refresh,
+      tokens.expires_at
+    );
 
   const serialized = JSON.stringify({
     access_token: access,
@@ -494,7 +575,7 @@ export function persistPermanentSessionBackup(
 
   memoryStore.set(PERMANENT_SESSION_BACKUP_KEY, serialized);
   safeLocalSet(PERMANENT_SESSION_BACKUP_KEY, serialized);
-  void mirrorWriteToDurableLayers(PERMANENT_SESSION_BACKUP_KEY, serialized);
+  return mirrorWriteToDurableLayers(PERMANENT_SESSION_BACKUP_KEY, serialized);
 }
 
 export async function readPermanentSessionBackup(): Promise<PersistedSessionTokens | null> {
@@ -556,8 +637,143 @@ export async function readPermanentSessionBackup(): Promise<PersistedSessionToke
   return null;
 }
 
+async function readKeyAcrossDurableLayers(
+  key: string
+): Promise<string | null> {
+  if (!isValidKey(key)) return null;
+  const localVal = safeLocalGet(key);
+  if (localVal !== null) {
+    memoryStore.set(key, localVal);
+    return localVal;
+  }
+  const memVal = memoryStore.get(key);
+  if (memVal !== undefined) {
+    safeLocalSet(key, memVal);
+    return memVal;
+  }
+  const idbVal = await idbGet(key);
+  if (idbVal !== null) {
+    memoryStore.set(key, idbVal);
+    safeLocalSet(key, idbVal);
+    void prefSet(key, idbVal);
+    return idbVal;
+  }
+  const prefVal = await prefGet(key);
+  if (prefVal !== null) {
+    memoryStore.set(key, prefVal);
+    safeLocalSet(key, prefVal);
+    void idbSet(key, prefVal);
+    return prefVal;
+  }
+  if (nativeBridge) {
+    try {
+      const nativeVal = await nativeBridge.getItem(key);
+      if (nativeVal !== null) {
+        memoryStore.set(key, nativeVal);
+        safeLocalSet(key, nativeVal);
+        void idbSet(key, nativeVal);
+        void prefSet(key, nativeVal);
+        return nativeVal;
+      }
+    } catch {
+      // ignore native bridge error
+    }
+  }
+  return null;
+}
+
+export async function persistDurableBootstrapProfile(
+  uid: string,
+  profileJson: string
+): Promise<void> {
+  const cleanUid = (uid || '').trim();
+  if (!cleanUid || !profileJson) return;
+  const profileKey = `${DURABLE_PROFILE_PREFIX}${cleanUid}`;
+  memoryStore.set(DURABLE_LAST_UID_KEY, cleanUid);
+  memoryStore.set(profileKey, profileJson);
+  safeLocalSet(DURABLE_LAST_UID_KEY, cleanUid);
+  safeLocalSet(profileKey, profileJson);
+  await Promise.allSettled([
+    mirrorWriteToDurableLayers(DURABLE_LAST_UID_KEY, cleanUid),
+    mirrorWriteToDurableLayers(profileKey, profileJson),
+  ]);
+}
+
+export async function readDurableBootstrapProfile(
+  expectedUid?: string | null
+): Promise<{ uid: string; profileJson: string } | null> {
+  try {
+    const uid =
+      (expectedUid && expectedUid.trim()) ||
+      (await readKeyAcrossDurableLayers(DURABLE_LAST_UID_KEY));
+    if (!uid) return null;
+    const profileKey = `${DURABLE_PROFILE_PREFIX}${uid}`;
+    const profileJson = await readKeyAcrossDurableLayers(profileKey);
+    if (!profileJson) return null;
+    safeLocalSet(DURABLE_LAST_UID_KEY, uid);
+    safeLocalSet(profileKey, profileJson);
+    return { uid, profileJson };
+  } catch {
+    return null;
+  }
+}
+
+export async function syncFromLatestNativeAuthTokens(): Promise<boolean> {
+  if (explicitSignOutActive || !nativeBridge?.getLatestTokens) return false;
+  try {
+    const nativeTokens = await nativeBridge.getLatestTokens();
+    const nativeAccess = nativeTokens?.accessToken?.trim() || '';
+    const nativeRefresh = nativeTokens?.refreshToken?.trim() || '';
+    if (!nativeAccess || !nativeRefresh) return false;
+
+    const existing = await readPermanentSessionBackup();
+    const nativeExpSec =
+      decodeJwtExpSec(nativeAccess) ??
+      (nativeTokens?.expiresAtMs && nativeTokens.expiresAtMs > 0
+        ? Math.floor(nativeTokens.expiresAtMs / 1000)
+        : 0);
+    const existingExpSec = existing
+      ? decodeJwtExpSec(existing.access_token) ?? 0
+      : 0;
+    const nativeUpdatedMs = nativeTokens?.updatedAtMs || 0;
+
+    const shouldAdopt =
+      !existing ||
+      (nativeRefresh !== existing.refresh_token &&
+        (nativeExpSec > existingExpSec || nativeUpdatedMs > existing.savedAt));
+
+    if (!shouldAdopt) return false;
+
+    const storageKey = existing?.storageKey;
+    const patchedRaw = patchRawSessionJsonTokens(
+      existing?.rawSessionJson,
+      nativeAccess,
+      nativeRefresh,
+      nativeExpSec || undefined
+    );
+    await persistPermanentSessionBackup(
+      {
+        access_token: nativeAccess,
+        refresh_token: nativeRefresh,
+        ...(nativeExpSec ? { expires_at: nativeExpSec } : {}),
+      },
+      storageKey,
+      patchedRaw
+    );
+    if (storageKey && patchedRaw) {
+      memoryStore.set(storageKey, patchedRaw);
+      safeLocalSet(storageKey, patchedRaw);
+      await mirrorWriteToDurableLayers(storageKey, patchedRaw);
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export async function hasPermanentSessionBackup(): Promise<boolean> {
   if (explicitSignOutActive) return false;
+  await syncFromLatestNativeAuthTokens();
   const backup = await readPermanentSessionBackup();
   return Boolean(backup?.access_token && backup?.refresh_token);
 }
@@ -573,7 +789,11 @@ export async function hydrateAuthStorageFromDurableBackups(): Promise<boolean> {
 
   hydratePromise = (async () => {
     try {
-      const backup = await readPermanentSessionBackup();
+      await syncFromLatestNativeAuthTokens();
+      const [backup] = await Promise.all([
+        readPermanentSessionBackup(),
+        readDurableBootstrapProfile().catch(() => null),
+      ]);
       if (!backup) return false;
 
       if (backup.storageKey) {
@@ -726,7 +946,7 @@ export function createHybridAuthStorage() {
 
       const tokens = extractSessionTokensFromRaw(value);
       if (tokens) {
-        persistPermanentSessionBackup(tokens, key, value);
+        await persistPermanentSessionBackup(tokens, key, value);
       }
     },
 
@@ -791,8 +1011,12 @@ function isPermanentAccountRevokedError(err: {
   }
   if (err.status && (err.status >= 500 || err.status === 429)) return false;
   // Strictly limit permanent revocation to explicit server account deletion / ban.
-  // NEVER auto-logout on refresh-token rotation races or temporary invalid_grant errors.
-  return msg.includes('user_banned') || msg.includes('user not found');
+  // NEVER auto-logout on refresh-token rotation races, invalid_grant, or generic 404s.
+  return (
+    msg.includes('user_banned') ||
+    msg.includes('user from sub claim in jwt does not exist') ||
+    msg.includes('user_not_found')
+  );
 }
 
 /**
@@ -835,9 +1059,35 @@ export async function restoreNativeAuthSessionBackup(
   lastRestoreAttemptAt = now;
 
   inFlightRestorePromise = (async () => {
+    const nativeAdopted = await syncFromLatestNativeAuthTokens();
     await hydrateAuthStorageFromDurableBackups();
 
     try {
+      const latestBackup = nativeAdopted
+        ? await readPermanentSessionBackup()
+        : null;
+      if (nativeAdopted && latestBackup) {
+        const adoptedSet = await auth.setSession({
+          access_token: latestBackup.access_token,
+          refresh_token: latestBackup.refresh_token,
+        });
+        if (adoptedSet.data.session?.access_token && !adoptedSet.error) {
+          if (adoptedSet.data.session.refresh_token) {
+            await persistPermanentSessionBackup({
+              access_token: adoptedSet.data.session.access_token,
+              refresh_token: adoptedSet.data.session.refresh_token,
+              expires_at: adoptedSet.data.session.expires_at,
+            });
+          }
+          return {
+            restored: true,
+            offline: false,
+            permanentlyRevoked: false,
+            hasBackup: true,
+          };
+        }
+      }
+
       const existing = await auth.getSession();
       const activeSession = existing.data.session;
       if (activeSession?.access_token) {
@@ -845,6 +1095,7 @@ export async function restoreNativeAuthSessionBackup(
           persistPermanentSessionBackup({
             access_token: activeSession.access_token,
             refresh_token: activeSession.refresh_token,
+            expires_at: activeSession.expires_at,
           });
         }
         const nowSec = Math.floor(Date.now() / 1000);

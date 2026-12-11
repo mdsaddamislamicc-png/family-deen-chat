@@ -516,6 +516,8 @@ export function trackActionRateAndDetectSpam(
 
 export async function checkVisitorBlockedAndKillSwitch(): Promise<{
   blocked: boolean;
+  deviceBlocked: boolean;
+  ipBlocked: boolean;
   killSwitchActive: boolean;
   blockReason: string | null;
   fingerprint: VisitorSecurityFingerprint;
@@ -526,13 +528,19 @@ export async function checkVisitorBlockedAndKillSwitch(): Promise<{
 
   // Check local fallback cache first
   const localBlocked = readLocalFallbackBlockedTargets();
-  const localMatch = localBlocked.find(
+  const localDeviceMatch = localBlocked.find(
     (item) =>
-      (ip && item.target_type === 'ip' && item.target_value === ip) ||
-      (deviceId &&
-        item.target_type === 'device' &&
-        item.target_value === deviceId)
+      Boolean(deviceId) &&
+      item.target_type === 'device' &&
+      item.target_value === deviceId
   );
+  const localIpMatch = localBlocked.find(
+    (item) =>
+      Boolean(ip) &&
+      item.target_type === 'ip' &&
+      item.target_value === ip
+  );
+  const localMatch = localDeviceMatch || localIpMatch;
 
   try {
     const { data, error } = await supabase.rpc('check_visitor_security_status', {
@@ -548,8 +556,33 @@ export async function checkVisitorBlockedAndKillSwitch(): Promise<{
       };
       const killSwitchActive = Boolean(row.kill_switch_active);
       writeCachedEmergencyKillSwitch(killSwitchActive);
+      const anyRemoteBlocked = Boolean(row.blocked);
+      let remoteDeviceBlocked = false;
+      if (anyRemoteBlocked && deviceId) {
+        try {
+          const { data: devData, error: devErr } = await supabase.rpc(
+            'check_visitor_security_status',
+            {
+              p_ip: null,
+              p_device_id: deviceId,
+            }
+          );
+          if (!devErr && Array.isArray(devData) && devData.length > 0) {
+            remoteDeviceBlocked = Boolean(
+              (devData[0] as { blocked?: boolean }).blocked
+            );
+          }
+        } catch {
+          // ignore secondary check failure
+        }
+      }
+      const deviceBlocked = remoteDeviceBlocked || Boolean(localDeviceMatch);
+      const ipBlocked =
+        (anyRemoteBlocked && !remoteDeviceBlocked) || Boolean(localIpMatch);
       return {
-        blocked: Boolean(row.blocked) || Boolean(localMatch),
+        blocked: anyRemoteBlocked || Boolean(localMatch),
+        deviceBlocked,
+        ipBlocked,
         killSwitchActive,
         blockReason: row.block_reason || localMatch?.reason || null,
         fingerprint,
@@ -562,6 +595,8 @@ export async function checkVisitorBlockedAndKillSwitch(): Promise<{
   const killRes = await fetchEmergencyKillSwitchStatus();
   return {
     blocked: Boolean(localMatch),
+    deviceBlocked: Boolean(localDeviceMatch),
+    ipBlocked: Boolean(localIpMatch),
     killSwitchActive: killRes.enabled || readCachedEmergencyKillSwitch(),
     blockReason: localMatch?.reason || null,
     fingerprint,

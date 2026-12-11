@@ -3100,6 +3100,568 @@ function isRetryableModelFallbackError(err: unknown): boolean {
     }
   });
 
+  interface ServerLinkInspectionPayload {
+    safe: boolean;
+    skipped: boolean;
+    verdict: 'safe' | 'unsafe';
+    normalizedUrl: string | null;
+    hostname: string | null;
+    categoryLabel: string;
+    siteType: string;
+    reasonCode: string | null;
+    reasonLabel: string | null;
+    warningMessage: string | null;
+  }
+
+  const LINK_WARNING_POLICY_TEXT_SERVER =
+    'Hum aapko yeh link nahi khol sakte hain — yeh Family Deen Chat ke khilaf hai.';
+  const LINK_INSPECTION_CACHE_TTL_MS = 30 * 60 * 1000;
+  const LINK_INSPECTION_CACHE_MAX = 1000;
+  const linkInspectionCache = new Map<
+    string,
+    { payload: ServerLinkInspectionPayload; expiresAt: number }
+  >();
+
+  const SERVER_IP_GRABBERS = [
+    'grabify',
+    'iplogger',
+    'blasze',
+    'ps3cfw',
+    '2no.co',
+    'yip.su',
+    'ezstat.ru',
+    'bmwforum.co',
+    'leancoding.co',
+    'curiouscat.club',
+    'stopify.co',
+    'loveyou.icu',
+    'gyazo.nl',
+    'imagevault.cloud',
+  ];
+  const SERVER_URL_SHORTENERS = [
+    'bit.ly',
+    'tinyurl.com',
+    't.co',
+    'rb.gy',
+    'is.gd',
+    'cutt.ly',
+    'shorturl.at',
+    'tiny.cc',
+    'ow.ly',
+    'rebrand.ly',
+    'v.gd',
+  ];
+  const SERVER_ADULT_TLDS = [
+    '.xxx',
+    '.porn',
+    '.adult',
+    '.sex',
+    '.sexy',
+    '.webcam',
+  ];
+  const SERVER_ADULT_DOMAINS = [
+    'adult-test.example.com',
+    'porn-test.example.com',
+    'pornhub',
+    'xvideos',
+    'xnxx',
+    'xhamster',
+    'xhamster19',
+    'redtube',
+    'youporn',
+    'tube8',
+    'spankbang',
+    'eporner',
+    'brazzers',
+    'bangbros',
+    'realitykings',
+    'naughtyamerica',
+    'blackedraw',
+    'onlyfans',
+    'fansly',
+    'chaturbate',
+    'stripchat',
+    'bongacams',
+    'livejasmin',
+    'myfreecams',
+    'cam4',
+    'camsoda',
+    'nhentai',
+    'hentaihaven',
+    'hanime',
+    'rule34',
+    'e-hentai',
+    'fapello',
+    'erome',
+    'javhd',
+    'javguru',
+    'missav',
+    'hqporner',
+    'ixxx',
+    'thumbzilla',
+    'tnaflix',
+    'motherless',
+    'xozilla',
+    'beeg.com',
+    'ok.xxx',
+    'porntrex',
+    'txxx',
+    'daftsex',
+    'fuq.com',
+    'sexvid.xxx',
+    'desipapa',
+    'fsiblog',
+    'masahub',
+    'antarvasna',
+    'bhabhixxx',
+    'indianpornvideos',
+    'youjizz',
+    'extremetube',
+    'keezmovies',
+    'sex.com',
+    'porn.com',
+  ];
+  const SERVER_ADULT_KEYWORD_PATTERN =
+    /(?:^|[./_-])(porn|porno|xxx|nsfw|hentai|xvideos|xnxx|xhamster|pornhub|onlyfans|chaturbate|stripchat|redtube|youporn|brazzers|livejasmin|escort|nudes?|sexvideo|sex-video|chudai|adult-?video)(?:$|[./_-])/i;
+  const SERVER_MALWARE_DOMAINS = [
+    'malware-test.example.com',
+    'phishing-test.example.com',
+  ];
+  const SERVER_GAMBLING_DOMAINS = [
+    'bet365',
+    '1xbet',
+    'betway',
+    'parimatch',
+    'melbet',
+    'stake.com',
+    'dream11',
+    'rummycircle',
+    'jungleerummy',
+    'mpl.live',
+    'teenpatti',
+    'lottery-claim',
+    'free-prize',
+  ];
+  const SERVER_DANGEROUS_DOWNLOAD_EXTS = [
+    '.apk',
+    '.exe',
+    '.msi',
+    '.bat',
+    '.cmd',
+    '.sh',
+    '.scr',
+    '.jar',
+    '.zip',
+    '.rar',
+    '.7z',
+    '.dmg',
+    '.iso',
+    '.ps1',
+    '.vbs',
+  ];
+  const SERVER_VERIFIED_SAFE_DOMAINS = [
+    'youtube.com',
+    'm.youtube.com',
+    'youtu.be',
+    'facebook.com',
+    'm.facebook.com',
+    'fb.watch',
+    'google.com',
+    'maps.google.com',
+    'wikipedia.org',
+    'quran.com',
+    'sunnah.com',
+    'islamqa.info',
+    'bbc.com',
+    'bbc.co.uk',
+    'reuters.com',
+    'aljazeera.com',
+    'github.com',
+    'whatsapp.com',
+    'wa.me',
+    'instagram.com',
+    'x.com',
+    'twitter.com',
+    'linkedin.com',
+    'amazon.in',
+    'amazon.com',
+    'flipkart.com',
+    'gov.in',
+    'nic.in',
+  ];
+
+  const matchesServerDomainOrBrand = (hostname: string, target: string): boolean => {
+    const host = hostname.toLowerCase().replace(/^www\./, '');
+    const t = target.toLowerCase();
+    if (t.includes('.')) {
+      return host === t || host.endsWith(`.${t}`);
+    }
+    return host === t || host.startsWith(`${t}.`) || host.includes(`.${t}.`);
+  };
+
+  const isServerRawIpHost = (hostname: string): boolean => {
+    const host = hostname.replace(/^\[|\]$/g, '').trim();
+    if (/^\d{1,3}(?:\.\d{1,3}){3}$/.test(host)) return true;
+    if (host.includes(':')) return true;
+    if (/^(?:0x[0-9a-f]+|0[0-7]+|\d+)$/i.test(host)) return true;
+    return false;
+  };
+
+  const classifyChatLinkDeterministic = (rawInput: string): ServerLinkInspectionPayload => {
+    const clean = rawInput.trim().slice(0, 2048);
+    if (!clean) {
+      return {
+        safe: true,
+        skipped: true,
+        verdict: 'safe',
+        normalizedUrl: null,
+        hostname: null,
+        categoryLabel: 'No Link',
+        siteType: 'skipped',
+        reasonCode: null,
+        reasonLabel: null,
+        warningMessage: null,
+      };
+    }
+
+    const lowerClean = clean.toLowerCase();
+    // Strict Isolation Guard: never scan Supabase Storage media URLs (chat-media / verification-videos)
+    if (
+      lowerClean.includes('.supabase.co/storage/') ||
+      lowerClean.includes('.supabase.in/storage/') ||
+      lowerClean.includes('/storage/v1/object/') ||
+      lowerClean.includes('/chat-media/') ||
+      lowerClean.includes('/verification-videos/')
+    ) {
+      return {
+        safe: true,
+        skipped: true,
+        verdict: 'safe',
+        normalizedUrl: null,
+        hostname: null,
+        categoryLabel: 'App Media Storage',
+        siteType: 'app_media',
+        reasonCode: null,
+        reasonLabel: null,
+        warningMessage: null,
+      };
+    }
+
+    if (
+      lowerClean.startsWith('javascript:') ||
+      lowerClean.startsWith('data:') ||
+      lowerClean.startsWith('vbscript:') ||
+      lowerClean.startsWith('file:')
+    ) {
+      return {
+        safe: false,
+        skipped: false,
+        verdict: 'unsafe',
+        normalizedUrl: null,
+        hostname: null,
+        categoryLabel: 'Executable / Malware Script Link',
+        siteType: 'malware_phishing',
+        reasonCode: 'dangerous_scheme',
+        reasonLabel: 'Executable script/data URL scheme blocked.',
+        warningMessage: LINK_WARNING_POLICY_TEXT_SERVER,
+      };
+    }
+
+    const authorityPart = clean.replace(/^https?:\/\//i, '').split(/[/?#]/)[0] || '';
+    if (authorityPart.includes('@')) {
+      return {
+        safe: false,
+        skipped: false,
+        verdict: 'unsafe',
+        normalizedUrl: null,
+        hostname: authorityPart,
+        categoryLabel: 'Phishing / Credential Spoofing Link',
+        siteType: 'malware_phishing',
+        reasonCode: 'credential_spoofing',
+        reasonLabel: 'Credential/domain spoofing (@) detected.',
+        warningMessage: LINK_WARNING_POLICY_TEXT_SERVER,
+      };
+    }
+
+    const isPlainHttp = /^http:\/\//i.test(clean);
+    const candidate = /^https?:\/\//i.test(clean) ? clean : `https://${clean}`;
+    let parsed: URL;
+    try {
+      parsed = new URL(candidate);
+    } catch {
+      return {
+        safe: false,
+        skipped: false,
+        verdict: 'unsafe',
+        normalizedUrl: null,
+        hostname: null,
+        categoryLabel: 'Invalid / Malformed Link',
+        siteType: 'invalid',
+        reasonCode: 'invalid_url',
+        reasonLabel: 'Malformed URL blocked.',
+        warningMessage: LINK_WARNING_POLICY_TEXT_SERVER,
+      };
+    }
+
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+      return {
+        safe: false,
+        skipped: false,
+        verdict: 'unsafe',
+        normalizedUrl: null,
+        hostname: parsed.hostname || null,
+        categoryLabel: 'Unsupported / Unsafe Protocol',
+        siteType: 'invalid',
+        reasonCode: 'non_https',
+        reasonLabel: 'Only verified HTTPS links are allowed.',
+        warningMessage: LINK_WARNING_POLICY_TEXT_SERVER,
+      };
+    }
+
+    if (parsed.username || parsed.password) {
+      return {
+        safe: false,
+        skipped: false,
+        verdict: 'unsafe',
+        normalizedUrl: null,
+        hostname: parsed.hostname || null,
+        categoryLabel: 'Phishing / Credential Spoofing Link',
+        siteType: 'malware_phishing',
+        reasonCode: 'credential_spoofing',
+        reasonLabel: 'URL contains embedded credentials (@) and was blocked.',
+        warningMessage: LINK_WARNING_POLICY_TEXT_SERVER,
+      };
+    }
+
+    const hostname = parsed.hostname.toLowerCase();
+    const displayHostname = hostname.replace(/^www\./, '');
+    if (!hostname || !hostname.includes('.')) {
+      return {
+        safe: false,
+        skipped: false,
+        verdict: 'unsafe',
+        normalizedUrl: null,
+        hostname: displayHostname || null,
+        categoryLabel: 'Invalid Destination Host',
+        siteType: 'invalid',
+        reasonCode: 'invalid_host',
+        reasonLabel: 'Invalid destination host.',
+        warningMessage: LINK_WARNING_POLICY_TEXT_SERVER,
+      };
+    }
+
+    if (isServerRawIpHost(hostname)) {
+      return {
+        safe: false,
+        skipped: false,
+        verdict: 'unsafe',
+        normalizedUrl: null,
+        hostname: displayHostname,
+        categoryLabel: 'Direct IP / Suspicious Malware Host',
+        siteType: 'malware_phishing',
+        reasonCode: 'raw_ip_host',
+        reasonLabel: 'Direct IP-address URL blocked (suspicious host).',
+        warningMessage: LINK_WARNING_POLICY_TEXT_SERVER,
+      };
+    }
+
+    const hasAdultTld = SERVER_ADULT_TLDS.some((tld) => hostname.endsWith(tld));
+    const matchedAdultDomain = SERVER_ADULT_DOMAINS.find((dom) =>
+      matchesServerDomainOrBrand(hostname, dom)
+    );
+    const hasAdultKeyword = SERVER_ADULT_KEYWORD_PATTERN.test(
+      `${hostname}${parsed.pathname}${parsed.search}`
+    );
+    if (hasAdultTld || matchedAdultDomain || hasAdultKeyword) {
+      return {
+        safe: false,
+        skipped: false,
+        verdict: 'unsafe',
+        normalizedUrl: null,
+        hostname: displayHostname,
+        categoryLabel: 'Adult / Pornography Website',
+        siteType: 'adult_porn',
+        reasonCode: 'adult_porn_site',
+        reasonLabel: `Adult or explicit website (${displayHostname}) is prohibited.`,
+        warningMessage: LINK_WARNING_POLICY_TEXT_SERVER,
+      };
+    }
+
+    if (
+      SERVER_MALWARE_DOMAINS.some((dom) => matchesServerDomainOrBrand(hostname, dom))
+    ) {
+      return {
+        safe: false,
+        skipped: false,
+        verdict: 'unsafe',
+        normalizedUrl: null,
+        hostname: displayHostname,
+        categoryLabel: 'Malware / Phishing Risk',
+        siteType: 'malware_phishing',
+        reasonCode: 'malware_phishing',
+        reasonLabel: `Suspected malware or phishing domain (${displayHostname}) blocked.`,
+        warningMessage: LINK_WARNING_POLICY_TEXT_SERVER,
+      };
+    }
+
+    if (
+      SERVER_IP_GRABBERS.some((dom) => matchesServerDomainOrBrand(hostname, dom))
+    ) {
+      return {
+        safe: false,
+        skipped: false,
+        verdict: 'unsafe',
+        normalizedUrl: null,
+        hostname: displayHostname,
+        categoryLabel: 'IP-Grabber / Tracking Link',
+        siteType: 'malware_phishing',
+        reasonCode: 'ip_grabber',
+        reasonLabel: `Known IP-grabber / logger domain (${displayHostname}) blocked.`,
+        warningMessage: LINK_WARNING_POLICY_TEXT_SERVER,
+      };
+    }
+
+    if (
+      SERVER_GAMBLING_DOMAINS.some((dom) =>
+        matchesServerDomainOrBrand(hostname, dom)
+      )
+    ) {
+      return {
+        safe: false,
+        skipped: false,
+        verdict: 'unsafe',
+        normalizedUrl: null,
+        hostname: displayHostname,
+        categoryLabel: 'Gambling / Betting / Scam Site',
+        siteType: 'gambling_scam',
+        reasonCode: 'gambling_scam',
+        reasonLabel: `Gambling or betting site (${displayHostname}) is prohibited.`,
+        warningMessage: LINK_WARNING_POLICY_TEXT_SERVER,
+      };
+    }
+
+    if (
+      SERVER_URL_SHORTENERS.some((dom) =>
+        matchesServerDomainOrBrand(hostname, dom)
+      )
+    ) {
+      return {
+        safe: false,
+        skipped: false,
+        verdict: 'unsafe',
+        normalizedUrl: null,
+        hostname: displayHostname,
+        categoryLabel: 'Unverified URL Shortener',
+        siteType: 'shortener',
+        reasonCode: 'url_shortener',
+        reasonLabel: `Unverified URL shortener (${displayHostname}) blocked.`,
+        warningMessage: LINK_WARNING_POLICY_TEXT_SERVER,
+      };
+    }
+
+    const pathLower = parsed.pathname.toLowerCase();
+    const fullLower = `${pathLower}${parsed.search.toLowerCase()}`;
+    const badExt = SERVER_DANGEROUS_DOWNLOAD_EXTS.find(
+      (ext) =>
+        pathLower.endsWith(ext) ||
+        fullLower.includes(`${ext}?`) ||
+        fullLower.includes(`${ext}&`)
+    );
+    if (badExt) {
+      return {
+        safe: false,
+        skipped: false,
+        verdict: 'unsafe',
+        normalizedUrl: null,
+        hostname: displayHostname,
+        categoryLabel: `Unsafe Download (${badExt.toUpperCase()})`,
+        siteType: 'unsafe_download',
+        reasonCode: 'dangerous_download',
+        reasonLabel: `Executable or archive download (${badExt}) blocked.`,
+        warningMessage: LINK_WARNING_POLICY_TEXT_SERVER,
+      };
+    }
+
+    if (isPlainHttp || parsed.protocol === 'http:') {
+      return {
+        safe: false,
+        skipped: false,
+        verdict: 'unsafe',
+        normalizedUrl: null,
+        hostname: displayHostname,
+        categoryLabel: 'Unencrypted HTTP Link (Not Secure)',
+        siteType: 'unencrypted_http',
+        reasonCode: 'non_https',
+        reasonLabel: 'Unencrypted http:// link blocked (HTTPS required).',
+        warningMessage: LINK_WARNING_POLICY_TEXT_SERVER,
+      };
+    }
+
+    const isVerifiedSafeBrand = SERVER_VERIFIED_SAFE_DOMAINS.some((dom) =>
+      matchesServerDomainOrBrand(hostname, dom)
+    );
+
+    return {
+      safe: true,
+      skipped: false,
+      verdict: 'safe',
+      normalizedUrl: parsed.href,
+      hostname: displayHostname,
+      categoryLabel: isVerifiedSafeBrand
+        ? 'Verified Safe Website'
+        : 'Verified HTTPS Website',
+      siteType: isVerifiedSafeBrand ? 'verified_safe' : 'safe_external',
+      reasonCode: null,
+      reasonLabel: null,
+      warningMessage: null,
+    };
+  };
+
+  app.post('/api/inspect-link', async (req: Request, res: Response) => {
+    const authenticated = await verifyCallerSession(req);
+    if (!authenticated) {
+      res.status(401).json({ error: 'Authentication required.' });
+      return;
+    }
+
+    const body = (req.body || {}) as { url?: unknown };
+    const rawUrl = typeof body.url === 'string' ? body.url.trim().slice(0, 2048) : '';
+    if (!rawUrl) {
+      res.json({
+        safe: true,
+        skipped: true,
+        verdict: 'safe',
+        normalizedUrl: null,
+        hostname: null,
+        categoryLabel: 'No Link',
+        siteType: 'skipped',
+        reasonCode: null,
+        reasonLabel: null,
+        warningMessage: null,
+      } satisfies ServerLinkInspectionPayload);
+      return;
+    }
+
+    const cacheKey = rawUrl.toLowerCase();
+    const now = Date.now();
+    const cached = linkInspectionCache.get(cacheKey);
+    if (cached && cached.expiresAt > now) {
+      res.json(cached.payload);
+      return;
+    }
+
+    const payload = classifyChatLinkDeterministic(rawUrl);
+    if (linkInspectionCache.size >= LINK_INSPECTION_CACHE_MAX) {
+      const oldestKey = linkInspectionCache.keys().next().value;
+      if (oldestKey) linkInspectionCache.delete(oldestKey);
+    }
+    linkInspectionCache.set(cacheKey, {
+      payload,
+      expiresAt: now + LINK_INSPECTION_CACHE_TTL_MS,
+    });
+    res.json(payload);
+  });
+
   type SosTriageUrgency = 'Critical' | 'High' | 'Medium';
   type SosTriageIncidentType =
     | 'Medical'

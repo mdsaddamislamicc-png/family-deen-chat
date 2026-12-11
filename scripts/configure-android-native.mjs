@@ -2896,6 +2896,8 @@ import org.json.JSONObject;
 
 public final class CallSessionPrefs {
     private static final String PREFS_NAME = "fdc_call_watcher_prefs";
+    private static final String AUTH_PREFS_NAME = "fdc_auth_prefs";
+    private static final String KEY_LATEST_NATIVE_AUTH_TOKENS = "fdc_latest_native_auth_tokens_v1";
     private static final String KEY_ENABLED = "enabled";
     private static final String KEY_SUPABASE_URL = "supabase_url";
     private static final String KEY_SUPABASE_ANON_KEY = "supabase_anon_key";
@@ -2903,6 +2905,7 @@ public final class CallSessionPrefs {
     private static final String KEY_ACCESS_TOKEN = "access_token";
     private static final String KEY_REFRESH_TOKEN = "refresh_token";
     private static final String KEY_EXPIRES_AT_MS = "expires_at_ms";
+    private static final String KEY_UPDATED_AT_MS = "tokens_updated_at_ms";
     private static final String KEY_DISMISSED_IDS = "dismissed_call_ids";
     private static final String KEY_PENDING_LAUNCH_JSON = "pending_launch_call_json";
     private static final String KEY_PENDING_SAFE_CHECKIN_JSON = "pending_safe_checkin_json";
@@ -2931,6 +2934,101 @@ public final class CallSessionPrefs {
         return ctx.getApplicationContext().getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
     }
 
+    private static SharedPreferences authPrefs(Context ctx) {
+        return ctx.getApplicationContext().getSharedPreferences(AUTH_PREFS_NAME, Context.MODE_PRIVATE);
+    }
+
+    private static void mirrorAuthTokensToAuthPrefsLocked(
+        Context ctx,
+        @Nullable String userId,
+        @Nullable String accessToken,
+        @Nullable String refreshToken,
+        long expiresAtMs,
+        long updatedAtMs
+    ) {
+        if (ctx == null || accessToken == null || accessToken.trim().isEmpty()) return;
+        try {
+            JSONObject obj = new JSONObject();
+            obj.put("userId", userId != null ? userId.trim() : "");
+            obj.put("accessToken", accessToken.trim());
+            obj.put("refreshToken", refreshToken != null ? refreshToken.trim() : "");
+            obj.put("expiresAtMs", expiresAtMs);
+            obj.put("updatedAtMs", updatedAtMs);
+            authPrefs(ctx).edit().putString(KEY_LATEST_NATIVE_AUTH_TOKENS, obj.toString()).apply();
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private static void clearAuthTokensMirrorLocked(Context ctx) {
+        if (ctx == null) return;
+        try {
+            authPrefs(ctx).edit().remove(KEY_LATEST_NATIVE_AUTH_TOKENS).apply();
+        } catch (Throwable ignored) {
+        }
+    }
+
+    public static JSONObject getLatestAuthTokens(Context ctx) {
+        JSONObject empty = new JSONObject();
+        if (ctx == null) return empty;
+        synchronized (LOCK) {
+            SharedPreferences sp = prefs(ctx);
+            String watcherUid = sp.getString(KEY_USER_ID, "");
+            String watcherAccess = sp.getString(KEY_ACCESS_TOKEN, "");
+            String watcherRefresh = sp.getString(KEY_REFRESH_TOKEN, "");
+            long watcherExpires = sp.getLong(KEY_EXPIRES_AT_MS, 0L);
+            long watcherUpdated = sp.getLong(KEY_UPDATED_AT_MS, 0L);
+
+            String authUid = "";
+            String authAccess = "";
+            String authRefresh = "";
+            long authExpires = 0L;
+            long authUpdated = 0L;
+            try {
+                String raw = authPrefs(ctx).getString(KEY_LATEST_NATIVE_AUTH_TOKENS, null);
+                if (raw != null && !raw.trim().isEmpty()) {
+                    JSONObject obj = new JSONObject(raw);
+                    authUid = obj.optString("userId", "").trim();
+                    authAccess = obj.optString("accessToken", "").trim();
+                    authRefresh = obj.optString("refreshToken", "").trim();
+                    authExpires = obj.optLong("expiresAtMs", 0L);
+                    authUpdated = obj.optLong("updatedAtMs", 0L);
+                }
+            } catch (Throwable ignored) {
+            }
+
+            boolean hasWatcher = watcherAccess != null && !watcherAccess.trim().isEmpty()
+                && watcherRefresh != null && !watcherRefresh.trim().isEmpty();
+            boolean hasAuth = !authAccess.isEmpty() && !authRefresh.isEmpty();
+
+            boolean pickAuth = false;
+            if (hasAuth && !hasWatcher) {
+                pickAuth = true;
+            } else if (hasAuth && hasWatcher) {
+                if (authUpdated > watcherUpdated || (authUpdated == watcherUpdated && authExpires > watcherExpires)) {
+                    pickAuth = true;
+                }
+            }
+
+            try {
+                if (pickAuth) {
+                    empty.put("userId", authUid);
+                    empty.put("accessToken", authAccess);
+                    empty.put("refreshToken", authRefresh);
+                    empty.put("expiresAtMs", authExpires);
+                    empty.put("updatedAtMs", authUpdated);
+                } else if (hasWatcher) {
+                    empty.put("userId", watcherUid != null ? watcherUid.trim() : "");
+                    empty.put("accessToken", watcherAccess.trim());
+                    empty.put("refreshToken", watcherRefresh.trim());
+                    empty.put("expiresAtMs", watcherExpires);
+                    empty.put("updatedAtMs", watcherUpdated);
+                }
+            } catch (Throwable ignored) {
+            }
+            return empty;
+        }
+    }
+
     public static void saveSession(
         Context ctx,
         boolean enabled,
@@ -2943,14 +3041,17 @@ public final class CallSessionPrefs {
     ) {
         if (ctx == null) return;
         synchronized (LOCK) {
-            SharedPreferences.Editor ed = prefs(ctx).edit();
+            SharedPreferences sp = prefs(ctx);
+            SharedPreferences.Editor ed = sp.edit();
             if (!enabled || userId == null || userId.trim().isEmpty() || accessToken == null || accessToken.trim().isEmpty()) {
                 ed.putBoolean(KEY_ENABLED, false);
                 ed.remove(KEY_USER_ID);
                 ed.remove(KEY_ACCESS_TOKEN);
                 ed.remove(KEY_REFRESH_TOKEN);
                 ed.remove(KEY_EXPIRES_AT_MS);
+                ed.remove(KEY_UPDATED_AT_MS);
                 ed.apply();
+                clearAuthTokensMirrorLocked(ctx);
                 return;
             }
             String cleanUrl = supabaseUrl != null ? supabaseUrl.trim().replaceAll("/+$", "") : "";
@@ -2958,18 +3059,35 @@ public final class CallSessionPrefs {
             if (!cleanUrl.startsWith("https://") && !cleanUrl.startsWith("http://")) {
                 return;
             }
+            String cleanUid = userId.trim();
+            String cleanAccess = accessToken.trim();
+            String cleanRefresh = refreshToken != null ? refreshToken.trim() : "";
+            String existingRefresh = sp.getString(KEY_REFRESH_TOKEN, "");
+            if (cleanRefresh.isEmpty() && existingRefresh != null) {
+                cleanRefresh = existingRefresh.trim();
+            }
+            long nowMs = System.currentTimeMillis();
             ed.putBoolean(KEY_ENABLED, true);
             ed.putString(KEY_SUPABASE_URL, cleanUrl);
             ed.putString(KEY_SUPABASE_ANON_KEY, cleanAnon);
-            ed.putString(KEY_USER_ID, userId.trim());
-            ed.putString(KEY_ACCESS_TOKEN, accessToken.trim());
-            if (refreshToken != null && !refreshToken.trim().isEmpty()) {
-                ed.putString(KEY_REFRESH_TOKEN, refreshToken.trim());
+            ed.putString(KEY_USER_ID, cleanUid);
+            ed.putString(KEY_ACCESS_TOKEN, cleanAccess);
+            if (!cleanRefresh.isEmpty()) {
+                ed.putString(KEY_REFRESH_TOKEN, cleanRefresh);
             }
             if (expiresAtMs > 0L) {
                 ed.putLong(KEY_EXPIRES_AT_MS, expiresAtMs);
             }
+            ed.putLong(KEY_UPDATED_AT_MS, nowMs);
             ed.apply();
+            mirrorAuthTokensToAuthPrefsLocked(
+                ctx,
+                cleanUid,
+                cleanAccess,
+                cleanRefresh,
+                expiresAtMs > 0L ? expiresAtMs : sp.getLong(KEY_EXPIRES_AT_MS, 0L),
+                nowMs
+            );
         }
     }
 
@@ -2982,9 +3100,11 @@ public final class CallSessionPrefs {
                 .remove(KEY_ACCESS_TOKEN)
                 .remove(KEY_REFRESH_TOKEN)
                 .remove(KEY_EXPIRES_AT_MS)
+                .remove(KEY_UPDATED_AT_MS)
                 .remove(KEY_PENDING_LAUNCH_JSON)
                 .remove(KEY_PENDING_SAFE_CHECKIN_JSON)
                 .apply();
+            clearAuthTokensMirrorLocked(ctx);
         }
     }
 
@@ -3250,10 +3370,15 @@ public final class CallSessionPrefs {
         String baseUrl = sp.getString(KEY_SUPABASE_URL, "");
         String anonKey = sp.getString(KEY_SUPABASE_ANON_KEY, "");
         String refreshToken = sp.getString(KEY_REFRESH_TOKEN, "");
+        String userId = sp.getString(KEY_USER_ID, "");
         long expiresAtMs = sp.getLong(KEY_EXPIRES_AT_MS, 0L);
 
         if (baseUrl == null || baseUrl.isEmpty() || anonKey == null || anonKey.isEmpty() || refreshToken == null || refreshToken.isEmpty()) {
             return false;
+        }
+        // Prevent split-brain refresh token rotation race while WebView JS owns the foreground session
+        if (!force && MainActivity.isInForeground) {
+            return true;
         }
         if (!force && expiresAtMs > 0L && (expiresAtMs - System.currentTimeMillis()) > 120_000L) {
             return true;
@@ -3287,14 +3412,26 @@ public final class CallSessionPrefs {
                 String newRefresh = json.optString("refresh_token", "").trim();
                 long expiresInSec = json.optLong("expires_in", 3600L);
                 if (!newAccess.isEmpty()) {
+                    long nowMs = System.currentTimeMillis();
+                    long newExpiresAtMs = nowMs + (expiresInSec * 1000L);
+                    String resolvedRefresh = !newRefresh.isEmpty() ? newRefresh : refreshToken.trim();
                     synchronized (LOCK) {
                         SharedPreferences.Editor ed = sp.edit();
                         ed.putString(KEY_ACCESS_TOKEN, newAccess);
-                        if (!newRefresh.isEmpty()) {
-                            ed.putString(KEY_REFRESH_TOKEN, newRefresh);
+                        if (!resolvedRefresh.isEmpty()) {
+                            ed.putString(KEY_REFRESH_TOKEN, resolvedRefresh);
                         }
-                        ed.putLong(KEY_EXPIRES_AT_MS, System.currentTimeMillis() + (expiresInSec * 1000L));
+                        ed.putLong(KEY_EXPIRES_AT_MS, newExpiresAtMs);
+                        ed.putLong(KEY_UPDATED_AT_MS, nowMs);
                         ed.apply();
+                        mirrorAuthTokensToAuthPrefsLocked(
+                            ctx,
+                            userId,
+                            newAccess,
+                            resolvedRefresh,
+                            newExpiresAtMs,
+                            nowMs
+                        );
                     }
                     return true;
                 }
@@ -6041,6 +6178,32 @@ public class ScreenSecurityPlugin extends Plugin {
             call.resolve(res);
         } catch (Throwable ignored) {
             res.put("cleared", false);
+            call.resolve(res);
+        }
+    }
+
+    @PluginMethod
+    public void getLatestNativeAuthTokens(PluginCall call) {
+        Context ctx = getContext();
+        JSObject res = new JSObject();
+        if (ctx == null) {
+            call.resolve(res);
+            return;
+        }
+        try {
+            JSONObject tokens = CallSessionPrefs.getLatestAuthTokens(ctx);
+            String uid = tokens.optString("userId", "");
+            String access = tokens.optString("accessToken", "");
+            String refresh = tokens.optString("refreshToken", "");
+            long expiresAtMs = tokens.optLong("expiresAtMs", 0L);
+            long updatedAtMs = tokens.optLong("updatedAtMs", 0L);
+            res.put("userId", !uid.isEmpty() ? uid : JSONObject.NULL);
+            res.put("accessToken", !access.isEmpty() ? access : JSONObject.NULL);
+            res.put("refreshToken", !refresh.isEmpty() ? refresh : JSONObject.NULL);
+            res.put("expiresAtMs", expiresAtMs);
+            res.put("updatedAtMs", updatedAtMs);
+            call.resolve(res);
+        } catch (Throwable ignored) {
             call.resolve(res);
         }
     }

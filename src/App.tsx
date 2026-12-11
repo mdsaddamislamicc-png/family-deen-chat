@@ -126,9 +126,11 @@ import {
   writeSuperAdminGateUnlock,
 } from './lib/securityVault';
 import {
+  extractChatExternalUrls,
   inspectChatLinkSafety,
   LINK_FIREWALL_REMOVED_MESSAGE,
   parseGifMessageMarker,
+  stripExternalUrlsForModeration,
 } from './lib/securityAudit';
 import { parseIslamicCardMarker } from './lib/islamicGreetings';
 import {
@@ -141,9 +143,11 @@ import {
   getBatteryManagerIfSupported,
   getDeviceSessionLoginMs,
   getOrCreateBrowserDeviceId,
+  getOrCreatePersistentInstallDeviceId,
   getPersistentDeviceFingerprints,
   isNewDeviceVideoSubmittedLocally,
   markNewDeviceVideoSubmittedLocally,
+  readDurableDeviceSessionLoginMs,
   syncCurrentUserDeviceBatteryAndHeartbeat,
   syncCurrentUserDeviceSession,
   trustCurrentSuperAdminDevice,
@@ -344,8 +348,11 @@ import {
   hydrateAuthStorageFromDurableBackups,
   isExplicitSignOutActive,
   markExplicitSignOut,
+  persistDurableBootstrapProfile,
+  readDurableBootstrapProfile,
   restoreNativeAuthSessionBackup,
   silentRefreshSupabaseSession,
+  syncFromLatestNativeAuthTokens,
 } from './lib/authPersistence';
 import {
   buildMessageNotificationPreview,
@@ -920,7 +927,9 @@ function syncNativeWatcherFromAuthSession(
   const uid = session?.user?.id || '';
   const accessToken = session?.access_token || '';
   if (!uid || !accessToken) {
-    void syncNativeCallWatcherSession({ enabled: false });
+    if (isExplicitSignOutActive()) {
+      void syncNativeCallWatcherSession({ enabled: false });
+    }
     return;
   }
   void syncNativeCallWatcherSession({
@@ -1139,11 +1148,13 @@ function lockVerifiedProfileInStorage(profile: FamilyProfile): void {
   if (typeof window === 'undefined') return;
   if (profile.verification_status !== 'verified') return;
   try {
+    const normalizedJson = JSON.stringify(normalizeProfile(profile));
     window.localStorage.setItem(LAST_UID_KEY, profile.id);
     window.localStorage.setItem(
       getCachedProfileKey(profile.id),
-      JSON.stringify(normalizeProfile(profile))
+      normalizedJson
     );
+    void persistDurableBootstrapProfile(profile.id, normalizedJson);
   } catch {
     // ignore storage quota errors
   }
@@ -1200,6 +1211,10 @@ function saveCachedAppState(snapshot: AppSnapshot): void {
     window.localStorage.setItem(LAST_UID_KEY, snapshot.uid);
     window.localStorage.setItem(getCachedAppStateKey(snapshot.uid), serialized);
     window.sessionStorage.setItem(SNAPSHOT_KEY, serialized);
+    void persistDurableBootstrapProfile(
+      snapshot.uid,
+      JSON.stringify(normalizeProfile(snapshot.currentUser))
+    );
     if (snapshot.currentUser.verification_status === 'verified') {
       lockVerifiedProfileInStorage(snapshot.currentUser);
     }
@@ -2038,6 +2053,7 @@ export default function App() {
     Record<string, 'scanning' | 'safe' | 'failed'>
   >({});
   const isNewSignInRef = useRef<boolean>(false);
+  const bootedOfflineFallbackRef = useRef<boolean>(false);
   const lastDeviceSyncAtRef = useRef<{ uid: string; at: number } | null>(null);
   const deviceSyncInFlightRef = useRef<boolean>(false);
 
@@ -2548,10 +2564,84 @@ export default function App() {
     schemaMissing: boolean;
     rlsBlocked: boolean;
   }> => {
+    const resolveOfflineFallbackProfile = async (): Promise<{
+      profile: FamilyProfile | null;
+      cachedState: AppSnapshot | null;
+    }> => {
+      if (isExplicitSignOutActive()) {
+        return { profile: null, cachedState: null };
+      }
+      if (currentUserRef.current) {
+        return {
+          profile: currentUserRef.current,
+          cachedState: loadCachedAppState(currentUserRef.current.id),
+        };
+      }
+      const durable = await readDurableBootstrapProfile().catch(() => null);
+      const fallbackUid =
+        durable?.uid ||
+        (typeof window !== 'undefined'
+          ? window.localStorage.getItem(LAST_UID_KEY) ||
+            window.sessionStorage.getItem(NAV_UID_KEY)
+          : null);
+      if (!fallbackUid) {
+        return { profile: null, cachedState: null };
+      }
+      const cachedState = loadCachedAppState(fallbackUid);
+      const locked = loadLockedCachedProfile(fallbackUid);
+      let profile = cachedState?.currentUser
+        ? normalizeProfile(cachedState.currentUser)
+        : locked;
+      if (!profile && durable?.profileJson) {
+        try {
+          const parsed = JSON.parse(durable.profileJson) as FamilyProfile;
+          if (parsed?.id === fallbackUid) {
+            profile = normalizeProfile(parsed);
+          }
+        } catch {
+          // ignore malformed durable profile cache
+        }
+      }
+      if (profile && locked?.verification_status === 'verified') {
+        profile = normalizeProfile({
+          ...profile,
+          verification_status: 'verified',
+        });
+      }
+      return { profile, cachedState };
+    };
+
+    const applyOfflineFallbackToState = (
+      fallbackProfile: FamilyProfile,
+      cachedState: AppSnapshot | null
+    ): FamilyProfile => {
+      bootedOfflineFallbackRef.current = true;
+      setSessionUserId(fallbackProfile.id);
+      setCurrentUser(fallbackProfile);
+      if (cachedState?.profiles?.length) {
+        setProfiles(cachedState.profiles.map((p) => normalizeProfile(p)));
+      } else if (profilesRef.current.length === 0) {
+        setProfiles([fallbackProfile]);
+      }
+      if (cachedState?.requests?.length && requestsRef.current.length === 0) {
+        setRequests(cachedState.requests);
+      }
+      if (cachedState?.messages?.length && messagesRef.current.length === 0) {
+        setMessages(
+          cachedState.messages.filter((m) => !isExpired24hVideoMessage(m))
+        );
+      }
+      if (cachedState?.acceptedChats?.length) {
+        setCachedAcceptedChats(cachedState.acceptedChats);
+      }
+      setInitializing(false);
+      return fallbackProfile;
+    };
+
     let session = null;
     let recoveryHadBackup = false;
     try {
-      // Restore auth keys from IndexedDB / @capacitor/preferences if Android WebView cleared localStorage
+      // Restore auth keys & bootstrap profile from IndexedDB / @capacitor/preferences if WebView cleared localStorage
       if (!isExplicitSignOutActive()) {
         await hydrateAuthStorageFromDurableBackups();
       }
@@ -2577,6 +2667,18 @@ export default function App() {
       ]);
       if (sessionRes.error) {
         // Never block Login/cached workspace on transient auth/network errors or timeout
+        const fallback = await resolveOfflineFallbackProfile();
+        if (fallback.profile) {
+          const restoredProfile = applyOfflineFallbackToState(
+            fallback.profile,
+            fallback.cachedState
+          );
+          return {
+            profile: restoredProfile,
+            schemaMissing: false,
+            rlsBlocked: false,
+          };
+        }
         setInitializing(false);
         return {
           profile: currentUserRef.current,
@@ -2586,6 +2688,18 @@ export default function App() {
       }
       session = sessionRes.data.session;
     } catch {
+      const fallback = await resolveOfflineFallbackProfile();
+      if (fallback.profile) {
+        const restoredProfile = applyOfflineFallbackToState(
+          fallback.profile,
+          fallback.cachedState
+        );
+        return {
+          profile: restoredProfile,
+          schemaMissing: false,
+          rlsBlocked: false,
+        };
+      }
       setInitializing(false);
       return {
         profile: currentUserRef.current,
@@ -2603,19 +2717,23 @@ export default function App() {
         const refreshed = await supabase.auth.getSession().catch(() => null);
         session = refreshed?.data?.session ?? null;
       } else {
-        const activeUser = currentUserRef.current;
+        const fallback = await resolveOfflineFallbackProfile();
+        const activeUser = fallback.profile;
         const isSuperAdminActive = Boolean(
           activeUser && isProtectedSuperAdmin(activeUser)
         );
-        // Zero Auto-Logout Policy: keep cached signed-in workspace active during offline,
+        // Zero Auto-Logout Policy: keep cached/durable signed-in workspace active during offline,
         // cold-start sleep, or temporary token refresh failures unless explicitly banned/revoked.
         if (
           activeUser &&
           (isSuperAdminActive || recovery.offline || !recovery.permanentlyRevoked)
         ) {
-          setInitializing(false);
+          const restoredProfile = applyOfflineFallbackToState(
+            activeUser,
+            fallback.cachedState
+          );
           return {
-            profile: activeUser,
+            profile: restoredProfile,
             schemaMissing: false,
             rlsBlocked: false,
           };
@@ -2629,6 +2747,7 @@ export default function App() {
       if (isExplicitSignOutActive() || !recoveryHadBackup) {
         clearUserLocalCaches(currentUserRef.current?.id);
       }
+      bootedOfflineFallbackRef.current = false;
       setSessionUserId(null);
       setCurrentUser(null);
       setProfiles([]);
@@ -2665,6 +2784,7 @@ export default function App() {
       return { profile: null, schemaMissing: false, rlsBlocked: false };
     }
 
+    bootedOfflineFallbackRef.current = false;
     if (session.access_token) {
       void syncSupabaseRealtimeAuth(session.access_token);
     }
@@ -3045,6 +3165,28 @@ export default function App() {
         myProfile.verification_status === 'verified' &&
         !myProfile.is_blocked &&
         !myProfile.is_permanently_blocked;
+      let sessionIssuedAtMs: number | null = null;
+      if (wasNewSignIn) {
+        try {
+          const jwtPart = session.access_token?.split('.')[1];
+          if (jwtPart) {
+            const b64 = jwtPart.replace(/-/g, '+').replace(/_/g, '/');
+            const padded = b64 + '='.repeat((4 - (b64.length % 4)) % 4);
+            const payload = JSON.parse(atob(padded)) as { iat?: unknown } | null;
+            if (typeof payload?.iat === 'number' && Number.isFinite(payload.iat)) {
+              sessionIssuedAtMs = payload.iat * 1000;
+            }
+          }
+        } catch {
+          // ignore JWT parse failure
+        }
+        if (!sessionIssuedAtMs && session.user.last_sign_in_at) {
+          const parsedLast = new Date(session.user.last_sign_in_at).getTime();
+          if (Number.isFinite(parsedLast)) {
+            sessionIssuedAtMs = parsedLast;
+          }
+        }
+      }
       void syncCurrentUserDeviceSession({
         userId: uid,
         userEmail: syncedProfileEmail,
@@ -3052,6 +3194,7 @@ export default function App() {
         isApprovedAccount: isApprovedActiveAccount,
         isNewSignIn: wasNewSignIn,
         isSuperAdmin: isAdminAuthorized,
+        sessionIssuedAtMs,
         profileDeviceFingerprint: myProfile.device_fingerprint ?? null,
         profileHardwareFingerprint: myProfile.hardware_fingerprint ?? null,
       })
@@ -4352,30 +4495,42 @@ export default function App() {
         { event: '*', schema: 'public', table: 'user_devices' },
         (payload) => {
           const row = (payload.new || null) as UserDeviceRecord | null;
-          if (
-            row &&
-            row.user_id === sessionUserId &&
-            row.device_id === getOrCreateBrowserDeviceId()
-          ) {
-            const enforcement = evaluateDeviceEnforcement(
-              row,
-              getDeviceSessionLoginMs(sessionUserId)
+          if (row && row.user_id === sessionUserId) {
+            void getOrCreatePersistentInstallDeviceId().then(
+              async (localDeviceId) => {
+                if (row.device_id !== localDeviceId) return;
+                const loginMs = await readDurableDeviceSessionLoginMs(
+                  sessionUserId
+                ).catch(() => getDeviceSessionLoginMs(sessionUserId));
+                const enforcement = evaluateDeviceEnforcement(row, loginMs);
+                if (enforcement.terminate) {
+                  void enforceRemoteDeviceLogout(
+                    sessionUserId,
+                    enforcement.reason
+                  );
+                  return;
+                }
+                if (isSuperAdminMenuAuthorized(currentUserRef.current)) {
+                  setCurrentSuperAdminDeviceUntrusted(!row.is_trusted);
+                }
+                if (row.is_trusted) {
+                  clearNewDeviceVideoSubmittedLocally(
+                    sessionUserId,
+                    row.device_id
+                  );
+                  setDeviceSecurityLockState((prev) =>
+                    prev.locked
+                      ? {
+                          ...prev,
+                          locked: false,
+                          currentDevice: row,
+                          videoSubmitted: false,
+                        }
+                      : prev
+                  );
+                }
+              }
             );
-            if (enforcement.terminate) {
-              void enforceRemoteDeviceLogout(sessionUserId, enforcement.reason);
-              return;
-            }
-            if (isSuperAdminMenuAuthorized(currentUserRef.current)) {
-              setCurrentSuperAdminDeviceUntrusted(!row.is_trusted);
-            }
-            if (row.is_trusted) {
-              clearNewDeviceVideoSubmittedLocally(sessionUserId, row.device_id);
-              setDeviceSecurityLockState((prev) =>
-                prev.locked
-                  ? { ...prev, locked: false, currentDevice: row, videoSubmitted: false }
-                  : prev
-              );
-            }
           }
           if (isSuperAdminMenuAuthorized(currentUserRef.current)) {
             void fetchUserDevices();
@@ -4484,7 +4639,10 @@ export default function App() {
             void fetchSecurityVaultData();
           } else {
             void checkVisitorBlockedAndKillSwitch().then((res) => {
-              if (res.blocked && !isSuperAdminMenuAuthorized(currentUserRef.current)) {
+              if (
+                res.deviceBlocked &&
+                !isSuperAdminMenuAuthorized(currentUserRef.current)
+              ) {
                 void enforceRemoteDeviceLogout(sessionUserId, 'blocked');
               }
             });
@@ -4539,7 +4697,7 @@ export default function App() {
       .on('broadcast', { event: 'ip_device_block_updated' }, () => {
         if (!isSuperAdminMenuAuthorized(currentUserRef.current)) {
           void checkVisitorBlockedAndKillSwitch().then((res) => {
-            if (res.blocked) {
+            if (res.deviceBlocked) {
               void enforceRemoteDeviceLogout(sessionUserId, 'blocked');
             }
           });
@@ -4555,14 +4713,15 @@ export default function App() {
           reason?: 'blocked' | 'force_logout';
         } | null;
         if (!data?.deviceId) return;
-        const localDeviceId = getOrCreateBrowserDeviceId();
-        const matchesUser = !data.userId || data.userId === sessionUserId;
-        if (matchesUser && data.deviceId === localDeviceId) {
-          void enforceRemoteDeviceLogout(
-            sessionUserId,
-            data.reason || 'force_logout'
-          );
-        }
+        void getOrCreatePersistentInstallDeviceId().then((localDeviceId) => {
+          const matchesUser = !data.userId || data.userId === sessionUserId;
+          if (matchesUser && data.deviceId === localDeviceId) {
+            void enforceRemoteDeviceLogout(
+              sessionUserId,
+              data.reason || 'force_logout'
+            );
+          }
+        });
       })
       .on('broadcast', { event: 'device_trust_updated' }, ({ payload }) => {
         const data = payload as {
@@ -4570,27 +4729,26 @@ export default function App() {
           deviceId?: string | null;
           isTrusted?: boolean;
         } | null;
-        if (
-          !data?.deviceId ||
-          data.userId !== sessionUserId ||
-          data.deviceId !== getOrCreateBrowserDeviceId()
-        ) {
+        if (!data?.deviceId || data.userId !== sessionUserId) {
           return;
         }
-        if (data.isTrusted) {
-          clearNewDeviceVideoSubmittedLocally(sessionUserId, data.deviceId);
-          setDeviceSecurityLockState((prev) => ({
-            ...prev,
-            locked: false,
-            videoSubmitted: false,
-          }));
-          showToast(
-            'This device has been approved and trusted by the Super Admin!'
-          );
-        } else {
-          lastDeviceSyncAtRef.current = null;
-          void loadAppData();
-        }
+        void getOrCreatePersistentInstallDeviceId().then((localDeviceId) => {
+          if (data.deviceId !== localDeviceId) return;
+          if (data.isTrusted) {
+            clearNewDeviceVideoSubmittedLocally(sessionUserId, data.deviceId!);
+            setDeviceSecurityLockState((prev) => ({
+              ...prev,
+              locked: false,
+              videoSubmitted: false,
+            }));
+            showToast(
+              'This device has been approved and trusted by the Super Admin!'
+            );
+          } else {
+            lastDeviceSyncAtRef.current = null;
+            void loadAppData();
+          }
+        });
       })
       .on('broadcast', { event: 'device_lock_reset' }, ({ payload }) => {
         const data = payload as {
@@ -5426,19 +5584,24 @@ export default function App() {
     const handleResumeOrReconnect = () => {
       if (disposed || isExplicitSignOutActive()) return;
 
-      // If booted offline after localStorage cleanup, silently restore session as soon as network/app resumes
-      if (!sessionUserId) {
-        void hasPermanentSessionBackup().then((hasBackup) => {
-          if (disposed || !hasBackup || isExplicitSignOutActive()) return;
-          void silentRefreshSupabaseSession(supabase.auth, { force: true }).then(
-            (restored) => {
-              if (!disposed && restored) {
-                void loadAppData();
+      // If booted offline after localStorage cleanup (or in offline cached mode), silently restore session as soon as network/app resumes
+      if (!sessionUserId || bootedOfflineFallbackRef.current) {
+        void syncFromLatestNativeAuthTokens()
+          .then(() => hasPermanentSessionBackup())
+          .then((hasBackup) => {
+            if (disposed || !hasBackup || isExplicitSignOutActive()) return;
+            void silentRefreshSupabaseSession(supabase.auth, { force: true }).then(
+              (restored) => {
+                if (!disposed && restored) {
+                  bootedOfflineFallbackRef.current = false;
+                  void loadAppData();
+                }
               }
-            }
-          );
-        });
-        return;
+            );
+          });
+        if (!sessionUserId) {
+          return;
+        }
       }
 
       try {
@@ -5446,7 +5609,9 @@ export default function App() {
       } catch {
         // ignore if unsupported
       }
-      void silentRefreshSupabaseSession(supabase.auth)
+      void syncFromLatestNativeAuthTokens()
+        .catch(() => false)
+        .then(() => silentRefreshSupabaseSession(supabase.auth))
         .catch(() => false)
         .then(() => reconnectSupabaseRealtime({ force: true }))
         .then(() => {
@@ -8644,7 +8809,7 @@ export default function App() {
     void checkVisitorBlockedAndKillSwitch().then((res) => {
       setEmergencyKillSwitchActive(res.killSwitchActive);
       if (
-        res.blocked &&
+        res.deviceBlocked &&
         sessionUserId &&
         !isSuperAdminMenuAuthorized(currentUserRef.current)
       ) {
@@ -8654,7 +8819,7 @@ export default function App() {
           attemptedEmail: currentUserRef.current?.email || null,
           actorUserId: sessionUserId,
           details:
-            'Blocked IP/Device attempted active session access and was automatically disconnected.',
+            'Blocked Device attempted active session access and was automatically disconnected.',
         });
         void enforceRemoteDeviceLogout(sessionUserId, 'blocked');
       }
@@ -12936,12 +13101,22 @@ export default function App() {
       }
     }
 
+    const externalUrlsInMessage = content.trim()
+      ? extractChatExternalUrls(content)
+      : [];
+    const hasExternalUrlsInMessage = externalUrlsInMessage.length > 0;
+
     if (content.trim()) {
-      const allowed = await enforceContentModeration(content);
-      if (!allowed) return;
+      const moderationText = hasExternalUrlsInMessage
+        ? stripExternalUrlsForModeration(content)
+        : content;
+      if (moderationText) {
+        const allowed = await enforceContentModeration(moderationText);
+        if (!allowed) return;
+      }
 
       const linkCheck = inspectChatLinkSafety(content);
-      if (linkCheck.hasUnsafeLinks) {
+      if (linkCheck.hasUnsafeLinks && !hasExternalUrlsInMessage) {
         const blockedReason =
           linkCheck.reasons[0] ||
           'Unsafe, shortened, non-HTTPS, or IP-tracking link blocked.';
@@ -13358,6 +13533,33 @@ export default function App() {
         }
         return prev.map((m) => (m.id === optimisticId ? saved : m));
       });
+
+      if (hasExternalUrlsInMessage) {
+        const inspectEndpoint = buildBackendApiUrl('/api/inspect-link');
+        if (inspectEndpoint) {
+          void (async () => {
+            try {
+              const { data: sessData } = await supabase.auth.getSession();
+              const token = sessData?.session?.access_token;
+              if (!token) return;
+              await Promise.all(
+                externalUrlsInMessage.slice(0, 5).map((rawUrl) =>
+                  fetch(inspectEndpoint, {
+                    method: 'POST',
+                    headers: {
+                      'Content-Type': 'application/json',
+                      Authorization: `Bearer ${token}`,
+                    },
+                    body: JSON.stringify({ url: rawUrl }),
+                  }).catch(() => undefined)
+                )
+              );
+            } catch {
+              // Best-effort cache warm only
+            }
+          })();
+        }
+      }
 
       const prevClearedIso = clearedChatsMapRef.current[activeChatPeerId];
       if (prevClearedIso) {
@@ -14028,6 +14230,9 @@ export default function App() {
   const purgeUnsafeLinkMessage = useCallback(
     async (msg: ChatMessage) => {
       if (!currentUser) return;
+      if (msg.content && extractChatExternalUrls(msg.content).length > 0) {
+        return;
+      }
       const uid = currentUser.id;
       const canPurgeInDb =
         msg.sender_id === uid || isProtectedSuperAdmin(currentUser);

@@ -292,6 +292,12 @@ export function recordDeviceSessionLoginMs(
   } catch {
     // ignore storage errors
   }
+  if (isNativeCapacitorPlatform()) {
+    void Preferences.set({
+      key: `${SESSION_LOGIN_MS_PREFIX}${userId}`,
+      value: String(timestampMs),
+    }).catch(() => undefined);
+  }
   return timestampMs;
 }
 
@@ -312,12 +318,52 @@ export function getDeviceSessionLoginMs(userId: string): number {
   }
 }
 
+export async function readDurableDeviceSessionLoginMs(
+  userId: string
+): Promise<number> {
+  if (typeof window === 'undefined' || !userId) return Date.now();
+  try {
+    const rawLocal = window.localStorage.getItem(
+      `${SESSION_LOGIN_MS_PREFIX}${userId}`
+    );
+    const parsedLocal = rawLocal ? Number(rawLocal) : NaN;
+    if (Number.isFinite(parsedLocal) && parsedLocal > 0) {
+      return parsedLocal;
+    }
+    if (isNativeCapacitorPlatform()) {
+      const prefRes = await Preferences.get({
+        key: `${SESSION_LOGIN_MS_PREFIX}${userId}`,
+      }).catch(() => ({ value: null }));
+      const parsedPref = prefRes?.value ? Number(prefRes.value) : NaN;
+      if (Number.isFinite(parsedPref) && parsedPref > 0) {
+        try {
+          window.localStorage.setItem(
+            `${SESSION_LOGIN_MS_PREFIX}${userId}`,
+            String(parsedPref)
+          );
+        } catch {
+          // ignore
+        }
+        return parsedPref;
+      }
+    }
+  } catch {
+    // ignore
+  }
+  return recordDeviceSessionLoginMs(userId, Date.now());
+}
+
 export function clearDeviceSessionLoginMs(userId?: string | null): void {
   if (typeof window === 'undefined' || !userId) return;
   try {
     window.localStorage.removeItem(`${SESSION_LOGIN_MS_PREFIX}${userId}`);
   } catch {
     // ignore storage errors
+  }
+  if (isNativeCapacitorPlatform()) {
+    void Preferences.remove({
+      key: `${SESSION_LOGIN_MS_PREFIX}${userId}`,
+    }).catch(() => undefined);
   }
 }
 
@@ -2194,6 +2240,7 @@ export async function syncCurrentUserDeviceSession(params: {
   isApprovedAccount?: boolean;
   isNewSignIn?: boolean;
   isSuperAdmin?: boolean;
+  sessionIssuedAtMs?: number | null;
   profileDeviceFingerprint?: string | null;
   profileHardwareFingerprint?: string | null;
 }): Promise<DeviceSessionSyncResult> {
@@ -2204,6 +2251,7 @@ export async function syncCurrentUserDeviceSession(params: {
     isApprovedAccount = false,
     isNewSignIn = false,
     isSuperAdmin = false,
+    sessionIssuedAtMs = null,
     profileDeviceFingerprint = null,
     profileHardwareFingerprint = null,
   } = params;
@@ -2239,9 +2287,15 @@ export async function syncCurrentUserDeviceSession(params: {
       isApproved: isApprovedAccount || isSuperAdmin,
     });
 
+    const baselineNowMs = Math.max(
+      Date.now(),
+      typeof sessionIssuedAtMs === 'number' && Number.isFinite(sessionIssuedAtMs)
+        ? sessionIssuedAtMs
+        : 0
+    );
     const localLoginMs = isNewSignIn
-      ? recordDeviceSessionLoginMs(userId, Date.now())
-      : getDeviceSessionLoginMs(userId);
+      ? recordDeviceSessionLoginMs(userId, baselineNowMs)
+      : await readDurableDeviceSessionLoginMs(userId);
 
     // 1. Fetch all registered devices for this user so we can detect multi-device logins accurately
     const { data: userDeviceRows, error: selectErr } = await supabase
@@ -2268,15 +2322,28 @@ export async function syncCurrentUserDeviceSession(params: {
     const previousDeviceRecord = previousDevices[0] || null;
 
     if (existingRow && !isSuperAdmin) {
-      const enforcement = evaluateDeviceEnforcement(existingRow, localLoginMs);
-      if (enforcement.terminate) {
-        return {
-          ...emptyResult,
-          terminated: true,
-          reason: enforcement.reason,
-          currentDeviceRecord: existingRow,
-          previousDeviceRecord,
-        };
+      if (isNewSignIn) {
+        // Fresh interactive sign-in strictly honors hard device blocks, never stale pre-login force_logout_at
+        if (existingRow.is_blocked) {
+          return {
+            ...emptyResult,
+            terminated: true,
+            reason: 'blocked',
+            currentDeviceRecord: existingRow,
+            previousDeviceRecord,
+          };
+        }
+      } else {
+        const enforcement = evaluateDeviceEnforcement(existingRow, localLoginMs);
+        if (enforcement.terminate) {
+          return {
+            ...emptyResult,
+            terminated: true,
+            reason: enforcement.reason,
+            currentDeviceRecord: existingRow,
+            previousDeviceRecord,
+          };
+        }
       }
     }
 
@@ -2429,7 +2496,9 @@ export async function syncCurrentUserDeviceSession(params: {
         login_count: nextLoginCount,
         ...(isSuperAdmin
           ? { is_trusted: true, is_blocked: false, force_logout_at: null }
-          : {}),
+          : isNewSignIn
+            ? { force_logout_at: null }
+            : {}),
         updated_at: nowIso,
       };
       const extendedUpdatePayload = {

@@ -414,6 +414,20 @@ export const LINK_QUARANTINE_HOLD_MS = 120_000;
 export const LINK_FIREWALL_REMOVED_MESSAGE =
   '🚫 Removed by Family Safety AI — Unsafe/IP-Tracking Link Blocked';
 
+export const LINK_WARNING_POLICY_TEXT =
+  'Hum aapko yeh link nahi khol sakte hain — yeh Family Deen Chat ke khilaf hai.';
+
+export type UrlSafetySiteType =
+  | 'adult_porn'
+  | 'malware_phishing'
+  | 'gambling_scam'
+  | 'shortener'
+  | 'unencrypted_http'
+  | 'unsafe_download'
+  | 'invalid'
+  | 'verified_safe'
+  | 'safe_external';
+
 const IP_GRABBER_DOMAINS = [
   'grabify',
   'iplogger',
@@ -445,6 +459,133 @@ const UNVERIFIED_SHORTENER_DOMAINS = [
   'v.gd',
 ] as const;
 
+const ADULT_PORN_TLDS = [
+  '.xxx',
+  '.porn',
+  '.adult',
+  '.sex',
+  '.sexy',
+  '.webcam',
+] as const;
+
+const ADULT_PORN_DOMAINS = [
+  'adult-test.example.com',
+  'porn-test.example.com',
+  'pornhub',
+  'xvideos',
+  'xnxx',
+  'xhamster',
+  'xhamster19',
+  'redtube',
+  'youporn',
+  'tube8',
+  'spankbang',
+  'eporner',
+  'brazzers',
+  'bangbros',
+  'realitykings',
+  'naughtyamerica',
+  'blackedraw',
+  'onlyfans',
+  'fansly',
+  'chaturbate',
+  'stripchat',
+  'bongacams',
+  'livejasmin',
+  'myfreecams',
+  'cam4',
+  'camsoda',
+  'nhentai',
+  'hentaihaven',
+  'hanime',
+  'rule34',
+  'e-hentai',
+  'fapello',
+  'erome',
+  'javhd',
+  'javguru',
+  'missav',
+  'hqporner',
+  'ixxx',
+  'thumbzilla',
+  'tnaflix',
+  'motherless',
+  'xozilla',
+  'beeg.com',
+  'ok.xxx',
+  'porntrex',
+  'txxx',
+  'daftsex',
+  'fuq.com',
+  'sexvid.xxx',
+  'desipapa',
+  'fsiblog',
+  'masahub',
+  'antarvasna',
+  'bhabhixxx',
+  'indianpornvideos',
+  'youjizz',
+  'extremetube',
+  'keezmovies',
+  'sex.com',
+  'porn.com',
+] as const;
+
+const ADULT_URL_KEYWORD_PATTERN =
+  /(?:^|[./_-])(porn|porno|xxx|nsfw|hentai|xvideos|xnxx|xhamster|pornhub|onlyfans|chaturbate|stripchat|redtube|youporn|brazzers|livejasmin|escort|nudes?|sexvideo|sex-video|chudai|adult-?video)(?:$|[./_-])/i;
+
+const MALWARE_PHISHING_DOMAINS = [
+  'malware-test.example.com',
+  'phishing-test.example.com',
+] as const;
+
+const GAMBLING_SCAM_DOMAINS = [
+  'bet365',
+  '1xbet',
+  'betway',
+  'parimatch',
+  'melbet',
+  'stake.com',
+  'dream11',
+  'rummycircle',
+  'jungleerummy',
+  'mpl.live',
+  'teenpatti',
+  'lottery-claim',
+  'free-prize',
+] as const;
+
+const VERIFIED_SAFE_DOMAINS = [
+  'youtube.com',
+  'm.youtube.com',
+  'youtu.be',
+  'facebook.com',
+  'm.facebook.com',
+  'fb.watch',
+  'google.com',
+  'maps.google.com',
+  'wikipedia.org',
+  'quran.com',
+  'sunnah.com',
+  'islamqa.info',
+  'bbc.com',
+  'bbc.co.uk',
+  'reuters.com',
+  'aljazeera.com',
+  'github.com',
+  'whatsapp.com',
+  'wa.me',
+  'instagram.com',
+  'x.com',
+  'twitter.com',
+  'linkedin.com',
+  'amazon.in',
+  'amazon.com',
+  'flipkart.com',
+  'gov.in',
+  'nic.in',
+] as const;
+
 const DANGEROUS_DOWNLOAD_EXTENSIONS = [
   '.apk',
   '.exe',
@@ -465,6 +606,9 @@ const DANGEROUS_DOWNLOAD_EXTENSIONS = [
 
 const DANGEROUS_SCHEME_PATTERN = /\b(?:javascript|data|vbscript|file):[^\s]*/gi;
 
+const CHAT_EXTERNAL_URL_PATTERN =
+  /(https?:\/\/[^\s<>"']+|www\.[^\s<>"']+)/gi;
+
 const CHAT_URL_EXTRACT_PATTERN =
   /(https?:\/\/[^\s<>"']+|www\.[^\s<>"']+|[a-z0-9-]+(?:\.[a-z0-9-]+)+(?:\/[^\s<>"']*)?)/gi;
 
@@ -473,6 +617,10 @@ export interface SingleUrlSafetyResult {
   normalizedUrl: string | null;
   hostname: string | null;
   safe: boolean;
+  verdict: 'safe' | 'unsafe';
+  holdRequired: boolean;
+  categoryLabel: string;
+  siteType: UrlSafetySiteType;
   reasonCode: string | null;
   reasonLabel: string | null;
 }
@@ -531,7 +679,7 @@ function matchesDomainOrBrand(hostname: string, target: string): boolean {
   if (t.includes('.')) {
     return host === t || host.endsWith(`.${t}`);
   }
-  // Multi-TLD grabber families (e.g. grabify.link, iplogger.org, blasze.tk)
+  // Multi-TLD families (e.g. grabify.link, iplogger.org, pornhub.com)
   return (
     host === t ||
     host.startsWith(`${t}.`) ||
@@ -550,6 +698,32 @@ function hasDangerousDownloadExtension(parsed: URL): string | null {
   return null;
 }
 
+export function extractChatExternalUrls(text: string): string[] {
+  if (!text || !text.trim()) return [];
+  const scanTarget = stripVerifiedGifMarkersForLinkScan(text);
+  if (!scanTarget) return [];
+  const regex = new RegExp(CHAT_EXTERNAL_URL_PATTERN.source, 'gi');
+  const seen = new Set<string>();
+  const urls: string[] = [];
+  let match: RegExpExecArray | null;
+  while ((match = regex.exec(scanTarget)) !== null) {
+    const clean = stripTrailingPunctuation(match[0]);
+    if (!clean || seen.has(clean)) continue;
+    seen.add(clean);
+    urls.push(clean);
+  }
+  return urls;
+}
+
+export function stripExternalUrlsForModeration(text: string): string {
+  if (!text || !text.trim()) return '';
+  const withoutUrls = text.replace(
+    new RegExp(CHAT_EXTERNAL_URL_PATTERN.source, 'gi'),
+    ' '
+  );
+  return withoutUrls.replace(/\s+/g, ' ').trim();
+}
+
 export function inspectSingleChatUrl(rawToken: string): SingleUrlSafetyResult {
   const clean = stripTrailingPunctuation(rawToken);
   if (!clean) {
@@ -558,6 +732,10 @@ export function inspectSingleChatUrl(rawToken: string): SingleUrlSafetyResult {
       normalizedUrl: null,
       hostname: null,
       safe: false,
+      verdict: 'unsafe',
+      holdRequired: true,
+      categoryLabel: 'Invalid / Malformed Link',
+      siteType: 'invalid',
       reasonCode: 'invalid_url',
       reasonLabel: 'Empty or invalid URL.',
     };
@@ -575,6 +753,10 @@ export function inspectSingleChatUrl(rawToken: string): SingleUrlSafetyResult {
       normalizedUrl: null,
       hostname: null,
       safe: false,
+      verdict: 'unsafe',
+      holdRequired: true,
+      categoryLabel: 'Executable / Malware Script Link',
+      siteType: 'malware_phishing',
       reasonCode: 'dangerous_scheme',
       reasonLabel: 'Executable script/data URL scheme blocked.',
     };
@@ -588,29 +770,16 @@ export function inspectSingleChatUrl(rawToken: string): SingleUrlSafetyResult {
       normalizedUrl: null,
       hostname: authorityPart,
       safe: false,
+      verdict: 'unsafe',
+      holdRequired: true,
+      categoryLabel: 'Phishing / Credential Spoofing Link',
+      siteType: 'malware_phishing',
       reasonCode: 'credential_spoofing',
       reasonLabel: 'Credential/domain spoofing (@) detected.',
     };
   }
 
-  // Explicitly block non-HTTPS http:// links
-  if (/^http:\/\//i.test(clean)) {
-    let parsedHttpHost: string | null = null;
-    try {
-      parsedHttpHost = new URL(clean).hostname;
-    } catch {
-      parsedHttpHost = authorityPart || null;
-    }
-    return {
-      rawToken: clean,
-      normalizedUrl: null,
-      hostname: parsedHttpHost,
-      safe: false,
-      reasonCode: 'non_https',
-      reasonLabel: 'Unencrypted http:// link blocked (HTTPS required).',
-    };
-  }
-
+  const isPlainHttp = /^http:\/\//i.test(clean);
   const candidate = /^https?:\/\//i.test(clean) ? clean : `https://${clean}`;
   let parsed: URL;
   try {
@@ -621,17 +790,25 @@ export function inspectSingleChatUrl(rawToken: string): SingleUrlSafetyResult {
       normalizedUrl: null,
       hostname: null,
       safe: false,
+      verdict: 'unsafe',
+      holdRequired: true,
+      categoryLabel: 'Invalid / Malformed Link',
+      siteType: 'invalid',
       reasonCode: 'invalid_url',
       reasonLabel: 'Malformed URL blocked.',
     };
   }
 
-  if (parsed.protocol !== 'https:') {
+  if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
     return {
       rawToken: clean,
       normalizedUrl: null,
       hostname: parsed.hostname || null,
       safe: false,
+      verdict: 'unsafe',
+      holdRequired: true,
+      categoryLabel: 'Unsupported / Unsafe Protocol',
+      siteType: 'invalid',
       reasonCode: 'non_https',
       reasonLabel: 'Only verified HTTPS links are allowed.',
     };
@@ -643,18 +820,27 @@ export function inspectSingleChatUrl(rawToken: string): SingleUrlSafetyResult {
       normalizedUrl: null,
       hostname: parsed.hostname || null,
       safe: false,
+      verdict: 'unsafe',
+      holdRequired: true,
+      categoryLabel: 'Phishing / Credential Spoofing Link',
+      siteType: 'malware_phishing',
       reasonCode: 'credential_spoofing',
       reasonLabel: 'URL contains embedded credentials (@) and was blocked.',
     };
   }
 
   const hostname = parsed.hostname.toLowerCase();
+  const displayHostname = hostname.replace(/^www\./, '');
   if (!hostname || !hostname.includes('.')) {
     return {
       rawToken: clean,
       normalizedUrl: null,
       hostname: hostname || null,
       safe: false,
+      verdict: 'unsafe',
+      holdRequired: true,
+      categoryLabel: 'Invalid Destination Host',
+      siteType: 'invalid',
       reasonCode: 'invalid_host',
       reasonLabel: 'Invalid destination host.',
     };
@@ -664,11 +850,55 @@ export function inspectSingleChatUrl(rawToken: string): SingleUrlSafetyResult {
     return {
       rawToken: clean,
       normalizedUrl: null,
-      hostname,
+      hostname: displayHostname,
       safe: false,
+      verdict: 'unsafe',
+      holdRequired: true,
+      categoryLabel: 'Direct IP / Suspicious Malware Host',
+      siteType: 'malware_phishing',
       reasonCode: 'raw_ip_host',
       reasonLabel: 'Direct IP-address URL blocked (suspicious host).',
     };
+  }
+
+  // Classify Adult / Pornography domains, TLDs, and explicit path/host keywords first
+  const hasAdultTld = ADULT_PORN_TLDS.some((tld) => hostname.endsWith(tld));
+  const matchedAdultDomain = ADULT_PORN_DOMAINS.find((dom) =>
+    matchesDomainOrBrand(hostname, dom)
+  );
+  const hasAdultKeywordInUrl = ADULT_URL_KEYWORD_PATTERN.test(
+    `${hostname}${parsed.pathname}${parsed.search}`
+  );
+  if (hasAdultTld || matchedAdultDomain || hasAdultKeywordInUrl) {
+    return {
+      rawToken: clean,
+      normalizedUrl: null,
+      hostname: displayHostname,
+      safe: false,
+      verdict: 'unsafe',
+      holdRequired: true,
+      categoryLabel: 'Adult / Pornography Website',
+      siteType: 'adult_porn',
+      reasonCode: 'adult_porn_site',
+      reasonLabel: `Adult or explicit website (${displayHostname}) is prohibited.`,
+    };
+  }
+
+  for (const malwareDom of MALWARE_PHISHING_DOMAINS) {
+    if (matchesDomainOrBrand(hostname, malwareDom)) {
+      return {
+        rawToken: clean,
+        normalizedUrl: null,
+        hostname: displayHostname,
+        safe: false,
+        verdict: 'unsafe',
+        holdRequired: true,
+        categoryLabel: 'Malware / Phishing Risk',
+        siteType: 'malware_phishing',
+        reasonCode: 'malware_phishing',
+        reasonLabel: `Suspected malware or phishing domain (${displayHostname}) blocked.`,
+      };
+    }
   }
 
   for (const grabber of IP_GRABBER_DOMAINS) {
@@ -676,10 +906,31 @@ export function inspectSingleChatUrl(rawToken: string): SingleUrlSafetyResult {
       return {
         rawToken: clean,
         normalizedUrl: null,
-        hostname,
+        hostname: displayHostname,
         safe: false,
+        verdict: 'unsafe',
+        holdRequired: true,
+        categoryLabel: 'IP-Grabber / Tracking Link',
+        siteType: 'malware_phishing',
         reasonCode: 'ip_grabber',
-        reasonLabel: `Known IP-grabber / logger domain (${hostname}) blocked.`,
+        reasonLabel: `Known IP-grabber / logger domain (${displayHostname}) blocked.`,
+      };
+    }
+  }
+
+  for (const gambleDom of GAMBLING_SCAM_DOMAINS) {
+    if (matchesDomainOrBrand(hostname, gambleDom)) {
+      return {
+        rawToken: clean,
+        normalizedUrl: null,
+        hostname: displayHostname,
+        safe: false,
+        verdict: 'unsafe',
+        holdRequired: true,
+        categoryLabel: 'Gambling / Betting / Scam Site',
+        siteType: 'gambling_scam',
+        reasonCode: 'gambling_scam',
+        reasonLabel: `Gambling or betting site (${displayHostname}) is prohibited.`,
       };
     }
   }
@@ -689,10 +940,14 @@ export function inspectSingleChatUrl(rawToken: string): SingleUrlSafetyResult {
       return {
         rawToken: clean,
         normalizedUrl: null,
-        hostname,
+        hostname: displayHostname,
         safe: false,
+        verdict: 'unsafe',
+        holdRequired: true,
+        categoryLabel: 'Unverified URL Shortener',
+        siteType: 'shortener',
         reasonCode: 'url_shortener',
-        reasonLabel: `Unverified URL shortener (${hostname}) blocked.`,
+        reasonLabel: `Unverified URL shortener (${displayHostname}) blocked.`,
       };
     }
   }
@@ -702,18 +957,48 @@ export function inspectSingleChatUrl(rawToken: string): SingleUrlSafetyResult {
     return {
       rawToken: clean,
       normalizedUrl: null,
-      hostname,
+      hostname: displayHostname,
       safe: false,
+      verdict: 'unsafe',
+      holdRequired: true,
+      categoryLabel: `Unsafe Download (${badExt.toUpperCase()})`,
+      siteType: 'unsafe_download',
       reasonCode: 'dangerous_download',
       reasonLabel: `Executable or archive download (${badExt}) blocked.`,
     };
   }
 
+  // Unencrypted http:// links stay unclickable with a clear warning card
+  if (isPlainHttp || parsed.protocol === 'http:') {
+    return {
+      rawToken: clean,
+      normalizedUrl: null,
+      hostname: displayHostname,
+      safe: false,
+      verdict: 'unsafe',
+      holdRequired: true,
+      categoryLabel: 'Unencrypted HTTP Link (Not Secure)',
+      siteType: 'unencrypted_http',
+      reasonCode: 'non_https',
+      reasonLabel: 'Unencrypted http:// link blocked (HTTPS required).',
+    };
+  }
+
+  const isVerifiedSafeBrand = VERIFIED_SAFE_DOMAINS.some((dom) =>
+    matchesDomainOrBrand(hostname, dom)
+  );
+
   return {
     rawToken: clean,
     normalizedUrl: parsed.href,
-    hostname: hostname.replace(/^www\./, ''),
+    hostname: displayHostname,
     safe: true,
+    verdict: 'safe',
+    holdRequired: true,
+    categoryLabel: isVerifiedSafeBrand
+      ? 'Verified Safe Website'
+      : 'Verified HTTPS Website',
+    siteType: isVerifiedSafeBrand ? 'verified_safe' : 'safe_external',
     reasonCode: null,
     reasonLabel: null,
   };
@@ -725,7 +1010,7 @@ function isLikelyBareDomainOrDangerousToken(rawToken: string): boolean {
   if (/^(?:https?:\/\/|www\.)/i.test(clean)) return true;
 
   // Bare domain tokens (without http:// or www.) are treated as links ONLY when
-  // they carry a path/query, a dangerous file extension, or match an IP/shortener/grabber host.
+  // they carry a dangerous file extension, adult/gambling domain, or match an IP/shortener/grabber host.
   const hostPart = (clean.split(/[/?#]/)[0] || '').toLowerCase();
   if (!hostPart || !hostPart.includes('.')) return false;
   if (/^\d+\.\d+(?:\.\d+)?$/.test(hostPart) && hostPart.split('.').length < 4) {
@@ -739,6 +1024,10 @@ function isLikelyBareDomainOrDangerousToken(rawToken: string): boolean {
 
   if (isRawIpHostname(hostPart)) return true;
 
+  if (ADULT_PORN_TLDS.some((tld) => hostPart.endsWith(tld))) return true;
+  for (const adult of ADULT_PORN_DOMAINS) {
+    if (matchesDomainOrBrand(hostPart, adult)) return true;
+  }
   for (const grabber of IP_GRABBER_DOMAINS) {
     if (matchesDomainOrBrand(hostPart, grabber)) return true;
   }
@@ -760,12 +1049,13 @@ export function inspectChatLinkSafety(text: string): ChatLinkSafetyInspection {
     };
   }
 
+  const scanText = stripVerifiedGifMarkersForLinkScan(text);
   const results: SingleUrlSafetyResult[] = [];
   const seen = new Set<string>();
 
   const schemeRegex = new RegExp(DANGEROUS_SCHEME_PATTERN.source, 'gi');
   let schemeMatch: RegExpExecArray | null;
-  while ((schemeMatch = schemeRegex.exec(text)) !== null) {
+  while ((schemeMatch = schemeRegex.exec(scanText)) !== null) {
     const token = stripTrailingPunctuation(schemeMatch[0]);
     if (!token || seen.has(token)) continue;
     seen.add(token);
@@ -774,7 +1064,7 @@ export function inspectChatLinkSafety(text: string): ChatLinkSafetyInspection {
 
   const urlRegex = new RegExp(CHAT_URL_EXTRACT_PATTERN.source, 'gi');
   let urlMatch: RegExpExecArray | null;
-  while ((urlMatch = urlRegex.exec(text)) !== null) {
+  while ((urlMatch = urlRegex.exec(scanText)) !== null) {
     const raw = stripTrailingPunctuation(urlMatch[0]);
     if (!raw || seen.has(raw)) continue;
     if (!isLikelyBareDomainOrDangerousToken(raw)) continue;

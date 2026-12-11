@@ -749,7 +749,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
 
         if (data.user && !emailConfirmed) {
           setPendingConfirmEmail(trimmedEmail);
-          await supabase.auth.signOut();
+          await supabase.auth.signOut({ scope: 'local' });
           throw new Error(
             'Email confirmation is strictly required before entering Family Deen Chat. Please click the verification link in your inbox.'
           );
@@ -973,7 +973,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
           if (!uploadedAvatarUrl && avatarPreview) {
             savePendingSignupAvatar(trimmedEmail, avatarPreview);
           }
-          await supabase.auth.signOut();
+          await supabase.auth.signOut({ scope: 'local' });
         } else if (avatarPreview) {
           // Supabase email confirmation returned session: null — store compressed photo locally so it auto-uploads on first verified sign-in
           savePendingSignupAvatar(trimmedEmail, avatarPreview);

@@ -118,6 +118,13 @@ interface ScreenSecurityPluginInterface {
   }): Promise<{ saved?: boolean }>;
   authStorageRemove(options: { key: string }): Promise<{ removed?: boolean }>;
   authStorageClear(): Promise<{ cleared?: boolean }>;
+  getLatestNativeAuthTokens(): Promise<{
+    userId?: string | null;
+    accessToken?: string | null;
+    refreshToken?: string | null;
+    expiresAtMs?: number;
+    updatedAtMs?: number;
+  }>;
   startEmergencySiren(options: {
     title?: string;
     body?: string;
@@ -2631,6 +2638,52 @@ export async function nativeAuthStorageClear(): Promise<void> {
     await ScreenSecurity.authStorageClear();
   } catch {
     // non-fatal
+  }
+}
+
+export interface NativeLatestAuthTokens {
+  userId: string | null;
+  accessToken: string | null;
+  refreshToken: string | null;
+  expiresAtMs: number;
+  updatedAtMs: number;
+}
+
+export async function getLatestNativeAuthTokens(): Promise<NativeLatestAuthTokens | null> {
+  if (!isNativeAndroidApk() || !isCapacitorPluginAvailable('ScreenSecurity')) {
+    return null;
+  }
+  try {
+    const res = await ScreenSecurity.getLatestNativeAuthTokens();
+    const accessToken =
+      typeof res?.accessToken === 'string' && res.accessToken.trim()
+        ? res.accessToken.trim()
+        : null;
+    const refreshToken =
+      typeof res?.refreshToken === 'string' && res.refreshToken.trim()
+        ? res.refreshToken.trim()
+        : null;
+    if (!accessToken || !refreshToken) {
+      return null;
+    }
+    return {
+      userId:
+        typeof res?.userId === 'string' && res.userId.trim()
+          ? res.userId.trim()
+          : null,
+      accessToken,
+      refreshToken,
+      expiresAtMs:
+        typeof res?.expiresAtMs === 'number' && Number.isFinite(res.expiresAtMs)
+          ? res.expiresAtMs
+          : 0,
+      updatedAtMs:
+        typeof res?.updatedAtMs === 'number' && Number.isFinite(res.updatedAtMs)
+          ? res.updatedAtMs
+          : 0,
+    };
+  } catch {
+    return null;
   }
 }
 

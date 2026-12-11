@@ -8,6 +8,7 @@ import {
   registerNativeAuthStorageBridge,
 } from './authPersistence';
 import {
+  getLatestNativeAuthTokens,
   isNativeAndroidApk,
   nativeAuthStorageClear,
   nativeAuthStorageGet,
@@ -75,6 +76,7 @@ if (isNativeAndroidApk()) {
     setItem: nativeAuthStorageSet,
     removeItem: nativeAuthStorageRemove,
     clear: nativeAuthStorageClear,
+    getLatestTokens: getLatestNativeAuthTokens,
   });
 }
 
@@ -86,7 +88,7 @@ export const supabase = createClient(SUPABASE_URL, SUPABASE_ANON_KEY, {
     autoRefreshToken: true,
     storage: safeWebStorage,
     detectSessionInUrl: !isCapacitorNativeRuntime,
-    ...(isCapacitorNativeRuntime ? { lock: capacitorSafeAuthLock } : {}),
+    lock: capacitorSafeAuthLock,
   },
   realtime: {
     heartbeatIntervalMs: 15_000,
