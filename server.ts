@@ -4049,6 +4049,348 @@ Return valid JSON only.`,
     }
   });
 
+  interface TranscribeVoiceRequestBody {
+    audioBase64?: string;
+    audioUrl?: string;
+    mimeType?: string;
+  }
+
+  const MAX_TRANSCRIBE_AUDIO_BYTES = 5 * 1024 * 1024;
+  const VOICE_TRANSCRIPTION_TIMEOUT_MS = 18_000;
+  const VOICE_TRANSCRIPTION_CANDIDATE_MODELS = [
+    'gemini-2.5-transcribe',
+    'gemini-3.5-transcribe',
+    'gemini-4-hydrogen',
+  ] as const;
+
+  const normalizeAudioMimeType = (raw?: string): string => {
+    const cleaned = String(raw || '')
+      .split(';')[0]
+      .trim()
+      .toLowerCase();
+    if (cleaned === 'audio/x-m4a' || cleaned === 'audio/m4a') return 'audio/mp4';
+    if (cleaned === 'audio/mp3') return 'audio/mpeg';
+    if (
+      cleaned === 'audio/webm' ||
+      cleaned === 'audio/ogg' ||
+      cleaned === 'audio/mp4' ||
+      cleaned === 'audio/mpeg' ||
+      cleaned === 'audio/wav' ||
+      cleaned === 'audio/aac' ||
+      cleaned === 'audio/flac'
+    ) {
+      return cleaned;
+    }
+    return 'audio/webm';
+  };
+
+  async function resolveAudioInlineData(
+    body: TranscribeVoiceRequestBody
+  ): Promise<{ data: string; mimeType: string }> {
+    const rawBase64 =
+      typeof body.audioBase64 === 'string' ? body.audioBase64.trim() : '';
+    const fallbackMime = normalizeAudioMimeType(body.mimeType);
+
+    if (rawBase64) {
+      const dataUrlMatch = /^data:(audio\/[a-zA-Z0-9.+-]+)(?:;[^,]*)?;base64,(.+)$/i.exec(
+        rawBase64
+      );
+      const mimeType = dataUrlMatch
+        ? normalizeAudioMimeType(dataUrlMatch[1])
+        : fallbackMime;
+      const base64Data = (dataUrlMatch ? dataUrlMatch[2] : rawBase64).replace(
+        /\s+/g,
+        ''
+      );
+      if (!base64Data) {
+        throw new Error('Audio payload is empty.');
+      }
+      const decodedBytes = Buffer.from(base64Data, 'base64').byteLength;
+      if (decodedBytes === 0 || decodedBytes > MAX_TRANSCRIBE_AUDIO_BYTES) {
+        throw new Error('Voice note is empty or exceeds the 5 MB transcription limit.');
+      }
+      return {
+        mimeType,
+        data: base64Data,
+      };
+    }
+
+    const audioUrl =
+      typeof body.audioUrl === 'string' ? body.audioUrl.trim() : '';
+    if (audioUrl) {
+      let parsedUrl: URL;
+      try {
+        parsedUrl = new URL(audioUrl);
+      } catch {
+        throw new Error('Invalid audioUrl.');
+      }
+
+      const supabaseHost = (() => {
+        try {
+          return new URL(SUPABASE_URL).hostname.toLowerCase();
+        } catch {
+          return '';
+        }
+      })();
+      const hostname = parsedUrl.hostname.toLowerCase();
+      const isPrivateOrLoopback =
+        hostname === 'localhost' ||
+        hostname === '127.0.0.1' ||
+        hostname === '0.0.0.0' ||
+        hostname === '::1' ||
+        hostname === '[::1]' ||
+        hostname === '169.254.169.254' ||
+        /^127\./.test(hostname) ||
+        /^10\./.test(hostname) ||
+        /^192\.168\./.test(hostname) ||
+        /^169\.254\./.test(hostname) ||
+        /^172\.(1[6-9]|2\d|3[0-1])\./.test(hostname);
+      const isAllowedHost = supabaseHost
+        ? hostname === supabaseHost
+        : hostname.endsWith('.supabase.co') || hostname.endsWith('.supabase.in');
+
+      if (
+        parsedUrl.protocol !== 'https:' ||
+        isPrivateOrLoopback ||
+        !isAllowedHost ||
+        !parsedUrl.pathname.startsWith('/storage/v1/object/')
+      ) {
+        throw new Error('Unsupported or disallowed audioUrl host.');
+      }
+
+      const audioResp = await fetch(parsedUrl.toString(), {
+        redirect: 'error',
+        signal: AbortSignal.timeout(9_000),
+      });
+      if (!audioResp.ok) {
+        throw new Error(`Unable to fetch voice note (${audioResp.status}).`);
+      }
+
+      const headerContentType = audioResp.headers.get('content-type') || '';
+      const headerMime = headerContentType.split(';')[0].trim().toLowerCase();
+      const mimeType = headerMime.startsWith('audio/')
+        ? normalizeAudioMimeType(headerMime)
+        : fallbackMime;
+
+      const arrayBuf = await audioResp.arrayBuffer();
+      if (
+        arrayBuf.byteLength === 0 ||
+        arrayBuf.byteLength > MAX_TRANSCRIBE_AUDIO_BYTES
+      ) {
+        throw new Error('Voice note is empty or exceeds the 5 MB transcription limit.');
+      }
+      return {
+        mimeType,
+        data: Buffer.from(arrayBuf).toString('base64'),
+      };
+    }
+
+    throw new Error('Missing audioBase64 or valid audioUrl.');
+  }
+
+  const VOICE_TRANSCRIPTION_PROMPT = `You are a highly accurate multilingual audio transcription engine for an Indian family chat application.
+Listen carefully to the attached voice note and isolate ONLY the primary foreground speaker—ignore background fan, traffic, wind, TV, or ambient room noise.
+
+LANGUAGE & DIALECT RULES:
+1. Accurately recognize and transcribe regional Indian languages & dialects including: Maithili (मैथिली), Bhojpuri (भोजपुरी), Angika (अंगिका), Hindi (हिन्दी), Malayalam (മലയാളം), Urdu-accented Hindi, English, and Hinglish (code-switched Hindi + English).
+2. Preserve native dialect words, honorifics, particles, and Indian family terms verbatim (for example: raur, hamar, tohara, achi, kathi, kahaichhi, enthu, chetta, chechi, nanna, abbu, ammi, chacha, dadi, bhaiya, didi) rather than rewriting them into stiff formal Standard Hindi or translating them into English.
+3. Format clean, punctuated, readable text in the natural script:
+   - Use Devanagari script for Maithili, Bhojpuri, Angika, and Hindi.
+   - Use Malayalam script for Malayalam.
+   - Use natural Latin/Hinglish script when predominantly English or Hinglish.
+4. NOISE & SILENCE GUARD: If the audio contains only pure static, silence, wind, or completely unintelligible noise with no clear speech, DO NOT guess or hallucinate words; set transcript strictly to "[Audio unclear or background noise only]" and language to "Unclear".
+
+Respond ONLY with valid JSON in this exact format (no markdown fences):
+{"language":"<short detected language/dialect label such as Maithili, Bhojpuri, Angika, Hindi, Malayalam, Hinglish, Urdu-Hindi, English, or Unclear>","transcript":"<clean punctuated transcript>"}`;
+
+  const parseVoiceTranscriptionOutput = (
+    rawText: string
+  ): { transcript: string; language: string } => {
+    const trimmed = rawText.trim();
+    const unfenced = trimmed
+      .replace(/^```(?:json)?\s*/i, '')
+      .replace(/\s*```$/i, '')
+      .trim();
+    try {
+      const parsed = JSON.parse(unfenced) as {
+        transcript?: unknown;
+        language?: unknown;
+      };
+      if (
+        parsed &&
+        typeof parsed.transcript === 'string' &&
+        parsed.transcript.trim()
+      ) {
+        const lang =
+          typeof parsed.language === 'string' && parsed.language.trim()
+            ? parsed.language.trim().slice(0, 40)
+            : 'Detected';
+        return {
+          transcript: parsed.transcript.trim(),
+          language: lang,
+        };
+      }
+    } catch {
+      // Fall back to plain-text output if a specialized transcribe model returned raw text
+    }
+    const cleanText = unfenced
+      .replace(/^["']|["']$/g, '')
+      .trim();
+    const looksUnclear =
+      /audio unclear or background noise only/i.test(cleanText);
+    return {
+      transcript: looksUnclear
+        ? '[Audio unclear or background noise only]'
+        : cleanText,
+      language: looksUnclear ? 'Unclear' : 'Voice',
+    };
+  };
+
+  app.post('/api/transcribe-voice', async (req: Request, res: Response) => {
+    const authenticated = await verifyCallerSession(req);
+    if (!authenticated) {
+      res.status(401).json({ error: 'Authentication required.' });
+      return;
+    }
+
+    const body = (req.body || {}) as TranscribeVoiceRequestBody;
+    let inlineAudio: { data: string; mimeType: string };
+    try {
+      inlineAudio = await resolveAudioInlineData(body);
+    } catch (audioErr) {
+      res.status(400).json({
+        error:
+          audioErr instanceof Error
+            ? audioErr.message
+            : 'Invalid voice note audio payload.',
+      });
+      return;
+    }
+
+    const ai = getGeminiClient();
+    if (!ai) {
+      res.status(503).json({
+        error: 'GEMINI_API_KEY is not configured on the server.',
+        fallbackReason: 'missing_api_key',
+      });
+      return;
+    }
+
+    try {
+      const candidateModels = VOICE_TRANSCRIPTION_CANDIDATE_MODELS.filter(
+        (m) => {
+          if (permanentlyUnavailableModels.has(m.toLowerCase())) return false;
+          const cooldownUntil = quotaCooldownUntilByModel.get(m);
+          return !cooldownUntil || Date.now() >= cooldownUntil;
+        }
+      );
+      const modelsToTry =
+        candidateModels.length > 0
+          ? candidateModels
+          : [...VOICE_TRANSCRIPTION_CANDIDATE_MODELS];
+
+      let response: Awaited<ReturnType<typeof ai.models.generateContent>> | null =
+        null;
+      let usedModel: string | null = null;
+      let lastModelErr: unknown = null;
+
+      for (const modelId of modelsToTry) {
+        const modelController = new AbortController();
+        const modelTimer = setTimeout(
+          () =>
+            modelController.abort(
+              new Error(`Voice transcription ${modelId} timed out`)
+            ),
+          VOICE_TRANSCRIPTION_TIMEOUT_MS
+        );
+        try {
+          response = await ai.models.generateContent({
+            model: modelId,
+            contents: {
+              parts: [
+                {
+                  inlineData: {
+                    mimeType: inlineAudio.mimeType,
+                    data: inlineAudio.data,
+                  },
+                },
+                {
+                  text: VOICE_TRANSCRIPTION_PROMPT,
+                },
+              ],
+            },
+            config: {
+              temperature: 0.1,
+              httpOptions: {
+                timeout: VOICE_TRANSCRIPTION_TIMEOUT_MS,
+                retryOptions: { attempts: 1 },
+              },
+              abortSignal: modelController.signal,
+            },
+          });
+          usedModel = modelId;
+          break;
+        } catch (modelErr) {
+          const status = getGeminiErrorStatus(modelErr);
+          if (isRetryableModelFallbackError(modelErr) || status === 400) {
+            lastModelErr = modelErr;
+            if (isModelNotFoundError(modelErr)) {
+              permanentlyUnavailableModels.add(modelId.toLowerCase());
+            } else if (isQuotaExhaustedError(modelErr)) {
+              quotaCooldownUntilByModel.set(
+                modelId,
+                Date.now() + parseRetryDelayMs(modelErr)
+              );
+            }
+            continue;
+          }
+          throw modelErr;
+        } finally {
+          clearTimeout(modelTimer);
+        }
+      }
+
+      if (!response) {
+        const quotaHit =
+          Boolean(lastModelErr) && isQuotaExhaustedError(lastModelErr);
+        res.status(quotaHit ? 429 : 503).json({
+          error: quotaHit
+            ? AI_ASSISTANT_QUOTA_HINGLISH_MESSAGE
+            : 'Voice transcription service is temporarily unavailable.',
+          fallbackReason: quotaHit ? 'quota_exhausted' : 'model_unavailable',
+        });
+        return;
+      }
+
+      const rawText = (response.text ?? '').trim();
+      if (!rawText) {
+        res.status(502).json({
+          error: 'Voice transcription returned an empty response.',
+          fallbackReason: 'empty_response',
+        });
+        return;
+      }
+
+      const parsed = parseVoiceTranscriptionOutput(rawText);
+      res.json({
+        transcript: parsed.transcript,
+        language: parsed.language,
+        model: usedModel,
+      });
+    } catch (err) {
+      console.error(
+        '[transcribe-voice] Failed:',
+        err instanceof Error ? err.message : String(err)
+      );
+      res.status(500).json({
+        error:
+          err instanceof Error
+            ? err.message
+            : 'Unable to transcribe voice note right now.',
+      });
+    }
+  });
+
   interface AiAssistantContextSnippetPayload {
     sourceType?: 'quran' | 'hadith' | 'catalog';
     reference?: string;

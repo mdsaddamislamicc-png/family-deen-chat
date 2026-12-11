@@ -6,6 +6,8 @@ import {
   Ban,
   Camera,
   Check,
+  ChevronDown,
+  ChevronUp,
   Clock,
   Copy,
   Download,
@@ -62,6 +64,11 @@ import {
   openExternalUrlSafely,
   openNativeAppLocationSettings,
 } from '../lib/capacitorBridge';
+import {
+  CachedVoiceTranscript,
+  getCachedVoiceTranscript,
+  transcribeVoiceNote,
+} from '../lib/voiceTranscription';
 import {
   CompressedImageResult,
   formatBytesCompact,
@@ -949,6 +956,7 @@ function buildVoiceWaveformBars(seedKey: string): number[] {
 }
 
 interface VoiceNotePlayerProps {
+  messageId: string;
   src: string;
   isMine: boolean;
   isDark?: boolean;
@@ -956,6 +964,7 @@ interface VoiceNotePlayerProps {
 }
 
 const VoiceNotePlayer: React.FC<VoiceNotePlayerProps> = ({
+  messageId,
   src,
   isMine,
   isDark = false,
@@ -968,6 +977,60 @@ const VoiceNotePlayer: React.FC<VoiceNotePlayerProps> = ({
   const [currentTime, setCurrentTime] = useState(0);
   const [duration, setDuration] = useState(0);
   const [animTimeSec, setAnimTimeSec] = useState(0);
+  const [transcriptEntry, setTranscriptEntry] =
+    useState<CachedVoiceTranscript | null>(() =>
+      getCachedVoiceTranscript(messageId)
+    );
+  const [transcribing, setTranscribing] = useState(false);
+  const [transcriptError, setTranscriptError] = useState<string | null>(null);
+  const [transcriptExpanded, setTranscriptExpanded] = useState(false);
+  const [copiedTranscript, setCopiedTranscript] = useState(false);
+
+  useEffect(() => {
+    const cached = getCachedVoiceTranscript(messageId);
+    setTranscriptEntry(cached);
+    setTranscriptError(null);
+    setTranscriptExpanded(false);
+    setCopiedTranscript(false);
+  }, [messageId]);
+
+  const handleTranscribeClick = async (e: React.MouseEvent) => {
+    e.stopPropagation();
+    if (transcribing) return;
+
+    if (transcriptEntry) {
+      setTranscriptExpanded((prev) => !prev);
+      return;
+    }
+
+    setTranscribing(true);
+    setTranscriptError(null);
+    try {
+      const result = await transcribeVoiceNote({ messageId, src });
+      setTranscriptEntry(result);
+      setTranscriptExpanded(true);
+    } catch (err) {
+      setTranscriptError(
+        err instanceof Error
+          ? err.message
+          : 'Unable to transcribe this voice note.'
+      );
+    } finally {
+      setTranscribing(false);
+    }
+  };
+
+  const handleCopyTranscript = async (e: React.MouseEvent) => {
+    e.stopPropagation();
+    if (!transcriptEntry?.transcript) return;
+    try {
+      await navigator.clipboard.writeText(transcriptEntry.transcript);
+      setCopiedTranscript(true);
+      window.setTimeout(() => setCopiedTranscript(false), 1800);
+    } catch {
+      // Ignore clipboard permission errors
+    }
+  };
 
   const baseBars = useMemo(() => buildVoiceWaveformBars(src), [src]);
 
@@ -1074,161 +1137,302 @@ const VoiceNotePlayer: React.FC<VoiceNotePlayerProps> = ({
     duration > 0 ? Math.max(0, Math.min(1, currentTime / duration)) : 0;
 
   return (
-    <div className="flex items-center gap-2.5 min-w-[224px] sm:min-w-[258px] py-0.5 select-none">
-      <audio
-        ref={audioRef}
-        src={src}
-        preload="metadata"
-        onError={onExpiredOrError}
-      />
+    <div className="min-w-[224px] sm:min-w-[258px] py-0.5 select-none space-y-1.5">
+      <div className="flex items-center gap-2.5">
+        <audio
+          ref={audioRef}
+          src={src}
+          preload="metadata"
+          onError={onExpiredOrError}
+        />
 
-      <button
-        type="button"
-        onClick={togglePlay}
+        <button
+          type="button"
+          onClick={togglePlay}
+          onTouchStart={(e) => e.stopPropagation()}
+          onTouchEnd={(e) => e.stopPropagation()}
+          aria-label={playing ? 'Pause voice note' : 'Play voice note'}
+          className={`w-10 h-10 rounded-full flex items-center justify-center shrink-0 shadow-2xs transition-transform active:scale-95 ${
+            isMine
+              ? 'bg-white text-[#15803D] hover:bg-white/95'
+              : 'bg-[#15803D] text-white hover:bg-[#14532D]'
+          }`}
+        >
+          {playing ? (
+            <Pause className="w-4 h-4 fill-current" />
+          ) : (
+            <Play className="w-4 h-4 fill-current ml-0.5" />
+          )}
+        </button>
+
+        <div className="flex-1 min-w-0 space-y-1">
+          <div
+            ref={waveformRef}
+            role="slider"
+            aria-label="Voice note playback progress"
+            aria-valuemin={0}
+            aria-valuemax={Math.round(duration || 0)}
+            aria-valuenow={Math.round(currentTime)}
+            tabIndex={0}
+            onTouchStart={(e) => e.stopPropagation()}
+            onTouchMove={(e) => e.stopPropagation()}
+            onTouchEnd={(e) => e.stopPropagation()}
+            onPointerDown={(e) => {
+              e.stopPropagation();
+              scrubbingPointerIdRef.current = e.pointerId;
+              try {
+                e.currentTarget.setPointerCapture(e.pointerId);
+              } catch {
+                // ignore capture error
+              }
+              seekFromClientX(e.clientX);
+            }}
+            onPointerMove={(e) => {
+              if (scrubbingPointerIdRef.current !== e.pointerId) return;
+              e.stopPropagation();
+              seekFromClientX(e.clientX);
+            }}
+            onPointerUp={(e) => {
+              if (scrubbingPointerIdRef.current === e.pointerId) {
+                scrubbingPointerIdRef.current = null;
+                try {
+                  e.currentTarget.releasePointerCapture(e.pointerId);
+                } catch {
+                  // ignore
+                }
+              }
+            }}
+            onPointerCancel={(e) => {
+              if (scrubbingPointerIdRef.current === e.pointerId) {
+                scrubbingPointerIdRef.current = null;
+              }
+            }}
+            onClick={(e) => {
+              e.stopPropagation();
+              seekFromClientX(e.clientX);
+            }}
+            onKeyDown={(e) => {
+              const audio = audioRef.current;
+              if (!audio || !duration) return;
+              if (e.key === 'ArrowRight') {
+                e.preventDefault();
+                audio.currentTime = Math.min(duration, audio.currentTime + 2);
+                setCurrentTime(audio.currentTime);
+              } else if (e.key === 'ArrowLeft') {
+                e.preventDefault();
+                audio.currentTime = Math.max(0, audio.currentTime - 2);
+                setCurrentTime(audio.currentTime);
+              }
+            }}
+            className="h-7 flex items-center justify-between gap-[2px] cursor-pointer touch-pan-y"
+          >
+            {baseBars.map((baseHeight, idx) => {
+              const barCenterRatio = (idx + 0.5) / baseBars.length;
+              const isPlayed =
+                progressRatio > 0 && barCenterRatio <= progressRatio;
+              const distFromHead = Math.abs(barCenterRatio - progressRatio);
+              const isPlayhead = playing && distFromHead < 0.045;
+
+              let heightRatio = baseHeight;
+              if (playing) {
+                const wave =
+                  Math.sin(animTimeSec * 8.4 + idx * 0.65) * 0.22 +
+                  Math.cos(animTimeSec * 5.2 - idx * 0.38) * 0.14;
+                const playheadBoost =
+                  Math.max(0, 1 - distFromHead / 0.18) * 0.22;
+                heightRatio = Math.max(
+                  0.2,
+                  Math.min(1, baseHeight + wave * (0.45 + playheadBoost))
+                );
+              }
+
+              const barHeightPx = Math.round(5 + heightRatio * 21);
+
+              const colorClass = isMine
+                ? isPlayed
+                  ? isPlayhead
+                    ? 'bg-[#D1FAE5]'
+                    : 'bg-white'
+                  : 'bg-white/35'
+                : isPlayed
+                  ? isPlayhead
+                    ? 'bg-[#128C7E]'
+                    : 'bg-[#25D366]'
+                  : 'bg-[#94A3B8]/45';
+
+              return (
+                <span
+                  key={idx}
+                  aria-hidden="true"
+                  style={{ height: `${barHeightPx}px` }}
+                  className={`w-[2.5px] sm:w-[3px] rounded-full shrink-0 ${
+                    !playing ? 'transition-all duration-150' : 'transition-colors duration-75'
+                  } ${colorClass}`}
+                />
+              );
+            })}
+          </div>
+
+          <div
+            className={`flex items-center justify-between text-[10px] font-mono tabular-nums ${
+              isMine
+                ? 'text-white/80'
+                : isDark
+                  ? 'text-[#9EB5AC]'
+                  : 'text-[#4A6355]'
+            }`}
+          >
+            <span>
+              {playing || currentTime > 0
+                ? formatDurationSeconds(currentTime)
+                : formatDurationSeconds(duration)}
+            </span>
+            <span className="flex items-center gap-1">
+              <Mic className="w-2.5 h-2.5" />
+              Voice Note
+            </span>
+          </div>
+        </div>
+      </div>
+
+      {/* On-demand Dialect-Aware Transcribe Action Row */}
+      <div
+        className="flex items-center justify-between gap-2 pt-0.5"
         onTouchStart={(e) => e.stopPropagation()}
+        onTouchMove={(e) => e.stopPropagation()}
         onTouchEnd={(e) => e.stopPropagation()}
-        aria-label={playing ? 'Pause voice note' : 'Play voice note'}
-        className={`w-10 h-10 rounded-full flex items-center justify-center shrink-0 shadow-2xs transition-transform active:scale-95 ${
-          isMine
-            ? 'bg-white text-[#15803D] hover:bg-white/95'
-            : 'bg-[#15803D] text-white hover:bg-[#14532D]'
-        }`}
       >
-        {playing ? (
-          <Pause className="w-4 h-4 fill-current" />
-        ) : (
-          <Play className="w-4 h-4 fill-current ml-0.5" />
-        )}
-      </button>
+        <button
+          type="button"
+          onClick={handleTranscribeClick}
+          disabled={transcribing}
+          aria-expanded={transcriptEntry ? transcriptExpanded : undefined}
+          className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-medium transition-colors active:scale-95 disabled:opacity-70 ${
+            isMine
+              ? 'bg-white/15 hover:bg-white/25 text-white border border-white/20'
+              : isDark
+                ? 'bg-[#1F342C] hover:bg-[#284238] text-[#D1FAE5] border border-[#2F4E42]'
+                : 'bg-[#ECFDF5] hover:bg-[#D1FAE5] text-[#14532D] border border-[#BBF7D0]'
+          }`}
+        >
+          {transcribing ? (
+            <>
+              <Loader2 className="w-3 h-3 animate-spin shrink-0" />
+              <span>Transcribing...</span>
+            </>
+          ) : transcriptEntry ? (
+            <>
+              <FileText className="w-3 h-3 shrink-0" />
+              <span>{transcriptExpanded ? 'Hide Transcript' : 'Show Transcript'}</span>
+              {transcriptExpanded ? (
+                <ChevronUp className="w-3 h-3 shrink-0 opacity-80" />
+              ) : (
+                <ChevronDown className="w-3 h-3 shrink-0 opacity-80" />
+              )}
+            </>
+          ) : (
+            <>
+              <FileText className="w-3 h-3 shrink-0" />
+              <span>Transcribe</span>
+            </>
+          )}
+        </button>
 
-      <div className="flex-1 min-w-0 space-y-1">
+        {transcriptEntry && !transcriptExpanded && (
+          <span
+            className={`text-[10px] font-medium px-1.5 py-0.5 rounded-sm ${
+              isMine
+                ? 'bg-white/12 text-white/85'
+                : isDark
+                  ? 'bg-[#1A2D26] text-[#9EB5AC]'
+                  : 'bg-[#F0FDF4] text-[#4A6355]'
+            }`}
+          >
+            {transcriptEntry.language}
+          </span>
+        )}
+      </div>
+
+      {transcriptError && (
         <div
-          ref={waveformRef}
-          role="slider"
-          aria-label="Voice note playback progress"
-          aria-valuemin={0}
-          aria-valuemax={Math.round(duration || 0)}
-          aria-valuenow={Math.round(currentTime)}
-          tabIndex={0}
+          onClick={(e) => e.stopPropagation()}
+          onTouchStart={(e) => e.stopPropagation()}
+          onTouchEnd={(e) => e.stopPropagation()}
+          className={`text-[11px] rounded-lg px-2.5 py-1.5 flex items-center justify-between gap-2 ${
+            isMine
+              ? 'bg-black/20 text-red-100 border border-red-200/30'
+              : isDark
+                ? 'bg-red-950/50 text-red-200 border border-red-800/50'
+                : 'bg-red-50 text-red-700 border border-red-200'
+          }`}
+        >
+          <span className="line-clamp-2">{transcriptError}</span>
+          <button
+            type="button"
+            onClick={handleTranscribeClick}
+            className="shrink-0 font-semibold underline underline-offset-2"
+          >
+            Retry
+          </button>
+        </div>
+      )}
+
+      {transcriptEntry && transcriptExpanded && (
+        <div
+          onClick={(e) => e.stopPropagation()}
           onTouchStart={(e) => e.stopPropagation()}
           onTouchMove={(e) => e.stopPropagation()}
           onTouchEnd={(e) => e.stopPropagation()}
-          onPointerDown={(e) => {
-            e.stopPropagation();
-            scrubbingPointerIdRef.current = e.pointerId;
-            try {
-              e.currentTarget.setPointerCapture(e.pointerId);
-            } catch {
-              // ignore capture error
-            }
-            seekFromClientX(e.clientX);
-          }}
-          onPointerMove={(e) => {
-            if (scrubbingPointerIdRef.current !== e.pointerId) return;
-            e.stopPropagation();
-            seekFromClientX(e.clientX);
-          }}
-          onPointerUp={(e) => {
-            if (scrubbingPointerIdRef.current === e.pointerId) {
-              scrubbingPointerIdRef.current = null;
-              try {
-                e.currentTarget.releasePointerCapture(e.pointerId);
-              } catch {
-                // ignore
-              }
-            }
-          }}
-          onPointerCancel={(e) => {
-            if (scrubbingPointerIdRef.current === e.pointerId) {
-              scrubbingPointerIdRef.current = null;
-            }
-          }}
-          onClick={(e) => {
-            e.stopPropagation();
-            seekFromClientX(e.clientX);
-          }}
-          onKeyDown={(e) => {
-            const audio = audioRef.current;
-            if (!audio || !duration) return;
-            if (e.key === 'ArrowRight') {
-              e.preventDefault();
-              audio.currentTime = Math.min(duration, audio.currentTime + 2);
-              setCurrentTime(audio.currentTime);
-            } else if (e.key === 'ArrowLeft') {
-              e.preventDefault();
-              audio.currentTime = Math.max(0, audio.currentTime - 2);
-              setCurrentTime(audio.currentTime);
-            }
-          }}
-          className="h-7 flex items-center justify-between gap-[2px] cursor-pointer touch-pan-y"
-        >
-          {baseBars.map((baseHeight, idx) => {
-            const barCenterRatio = (idx + 0.5) / baseBars.length;
-            const isPlayed =
-              progressRatio > 0 && barCenterRatio <= progressRatio;
-            const distFromHead = Math.abs(barCenterRatio - progressRatio);
-            const isPlayhead = playing && distFromHead < 0.045;
-
-            let heightRatio = baseHeight;
-            if (playing) {
-              const wave =
-                Math.sin(animTimeSec * 8.4 + idx * 0.65) * 0.22 +
-                Math.cos(animTimeSec * 5.2 - idx * 0.38) * 0.14;
-              const playheadBoost =
-                Math.max(0, 1 - distFromHead / 0.18) * 0.22;
-              heightRatio = Math.max(
-                0.2,
-                Math.min(1, baseHeight + wave * (0.45 + playheadBoost))
-              );
-            }
-
-            const barHeightPx = Math.round(5 + heightRatio * 21);
-
-            const colorClass = isMine
-              ? isPlayed
-                ? isPlayhead
-                  ? 'bg-[#D1FAE5]'
-                  : 'bg-white'
-                : 'bg-white/35'
-              : isPlayed
-                ? isPlayhead
-                  ? 'bg-[#128C7E]'
-                  : 'bg-[#25D366]'
-                : 'bg-[#94A3B8]/45';
-
-            return (
-              <span
-                key={idx}
-                aria-hidden="true"
-                style={{ height: `${barHeightPx}px` }}
-                className={`w-[2.5px] sm:w-[3px] rounded-full shrink-0 ${
-                  !playing ? 'transition-all duration-150' : 'transition-colors duration-75'
-                } ${colorClass}`}
-              />
-            );
-          })}
-        </div>
-
-        <div
-          className={`flex items-center justify-between text-[10px] font-mono tabular-nums ${
+          className={`rounded-lg px-2.5 py-2 space-y-1.5 select-text ${
             isMine
-              ? 'text-white/80'
+              ? 'bg-black/18 text-white border border-white/15'
               : isDark
-                ? 'text-[#9EB5AC]'
-                : 'text-[#4A6355]'
+                ? 'bg-[#12221D] text-[#E6F4EE] border border-[#284238]'
+                : 'bg-[#F7FCF9] text-[#112A1B] border border-[#D1FAE5]'
           }`}
         >
-          <span>
-            {playing || currentTime > 0
-              ? formatDurationSeconds(currentTime)
-              : formatDurationSeconds(duration)}
-          </span>
-          <span className="flex items-center gap-1">
-            <Mic className="w-2.5 h-2.5" />
-            Voice Note
-          </span>
+          <div className="flex items-center justify-between gap-2">
+            <span
+              className={`text-[10px] font-semibold uppercase tracking-wide px-1.5 py-0.5 rounded-sm ${
+                isMine
+                  ? 'bg-white/15 text-white/90'
+                  : isDark
+                    ? 'bg-[#1F342C] text-[#A7F3D0]'
+                    : 'bg-[#DCFCE7] text-[#14532D]'
+              }`}
+            >
+              {transcriptEntry.language}
+            </span>
+            <button
+              type="button"
+              onClick={handleCopyTranscript}
+              aria-label="Copy voice note transcript"
+              className={`inline-flex items-center gap-1 text-[10.5px] font-medium px-1.5 py-0.5 rounded-sm transition-colors ${
+                isMine
+                  ? 'hover:bg-white/15 text-white/90'
+                  : isDark
+                    ? 'hover:bg-[#1F342C] text-[#A7F3D0]'
+                    : 'hover:bg-[#DCFCE7] text-[#15803D]'
+              }`}
+            >
+              {copiedTranscript ? (
+                <>
+                  <Check className="w-3 h-3" />
+                  <span>Copied</span>
+                </>
+              ) : (
+                <>
+                  <Copy className="w-3 h-3" />
+                  <span>Copy</span>
+                </>
+              )}
+            </button>
+          </div>
+          <p className="text-[12.5px] leading-relaxed whitespace-pre-wrap break-words">
+            {transcriptEntry.transcript}
+          </p>
         </div>
-      </div>
+      )}
     </div>
   );
 };
@@ -3713,6 +3917,7 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
         audio: {
           echoCancellation: true,
           noiseSuppression: true,
+          autoGainControl: true,
           channelCount: 1,
         },
       });
@@ -5319,6 +5524,7 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
                     <>
                       {showMedia && resolvedMediaUrl && isAudio && (
                         <VoiceNotePlayer
+                          messageId={msg.id}
                           src={resolvedMediaUrl}
                           isMine={isMine}
                           isDark={activeTheme.isDark}
