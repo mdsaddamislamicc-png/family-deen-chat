@@ -89,6 +89,16 @@ let inFlightRestorePromise: Promise<{
 let lastRestoreAttemptAt = 0;
 let lastSilentRefreshAt = 0;
 
+export interface RecoverAndSyncAuthResult {
+  ok: boolean;
+  accessToken: string | null;
+  offline: boolean;
+  errorMessage?: string;
+}
+
+let inFlightRecoverPromise: Promise<RecoverAndSyncAuthResult> | null = null;
+let inFlightRecoverForced = false;
+
 function isValidKey(key: string): boolean {
   return typeof key === 'string' && key.length > 0 && key.length <= MAX_KEY_LENGTH;
 }
@@ -739,8 +749,9 @@ export async function syncFromLatestNativeAuthTokens(): Promise<boolean> {
 
     const shouldAdopt =
       !existing ||
+      nativeExpSec > existingExpSec ||
       (nativeRefresh !== existing.refresh_token &&
-        (nativeExpSec > existingExpSec || nativeUpdatedMs > existing.savedAt));
+        nativeUpdatedMs > existing.savedAt);
 
     if (!shouldAdopt) return false;
 
@@ -1232,6 +1243,162 @@ export async function restoreNativeAuthSessionBackup(
 }
 
 /**
+ * Single-flight (deduplicated) native-aware auth session recovery.
+ * Concurrent callers (resume listeners, media uploads, message sends) share the
+ * same in-flight promise instead of colliding on single-use refresh tokens or
+ * getting blocked by cooldowns during wake-up.
+ */
+export async function recoverAndSyncAuthSession(
+  auth: RestorableSupabaseAuth,
+  options?: { force?: boolean; expiryBufferSec?: number }
+): Promise<RecoverAndSyncAuthResult> {
+  if (explicitSignOutActive) {
+    return {
+      ok: false,
+      accessToken: null,
+      offline: false,
+      errorMessage: 'Signed out.',
+    };
+  }
+
+  const requestedForce = Boolean(options?.force);
+  const expiryBufferSec =
+    typeof options?.expiryBufferSec === 'number' && options.expiryBufferSec >= 0
+      ? options.expiryBufferSec
+      : 90;
+
+  if (inFlightRecoverPromise) {
+    if (!requestedForce || inFlightRecoverForced) {
+      return inFlightRecoverPromise;
+    }
+    // Wait for the non-forced pass first; if it already produced a fresh token, reuse it.
+    const prevResult = await inFlightRecoverPromise;
+    if (prevResult.ok && prevResult.accessToken) {
+      const nowSec = Math.floor(Date.now() / 1000);
+      const expSec = decodeJwtExpSec(prevResult.accessToken) ?? 0;
+      if (expSec > nowSec + expiryBufferSec) {
+        return prevResult;
+      }
+    }
+  }
+
+  const runRecovery = async (): Promise<RecoverAndSyncAuthResult> => {
+    // 1. Always adopt any newer tokens rotated in native Android SharedPreferences first
+    //    and sync them into the live supabase-js client via setSession().
+    await syncFromLatestNativeAuthTokens();
+    await restoreNativeAuthSessionBackup(auth, {
+      force: true,
+      refreshIfExpiring: true,
+    });
+
+    const readCurrentSession = async () => {
+      try {
+        const { data } = await auth.getSession();
+        return data?.session ?? null;
+      } catch {
+        return null;
+      }
+    };
+
+    const sess = await readCurrentSession();
+    const nowSec = Math.floor(Date.now() / 1000);
+    const expSec =
+      typeof sess?.expires_at === 'number' && Number.isFinite(sess.expires_at)
+        ? sess.expires_at
+        : decodeJwtExpSec(sess?.access_token) ?? 0;
+
+    const needsRefresh =
+      requestedForce ||
+      !sess?.access_token ||
+      !expSec ||
+      expSec <= nowSec + expiryBufferSec;
+
+    if (!needsRefresh && sess?.access_token) {
+      return {
+        ok: true,
+        accessToken: sess.access_token,
+        offline: false,
+      };
+    }
+
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      return {
+        ok: false,
+        accessToken: sess?.access_token ?? null,
+        offline: true,
+        errorMessage: 'No internet connection.',
+      };
+    }
+
+    let refreshErrorMsg: string | undefined;
+    try {
+      const refreshRes = await auth.refreshSession();
+      if (!refreshRes.error && refreshRes.data?.session?.access_token) {
+        if (refreshRes.data.session.refresh_token) {
+          await persistPermanentSessionBackup({
+            access_token: refreshRes.data.session.access_token,
+            refresh_token: refreshRes.data.session.refresh_token,
+            expires_at: refreshRes.data.session.expires_at,
+          });
+        }
+        return {
+          ok: true,
+          accessToken: refreshRes.data.session.access_token,
+          offline: false,
+        };
+      }
+      refreshErrorMsg =
+        refreshRes.error?.message || 'Unable to refresh auth session.';
+    } catch (err) {
+      refreshErrorMsg =
+        err instanceof Error ? err.message : 'Unable to refresh auth session.';
+    }
+
+    // Fallback: if refreshSession() failed (e.g., KeepAliveForegroundService already
+    // rotated the single-use refresh_token while WebView was asleep), re-adopt from
+    // native Android storage and push into supabase-js via setSession().
+    await syncFromLatestNativeAuthTokens();
+    await restoreNativeAuthSessionBackup(auth, {
+      force: true,
+      refreshIfExpiring: false,
+    });
+
+    const fallbackSess = await readCurrentSession();
+    const fallbackNowSec = Math.floor(Date.now() / 1000);
+    const fallbackExpSec =
+      typeof fallbackSess?.expires_at === 'number' &&
+      Number.isFinite(fallbackSess.expires_at)
+        ? fallbackSess.expires_at
+        : decodeJwtExpSec(fallbackSess?.access_token) ?? 0;
+
+    if (fallbackSess?.access_token && fallbackExpSec > fallbackNowSec + 15) {
+      return {
+        ok: true,
+        accessToken: fallbackSess.access_token,
+        offline: false,
+      };
+    }
+
+    return {
+      ok: false,
+      accessToken: fallbackSess?.access_token ?? sess?.access_token ?? null,
+      offline: typeof navigator !== 'undefined' && navigator.onLine === false,
+      errorMessage: refreshErrorMsg,
+    };
+  };
+
+  inFlightRecoverForced = requestedForce;
+  const recoveryPromise = runRecovery().finally(() => {
+    if (inFlightRecoverPromise === recoveryPromise) {
+      inFlightRecoverPromise = null;
+      inFlightRecoverForced = false;
+    }
+  });
+  inFlightRecoverPromise = recoveryPromise;
+  return recoveryPromise;
+}
+
+/**
  * Silent foreground/resume/network-reconnect token keeper.
  * Refreshes expiring tokens or restores from durable backup without EVER logging out.
  */
@@ -1249,11 +1416,10 @@ export async function silentRefreshSupabaseSession(
   }
   lastSilentRefreshAt = now;
 
-  const result = await restoreNativeAuthSessionBackup(auth, {
+  const result = await recoverAndSyncAuthSession(auth, {
     force: options?.force,
-    refreshIfExpiring: true,
   });
-  return result.restored;
+  return result.ok;
 }
 
 export function __resetAuthPersistenceForTests(): void {
@@ -1264,6 +1430,8 @@ export function __resetAuthPersistenceForTests(): void {
   idbPromise = null;
   hydratePromise = null;
   inFlightRestorePromise = null;
+  inFlightRecoverPromise = null;
+  inFlightRecoverForced = false;
   lastRestoreAttemptAt = 0;
   lastSilentRefreshAt = 0;
 }

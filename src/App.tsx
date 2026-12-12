@@ -366,8 +366,9 @@ import {
   markExplicitSignOut,
   persistDurableBootstrapProfile,
   readDurableBootstrapProfile,
+  recoverAndSyncAuthSession,
+  RecoverAndSyncAuthResult,
   restoreNativeAuthSessionBackup,
-  silentRefreshSupabaseSession,
   syncFromLatestNativeAuthTokens,
 } from './lib/authPersistence';
 import {
@@ -2072,6 +2073,7 @@ export default function App() {
   const bootedOfflineFallbackRef = useRef<boolean>(false);
   const lastDeviceSyncAtRef = useRef<{ uid: string; at: number } | null>(null);
   const deviceSyncInFlightRef = useRef<boolean>(false);
+  const resumeRecoveryPromiseRef = useRef<Promise<unknown> | null>(null);
 
   const currentUserIdForPhotoCache = currentUser?.id ?? null;
   useEffect(() => {
@@ -5629,19 +5631,25 @@ export default function App() {
 
       // If booted offline after localStorage cleanup (or in offline cached mode), silently restore session as soon as network/app resumes
       if (!sessionUserId || bootedOfflineFallbackRef.current) {
-        void syncFromLatestNativeAuthTokens()
+        const offlineBootTask = syncFromLatestNativeAuthTokens()
           .then(() => hasPermanentSessionBackup())
-          .then((hasBackup) => {
+          .then(async (hasBackup) => {
             if (disposed || !hasBackup || isExplicitSignOutActive()) return;
-            void silentRefreshSupabaseSession(supabase.auth, { force: true }).then(
-              (restored) => {
-                if (!disposed && restored) {
-                  bootedOfflineFallbackRef.current = false;
-                  void loadAppData();
-                }
-              }
-            );
+            const res = await recoverAndSyncAuthSession(supabase.auth, {
+              force: true,
+            });
+            if (!disposed && res.ok) {
+              bootedOfflineFallbackRef.current = false;
+              void loadAppData();
+            }
+          })
+          .catch(() => undefined)
+          .finally(() => {
+            if (resumeRecoveryPromiseRef.current === offlineBootTask) {
+              resumeRecoveryPromiseRef.current = null;
+            }
           });
+        resumeRecoveryPromiseRef.current = offlineBootTask;
         if (!sessionUserId) {
           return;
         }
@@ -5652,10 +5660,8 @@ export default function App() {
       } catch {
         // ignore if unsupported
       }
-      void syncFromLatestNativeAuthTokens()
-        .catch(() => false)
-        .then(() => silentRefreshSupabaseSession(supabase.auth))
-        .catch(() => false)
+      const resumeTask = recoverAndSyncAuthSession(supabase.auth)
+        .catch(() => ({ ok: false, accessToken: null, offline: false }))
         .then(() => reconnectSupabaseRealtime({ force: true }))
         .then(() => {
           if (disposed) return;
@@ -5676,7 +5682,14 @@ export default function App() {
           if (isNativeCapacitorPlatform()) {
             void nativeFastPollRef.current?.();
           }
+        })
+        .catch(() => undefined)
+        .finally(() => {
+          if (resumeRecoveryPromiseRef.current === resumeTask) {
+            resumeRecoveryPromiseRef.current = null;
+          }
         });
+      resumeRecoveryPromiseRef.current = resumeTask;
     };
 
     const handleOnline = () => {
@@ -13707,20 +13720,40 @@ export default function App() {
         (m.sender_id === activeChatPeerId && m.receiver_id === currentUser.id)
     );
 
-    const ensureFreshAuthSession = async (forceRefresh: boolean) => {
-      try {
-        const { data: sessionRes } = await supabase.auth.getSession();
-        const sess = sessionRes?.session;
-        const nowSec = Math.floor(Date.now() / 1000);
-        const expiringSoon =
-          typeof sess?.expires_at === 'number' &&
-          sess.expires_at <= nowSec + 90;
-        if (forceRefresh || !sess?.access_token || expiringSoon) {
-          await supabase.auth.refreshSession();
+    const ensureFreshAuthSession = async (
+      forceRefresh: boolean
+    ): Promise<RecoverAndSyncAuthResult> => {
+      if (resumeRecoveryPromiseRef.current) {
+        try {
+          await resumeRecoveryPromiseRef.current;
+        } catch {
+          // Ignore resume listener errors and proceed with direct single-flight recovery
         }
-      } catch {
-        // Best-effort silent refresh
       }
+      return recoverAndSyncAuthSession(supabase.auth, {
+        force: forceRefresh,
+      });
+    };
+
+    const isUploadOrInsertAuthStale = (err: unknown): boolean => {
+      if (!err) return false;
+      const errObj =
+        typeof err === 'object' && err !== null
+          ? (err as { code?: unknown; status?: unknown; message?: unknown })
+          : null;
+      const errStatus = typeof errObj?.status === 'number' ? errObj.status : 0;
+      const errCode = String(errObj?.code || '');
+      const msg = (
+        err instanceof Error ? err.message : String(errObj?.message ?? err)
+      ).toLowerCase();
+      return (
+        errStatus === 401 ||
+        errStatus === 403 ||
+        errCode === 'PGRST301' ||
+        msg.includes('jwt') ||
+        msg.includes('unauthorized') ||
+        msg.includes('401')
+      );
     };
 
     const queryLiveChatRequestStatus = async (): Promise<
@@ -13961,12 +13994,30 @@ export default function App() {
     setMessages((prev) => [...prev, optimisticMsg]);
 
     let finalMedia: ChatMediaPayload | undefined = media;
+    if (needsPhotoUpload || needsVideoUpload) {
+      await ensureFreshAuthSession(false);
+    }
     if (needsPhotoUpload && media?.photoBlob) {
       try {
-        const uploaded = await uploadChatPhotoToSupabase(
-          currentUser.id,
-          media.photoBlob
-        );
+        let uploaded;
+        try {
+          uploaded = await uploadChatPhotoToSupabase(
+            currentUser.id,
+            media.photoBlob
+          );
+        } catch (uploadErr) {
+          if (!isUploadOrInsertAuthStale(uploadErr)) {
+            throw uploadErr;
+          }
+          const recovered = await ensureFreshAuthSession(true);
+          if (!recovered.ok) {
+            throw uploadErr;
+          }
+          uploaded = await uploadChatPhotoToSupabase(
+            currentUser.id,
+            media.photoBlob
+          );
+        }
         finalMedia = {
           ...media,
           mediaUrl: uploaded.publicUrl,
@@ -13992,10 +14043,25 @@ export default function App() {
       }
     } else if (needsVideoUpload && media?.videoBlob) {
       try {
-        const uploaded = await uploadChatVideoToSupabase(
-          currentUser.id,
-          media.videoBlob
-        );
+        let uploaded;
+        try {
+          uploaded = await uploadChatVideoToSupabase(
+            currentUser.id,
+            media.videoBlob
+          );
+        } catch (uploadErr) {
+          if (!isUploadOrInsertAuthStale(uploadErr)) {
+            throw uploadErr;
+          }
+          const recovered = await ensureFreshAuthSession(true);
+          if (!recovered.ok) {
+            throw uploadErr;
+          }
+          uploaded = await uploadChatVideoToSupabase(
+            currentUser.id,
+            media.videoBlob
+          );
+        }
         if (media.videoDataUrl?.startsWith('blob:')) {
           try {
             URL.revokeObjectURL(media.videoDataUrl);
@@ -14144,6 +14210,29 @@ export default function App() {
       }
     }
 
+    let finalAuthRecoveryOffline = false;
+    if (error && isUploadOrInsertAuthStale(error)) {
+      const finalRecovery = await ensureFreshAuthSession(true);
+      finalAuthRecoveryOffline = finalRecovery.offline;
+      if (finalRecovery.ok) {
+        try {
+          const finalRes = await performMessageInsert();
+          if (!finalRes.error && finalRes.data) {
+            data = finalRes.data;
+            error = null;
+          } else if (finalRes.error) {
+            error = { ...finalRes.error, status: finalRes.status };
+          }
+        } catch (thrown) {
+          data = null;
+          error =
+            typeof thrown === 'object' && thrown !== null
+              ? (thrown as { code?: string; message?: string; status?: number })
+              : { message: String(thrown) };
+        }
+      }
+    }
+
     if (error) {
       setMessages((prev) => prev.filter((m) => m.id !== optimisticId));
       const isMediaColMissing = isMediaColMissingError(error);
@@ -14174,7 +14263,12 @@ export default function App() {
         errMsg =
           'Connection was waking up. Please tap Send again in a moment.';
       } else if (isAuthStale) {
-        errMsg = 'Session refreshed. Please tap Send again.';
+        const isOfflineNow =
+          finalAuthRecoveryOffline ||
+          (typeof navigator !== 'undefined' && navigator.onLine === false);
+        errMsg = isOfflineNow
+          ? 'No internet connection. Please check your network and try again.'
+          : 'Unable to verify your session right now. Please check your connection and try again.';
       } else if (errCode === '42501' || errMsgLower.includes('row-level security')) {
         if (confirmedLiveReqStatus === 'unknown') {
           confirmedLiveReqStatus = await queryLiveChatRequestStatus();

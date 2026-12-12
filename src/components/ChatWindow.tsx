@@ -50,6 +50,10 @@ import {
   supabase,
 } from '../lib/supabase';
 import {
+  recoverAndSyncAuthSession,
+  RecoverAndSyncAuthResult,
+} from '../lib/authPersistence';
+import {
   CHAT_MEDIA_TTL_DAYS,
   compressChatPhotoFile,
   formatMemberRelationAndTitle,
@@ -245,20 +249,30 @@ const APPEAL_RULE_LABEL = 'User Appeal / Maafinama';
 
 async function warmOrRefreshSupabaseSession(
   forceRefresh = false
-): Promise<void> {
-  try {
-    const { data } = await supabase.auth.getSession();
-    const session = data?.session;
-    const nowSec = Math.floor(Date.now() / 1000);
-    const isExpiringSoon =
-      typeof session?.expires_at === 'number' &&
-      session.expires_at <= nowSec + 90;
-    if (forceRefresh || !session?.access_token || isExpiringSoon) {
-      await supabase.auth.refreshSession();
-    }
-  } catch {
-    // Best-effort silent refresh for cold-start wake-up recovery
-  }
+): Promise<RecoverAndSyncAuthResult> {
+  return recoverAndSyncAuthSession(supabase.auth, { force: forceRefresh });
+}
+
+function isUploadAuthStaleError(err: unknown): boolean {
+  if (!err) return false;
+  const msg = (
+    err instanceof Error ? err.message : String(err)
+  ).toLowerCase();
+  const status =
+    typeof err === 'object' &&
+    err !== null &&
+    'status' in err &&
+    typeof (err as { status?: unknown }).status === 'number'
+      ? (err as { status: number }).status
+      : 0;
+  return (
+    status === 401 ||
+    status === 403 ||
+    msg.includes('jwt') ||
+    msg.includes('unauthorized') ||
+    msg.includes('token') ||
+    msg.includes('401')
+  );
 }
 
 async function readVideoDurationSecondsSafe(file: File): Promise<number | null> {
@@ -3982,11 +3996,26 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
 
         setUploadingVoice(true);
         try {
-          const uploaded = await uploadChatVoiceNoteToSupabase(
-            currentUser.id,
-            audioBlob
-          );
           await warmOrRefreshSupabaseSession(false);
+          let uploaded;
+          try {
+            uploaded = await uploadChatVoiceNoteToSupabase(
+              currentUser.id,
+              audioBlob
+            );
+          } catch (uploadErr) {
+            if (!isUploadAuthStaleError(uploadErr)) {
+              throw uploadErr;
+            }
+            const recovered = await warmOrRefreshSupabaseSession(true);
+            if (!recovered.ok) {
+              throw uploadErr;
+            }
+            uploaded = await uploadChatVoiceNoteToSupabase(
+              currentUser.id,
+              audioBlob
+            );
+          }
           await onSendMessage('', {
             mediaUrl: uploaded.publicUrl,
             mediaPath: uploaded.storagePath,
@@ -4101,13 +4130,29 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
     setShowAttachMenu(false);
 
     try {
+      await warmOrRefreshSupabaseSession(false);
       let mediaPayload: ChatMediaPayload | undefined;
       if (pdfToSend) {
         setUploadingPdf(true);
-        const uploadedPdf = await uploadChatPdfToSupabase(
-          currentUser.id,
-          pdfToSend.file
-        );
+        let uploadedPdf;
+        try {
+          uploadedPdf = await uploadChatPdfToSupabase(
+            currentUser.id,
+            pdfToSend.file
+          );
+        } catch (uploadErr) {
+          if (!isUploadAuthStaleError(uploadErr)) {
+            throw uploadErr;
+          }
+          const recovered = await warmOrRefreshSupabaseSession(true);
+          if (!recovered.ok) {
+            throw uploadErr;
+          }
+          uploadedPdf = await uploadChatPdfToSupabase(
+            currentUser.id,
+            pdfToSend.file
+          );
+        }
         mediaPayload = {
           mediaUrl: uploadedPdf.publicUrl,
           mediaPath: uploadedPdf.storagePath,
@@ -4122,7 +4167,6 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
         };
       }
 
-      await warmOrRefreshSupabaseSession(false);
       await onSendMessage(finalContent, mediaPayload);
     } catch (err) {
       setDraft((curr) => (curr ? curr : prevDraft));
