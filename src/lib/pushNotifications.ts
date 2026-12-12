@@ -6,7 +6,9 @@ import {
   MessagePayload,
   onMessage,
 } from 'firebase/messaging';
-import { restoreNativeAuthSessionBackup } from './authPersistence';
+import {
+  recoverAndSyncAuthSession,
+} from './authPersistence';
 import {
   getBackendApiBaseUrl,
   getNativeAndroidPushPermissionStatus,
@@ -517,33 +519,63 @@ async function resolvePushAuthAccessToken(
       const isExpiringSoon =
         typeof session?.expires_at === 'number' &&
         session.expires_at <= nowSec + 45;
-      if (token && !isExpiringSoon) {
+      if (token && session?.user?.id && !isExpiringSoon) {
         return token;
       }
     }
 
-    const refreshed = await supabase.auth.refreshSession().catch(() => null);
-    const refreshedToken =
-      refreshed?.data?.session?.access_token?.trim() || '';
-    if (refreshedToken) {
-      return refreshedToken;
+    const recovered = await recoverAndSyncAuthSession(supabase.auth, {
+      force: forceRefresh,
+    });
+    if (recovered.ok && recovered.accessToken) {
+      return recovered.accessToken;
     }
-
-    await restoreNativeAuthSessionBackup(supabase.auth, {
-      force: true,
-      refreshIfExpiring: true,
-    }).catch(() => undefined);
 
     const {
-      data: { session: recoveredSession },
+      data: { session: recheckSession },
     } = await supabase.auth.getSession();
-    const recoveredToken = recoveredSession?.access_token?.trim() || '';
-    if (recoveredToken) {
-      return recoveredToken;
+    return recheckSession?.access_token?.trim() || null;
+  } catch {
+    return null;
+  }
+}
+
+async function requireAuthenticatedPushSession(
+  expectedUserId: string
+): Promise<{ userId: string; accessToken: string } | null> {
+  const cleanUid = (expectedUserId || '').trim();
+  if (!cleanUid) return null;
+
+  try {
+    let {
+      data: { session },
+    } = await supabase.auth.getSession();
+    const nowSec = Math.floor(Date.now() / 1000);
+    const expiresAt =
+      typeof session?.expires_at === 'number' ? session.expires_at : 0;
+
+    if (
+      !session?.access_token?.trim() ||
+      !session?.user?.id ||
+      (expiresAt > 0 && expiresAt <= nowSec + 15)
+    ) {
+      const recovered = await recoverAndSyncAuthSession(supabase.auth, {
+        force: false,
+      });
+      if (!recovered.ok || !recovered.accessToken) {
+        return null;
+      }
+      const rechecked = await supabase.auth.getSession();
+      session = rechecked.data.session;
     }
 
-    const secondRefresh = await supabase.auth.refreshSession().catch(() => null);
-    return secondRefresh?.data?.session?.access_token?.trim() || null;
+    const token = session?.access_token?.trim() || '';
+    const sessionUid = session?.user?.id?.trim() || '';
+    if (!token || !sessionUid || sessionUid !== cleanUid) {
+      return null;
+    }
+
+    return { userId: sessionUid, accessToken: token };
   } catch {
     return null;
   }
@@ -599,7 +631,13 @@ async function upsertPushTokenToSupabase(params: {
     return { ok: false, error: 'Missing userId or FCM token.' };
   }
 
-  await resolvePushAuthAccessToken(false);
+  const authed = await requireAuthenticatedPushSession(userId);
+  if (!authed) {
+    return {
+      ok: false,
+      error: 'Skipped push token save: no active authenticated session.',
+    };
+  }
 
   const nowIso = new Date().toISOString();
   const webPlatform = params.platformValue || getDevicePlatform();
@@ -951,10 +989,12 @@ export async function supersedeWebPushTokensForUser(
 ): Promise<void> {
   if (!userId || !isNativeAndroidApk()) return;
   try {
+    const authed = await requireAuthenticatedPushSession(userId);
+    if (!authed) return;
     await supabase
       .from('user_push_tokens')
       .delete()
-      .eq('user_id', userId)
+      .eq('user_id', authed.userId)
       .in('device_platform', ['android-web', 'android-pwa', 'web', 'web-pwa']);
   } catch {
     // Non-fatal token cleanup
@@ -1099,9 +1139,19 @@ export async function enablePushNotificationsForUser(
 
     persistLocalFcmToken(fcmToken);
 
+    const authed = await requireAuthenticatedPushSession(userId);
+    if (!authed) {
+      return {
+        enabled: false,
+        permission: 'granted',
+        token: fcmToken,
+        message: 'Sign in session is expired. Please sign in again to save notifications.',
+      };
+    }
+
     const { error } = await supabase.from('user_push_tokens').upsert(
       {
-        user_id: userId,
+        user_id: authed.userId,
         token: fcmToken,
         device_platform: getDevicePlatform(),
         updated_at: new Date().toISOString(),
@@ -1270,11 +1320,16 @@ export async function syncExistingPushTokenIfGranted(
 
     persistLocalFcmToken(token);
 
+    const authed = await requireAuthenticatedPushSession(userId);
+    if (!authed) {
+      return;
+    }
+
     const { error: upsertError } = await supabase
       .from('user_push_tokens')
       .upsert(
         {
-          user_id: userId,
+          user_id: authed.userId,
           token,
           device_platform: getDevicePlatform(),
           updated_at: new Date().toISOString(),
@@ -1330,12 +1385,15 @@ export async function unregisterFcmTokenForUser(userId: string): Promise<void> {
     }
 
     if (tokenToRemove) {
-      await supabase
-        .from('user_push_tokens')
-        .delete()
-        .eq('user_id', userId)
-        .eq('token', tokenToRemove)
-        .then(() => undefined, () => undefined);
+      const authed = await requireAuthenticatedPushSession(userId);
+      if (authed) {
+        await supabase
+          .from('user_push_tokens')
+          .delete()
+          .eq('user_id', authed.userId)
+          .eq('token', tokenToRemove)
+          .then(() => undefined, () => undefined);
+      }
     }
 
     try {

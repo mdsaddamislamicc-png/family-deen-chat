@@ -348,6 +348,7 @@ import {
   markNativeCallDismissed,
   type NativeIncomingCallPayload,
   type NativeSafeCheckInDeepLinkPayload,
+  persistNativeAuthTokensToPrefs,
   registerCapacitorAppStateChange,
   registerCapacitorBackButton,
   registerNativeAppUrlOpenListener,
@@ -359,6 +360,7 @@ import {
   syncNativeCallWatcherSession,
 } from './lib/capacitorBridge';
 import {
+  AUTH_SESSION_DEAD_EVENT,
   clearNativeAuthSessionBackup,
   hasPermanentSessionBackup,
   hydrateAuthStorageFromDurableBackups,
@@ -369,6 +371,7 @@ import {
   recoverAndSyncAuthSession,
   RecoverAndSyncAuthResult,
   restoreNativeAuthSessionBackup,
+  SESSION_EXPIRED_REDIRECT_MESSAGE,
   syncFromLatestNativeAuthTokens,
 } from './lib/authPersistence';
 import {
@@ -958,6 +961,16 @@ function syncNativeWatcherFromAuthSession(
     refreshToken: session?.refresh_token || '',
     expiresAtMs: session?.expires_at ? session.expires_at * 1000 : 0,
   });
+  if (session?.refresh_token) {
+    void persistNativeAuthTokensToPrefs({
+      supabaseUrl: SUPABASE_URL,
+      supabaseAnonKey: SUPABASE_ANON_KEY,
+      userId: uid,
+      accessToken,
+      refreshToken: session.refresh_token,
+      expiresAtSec: session.expires_at ?? null,
+    });
+  }
 }
 const NAV_TAB_KEY = 'fdc_active_tab';
 const NAV_CHAT_KEY = 'fdc_active_chat_peer_id';
@@ -2074,6 +2087,13 @@ export default function App() {
   const lastDeviceSyncAtRef = useRef<{ uid: string; at: number } | null>(null);
   const deviceSyncInFlightRef = useRef<boolean>(false);
   const resumeRecoveryPromiseRef = useRef<Promise<unknown> | null>(null);
+  const [sessionExpiredNotice, setSessionExpiredNotice] = useState<string | null>(
+    null
+  );
+  const deadSessionRedirectInFlightRef = useRef<Promise<void> | null>(null);
+  const handleDeadSessionRedirectRef = useRef<
+    (reasonMessage?: string) => Promise<void>
+  >(async () => undefined);
 
   const currentUserIdForPhotoCache = currentUser?.id ?? null;
   useEffect(() => {
@@ -2727,34 +2747,69 @@ export default function App() {
     }
 
     if (!session?.user && !isExplicitSignOutActive()) {
-      const recovery = await restoreNativeAuthSessionBackup(supabase.auth, {
-        force: true,
-      });
-      recoveryHadBackup = recovery.hasBackup;
-      if (recovery.restored) {
-        const refreshed = await supabase.auth.getSession().catch(() => null);
-        session = refreshed?.data?.session ?? null;
-      } else {
-        const fallback = await resolveOfflineFallbackProfile();
-        const activeUser = fallback.profile;
-        const isSuperAdminActive = Boolean(
-          activeUser && isProtectedSuperAdmin(activeUser)
+      const hadPriorBackupOrUser =
+        Boolean(currentUserRef.current) ||
+        Boolean(await readDurableBootstrapProfile().catch(() => null)) ||
+        (await hasPermanentSessionBackup().catch(() => false));
+      const offlineNow =
+        typeof navigator !== 'undefined' && navigator.onLine === false;
+
+      if (offlineNow) {
+        const offlineRestore = await restoreNativeAuthSessionBackup(
+          supabase.auth,
+          { force: true }
         );
-        // Zero Auto-Logout Policy: keep cached/durable signed-in workspace active during offline,
-        // cold-start sleep, or temporary token refresh failures unless explicitly banned/revoked.
-        if (
-          activeUser &&
-          (isSuperAdminActive || recovery.offline || !recovery.permanentlyRevoked)
-        ) {
-          const restoredProfile = applyOfflineFallbackToState(
-            activeUser,
-            fallback.cachedState
-          );
-          return {
-            profile: restoredProfile,
-            schemaMissing: false,
-            rlsBlocked: false,
-          };
+        recoveryHadBackup = offlineRestore.hasBackup || hadPriorBackupOrUser;
+        if (offlineRestore.restored) {
+          const refreshed = await supabase.auth.getSession().catch(() => null);
+          session = refreshed?.data?.session ?? null;
+        } else {
+          const fallback = await resolveOfflineFallbackProfile();
+          if (fallback.profile) {
+            const restoredProfile = applyOfflineFallbackToState(
+              fallback.profile,
+              fallback.cachedState
+            );
+            return {
+              profile: restoredProfile,
+              schemaMissing: false,
+              rlsBlocked: false,
+            };
+          }
+        }
+      } else {
+        const recovery = await recoverAndSyncAuthSession(supabase.auth, {
+          force: true,
+        });
+        recoveryHadBackup = hadPriorBackupOrUser && !recovery.sessionDead;
+        if (recovery.ok) {
+          const refreshed = await supabase.auth.getSession().catch(() => null);
+          session = refreshed?.data?.session ?? null;
+        } else if (recovery.sessionDead) {
+          if (hadPriorBackupOrUser) {
+            await handleDeadSessionRedirectRef.current(
+              recovery.errorMessage || SESSION_EXPIRED_REDIRECT_MESSAGE
+            );
+            return {
+              profile: null,
+              schemaMissing: false,
+              rlsBlocked: false,
+            };
+          }
+        } else {
+          const fallback = await resolveOfflineFallbackProfile();
+          const activeUser = fallback.profile;
+          if (activeUser && recovery.offline) {
+            const restoredProfile = applyOfflineFallbackToState(
+              activeUser,
+              fallback.cachedState
+            );
+            return {
+              profile: restoredProfile,
+              schemaMissing: false,
+              rlsBlocked: false,
+            };
+          }
         }
       }
     }
@@ -3961,21 +4016,22 @@ export default function App() {
       }
       if (event === 'SIGNED_OUT') {
         if (!isExplicitSignOutActive()) {
-          // Zero Auto-Logout Policy: never auto-logout on transient refresh / cold-start /
-          // network errors — restore from mirrored localStorage / IndexedDB / Preferences backup.
+          // Restore from native/durable mirrors when possible; if both native sync & refresh
+          // confirm the session is dead while online, immediately clear stale state and redirect to Sign-In.
           void (async () => {
             const hadUserOrBackup =
               Boolean(currentUserRef.current) ||
+              Boolean(await readDurableBootstrapProfile().catch(() => null)) ||
               (await hasPermanentSessionBackup());
             if (!hadUserOrBackup) {
               void syncSupabaseRealtimeAuth(null);
               syncNativeWatcherFromAuthSession(null);
               return;
             }
-            const res = await restoreNativeAuthSessionBackup(supabase.auth, {
+            const res = await recoverAndSyncAuthSession(supabase.auth, {
               force: true,
             });
-            if (res.restored) {
+            if (res.ok) {
               const { data } = await supabase.auth.getSession();
               if (data.session?.access_token) {
                 void reconnectSupabaseRealtime({
@@ -3987,21 +4043,12 @@ export default function App() {
                   void loadAppData();
                 }
               }
-            } else if (
-              res.permanentlyRevoked &&
-              !(
-                currentUserRef.current &&
-                isProtectedSuperAdmin(currentUserRef.current)
-              )
-            ) {
-              markExplicitSignOut(true);
-              void clearNativeAuthSessionBackup().finally(() => {
-                void syncSupabaseRealtimeAuth(null);
-                syncNativeWatcherFromAuthSession(null);
-                void loadAppData().finally(() => markExplicitSignOut(false));
-              });
+            } else if (res.sessionDead) {
+              await handleDeadSessionRedirectRef.current(
+                res.errorMessage || SESSION_EXPIRED_REDIRECT_MESSAGE
+              );
             }
-            // Otherwise keep cached profile/session active until network returns or user manually signs out
+            // Otherwise (offline / transient error) keep cached profile active until network returns
           })();
           return;
         }
@@ -4009,6 +4056,7 @@ export default function App() {
         syncNativeWatcherFromAuthSession(null);
       } else if (event === 'SIGNED_IN' || event === 'TOKEN_REFRESHED') {
         markExplicitSignOut(false);
+        setSessionExpiredNotice(null);
         void reconnectSupabaseRealtime({
           accessToken: session?.access_token ?? null,
           force: true,
@@ -4028,8 +4076,20 @@ export default function App() {
       }
       void loadAppData();
     });
+    const handleAuthSessionDeadEvent = (ev: Event) => {
+      if (isExplicitSignOutActive()) return;
+      const detail = (ev as CustomEvent<{ message?: string }>)?.detail;
+      void handleDeadSessionRedirectRef.current(
+        detail?.message || SESSION_EXPIRED_REDIRECT_MESSAGE
+      );
+    };
+    window.addEventListener(AUTH_SESSION_DEAD_EVENT, handleAuthSessionDeadEvent);
     return () => {
       authSub.subscription.unsubscribe();
+      window.removeEventListener(
+        AUTH_SESSION_DEAD_EVENT,
+        handleAuthSessionDeadEvent
+      );
     };
   }, [loadAppData]);
 
@@ -11361,6 +11421,103 @@ export default function App() {
     tabHistoryRef.current = [];
   }, []);
 
+  const handleDeadSessionRedirect = useCallback(
+    async (reasonMessage = SESSION_EXPIRED_REDIRECT_MESSAGE) => {
+      if (deadSessionRedirectInFlightRef.current) {
+        return deadSessionRedirectInFlightRef.current;
+      }
+      const run = (async () => {
+        const uidToClear = currentUserRef.current?.id;
+        if (uidToClear) {
+          everVerifiedUidsRef.current.delete(uidToClear);
+          clearDeviceSessionLoginMs(uidToClear);
+        }
+        clearUserLocalCaches(uidToClear);
+        lastDeviceSyncAtRef.current = null;
+        try {
+          window.history.replaceState({}, '', window.location.pathname);
+        } catch {
+          // ignore
+        }
+        markExplicitSignOut(true);
+        try {
+          await clearNativeAuthSessionBackup().catch(() => undefined);
+          await supabase.auth.signOut({ scope: 'local' }).catch(() => undefined);
+          void syncSupabaseRealtimeAuth(null);
+          syncNativeWatcherFromAuthSession(null);
+          bootedOfflineFallbackRef.current = false;
+          setDeviceSecurityLockState({
+            locked: false,
+            currentDevice: null,
+            previousDevice: null,
+            videoSubmitted: false,
+          });
+          clearAllNavStacks();
+          setSafetyModalOpen(false);
+          setSafetyEditMode(false);
+          setSuperAdminModalOpen(false);
+          setSecurityVaultOpen(false);
+          setSuperAdminGateLocked(false);
+          setSuperAdminGateExpiresAt(null);
+          setSuperAdminSecretHashes({ secret1Hash: null, secret2Hash: null });
+          setCurrentSuperAdminDeviceUntrusted(false);
+          setSecurityIntrusionLogs([]);
+          setSecurityBlockedTargets([]);
+          setSettingsModalOpen(false);
+          setSosConfirmModalOpen(false);
+          setSosModalOpen(false);
+          setPendingResolveSosAlertId(null);
+          pendingResolvePromiseRef.current?.(false);
+          pendingResolvePromiseRef.current = null;
+          setUserDevices([]);
+          setDevicesTableMissing(false);
+          setActivityAuditLogs([]);
+          setActivityTableMissing(false);
+          setLiveActiveCalls([]);
+          setSosAlerts([]);
+          setSosTableMissing(false);
+          setQueuedSosJobs([]);
+          setBannerAckNote('');
+          sosSirenFiredStagesRef.current.clear();
+          stopActiveSosSiren();
+          clearAllSosReringTimers();
+          clearAllPendingAutoReplyTimers();
+          setSessionUserId(null);
+          setCurrentUser(null);
+          setProfiles([]);
+          setRequests([]);
+          setMessages([]);
+          setCachedAcceptedChats([]);
+          setModerationLogs([]);
+          setRlsError(null);
+          setUnconfirmedEmail(null);
+          setActiveChatPeerId(null);
+          setAutoReplyConfig(DEFAULT_AUTO_REPLY_CONFIG);
+          setInitializing(false);
+          setSessionExpiredNotice(reasonMessage);
+          showToast(reasonMessage, 6000);
+        } finally {
+          markExplicitSignOut(false);
+        }
+      })().finally(() => {
+        deadSessionRedirectInFlightRef.current = null;
+      });
+      deadSessionRedirectInFlightRef.current = run;
+      return run;
+    },
+    [
+      clearAllNavStacks,
+      clearAllPendingAutoReplyTimers,
+      clearAllSosReringTimers,
+      showToast,
+      stopActiveSosSiren,
+    ]
+  );
+
+  useEffect(() => {
+    handleDeadSessionRedirectRef.current = handleDeadSessionRedirect;
+  }, [handleDeadSessionRedirect]);
+
   // Handlers
   const handleSignOut = async () => {
     if (liveLocationSessionRef.current || liveLocationWatchRef.current) {
@@ -13730,9 +13887,15 @@ export default function App() {
           // Ignore resume listener errors and proceed with direct single-flight recovery
         }
       }
-      return recoverAndSyncAuthSession(supabase.auth, {
+      const res = await recoverAndSyncAuthSession(supabase.auth, {
         force: forceRefresh,
       });
+      if (res.sessionDead) {
+        void handleDeadSessionRedirectRef.current(
+          res.errorMessage || SESSION_EXPIRED_REDIRECT_MESSAGE
+        );
+      }
+      return res;
     };
 
     const isUploadOrInsertAuthStale = (err: unknown): boolean => {
@@ -13995,7 +14158,11 @@ export default function App() {
 
     let finalMedia: ChatMediaPayload | undefined = media;
     if (needsPhotoUpload || needsVideoUpload) {
-      await ensureFreshAuthSession(false);
+      const preUploadAuth = await ensureFreshAuthSession(false);
+      if (preUploadAuth.sessionDead) {
+        setMessages((prev) => prev.filter((m) => m.id !== optimisticId));
+        throw new Error(SESSION_EXPIRED_REDIRECT_MESSAGE);
+      }
     }
     if (needsPhotoUpload && media?.photoBlob) {
       try {
@@ -14142,7 +14309,11 @@ export default function App() {
       );
 
     // Ensure session JWT is fresh before first insert (fast ~1ms when healthy)
-    await ensureFreshAuthSession(false);
+    const preInsertAuth = await ensureFreshAuthSession(false);
+    if (preInsertAuth.sessionDead) {
+      setMessages((prev) => prev.filter((m) => m.id !== optimisticId));
+      throw new Error(SESSION_EXPIRED_REDIRECT_MESSAGE);
+    }
 
     let data: unknown = null;
     let error: {
@@ -14211,9 +14382,11 @@ export default function App() {
     }
 
     let finalAuthRecoveryOffline = false;
+    let finalAuthRecoveryDead = false;
     if (error && isUploadOrInsertAuthStale(error)) {
       const finalRecovery = await ensureFreshAuthSession(true);
       finalAuthRecoveryOffline = finalRecovery.offline;
+      finalAuthRecoveryDead = Boolean(finalRecovery.sessionDead);
       if (finalRecovery.ok) {
         try {
           const finalRes = await performMessageInsert();
@@ -14263,12 +14436,17 @@ export default function App() {
         errMsg =
           'Connection was waking up. Please tap Send again in a moment.';
       } else if (isAuthStale) {
-        const isOfflineNow =
-          finalAuthRecoveryOffline ||
-          (typeof navigator !== 'undefined' && navigator.onLine === false);
-        errMsg = isOfflineNow
-          ? 'No internet connection. Please check your network and try again.'
-          : 'Unable to verify your session right now. Please check your connection and try again.';
+        if (finalAuthRecoveryDead) {
+          errMsg = SESSION_EXPIRED_REDIRECT_MESSAGE;
+          void handleDeadSessionRedirectRef.current(errMsg);
+        } else {
+          const isOfflineNow =
+            finalAuthRecoveryOffline ||
+            (typeof navigator !== 'undefined' && navigator.onLine === false);
+          errMsg = isOfflineNow
+            ? 'No internet connection. Please check your network and try again.'
+            : 'Unable to verify your session right now. Please check your connection and try again.';
+        }
       } else if (errCode === '42501' || errMsgLower.includes('row-level security')) {
         if (confirmedLiveReqStatus === 'unknown') {
           confirmedLiveReqStatus = await queryLiveChatRequestStatus();
@@ -19040,9 +19218,11 @@ export default function App() {
       ) : !currentUser ? (
         <AuthScreen
           onAuthSuccess={async () => {
+            setSessionExpiredNotice(null);
             await loadAppData();
           }}
           onOpenSafetyShield={() => setSafetyModalOpen(true)}
+          sessionExpiredNotice={sessionExpiredNotice}
         />
       ) : isRegularMemberBlocked ? (
         (() => {

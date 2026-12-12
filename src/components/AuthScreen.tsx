@@ -69,6 +69,7 @@ import { SecurityAuditCompactPill } from './SecurityAuditCard';
 interface AuthScreenProps {
   onAuthSuccess: () => Promise<void>;
   onOpenSafetyShield: () => void;
+  sessionExpiredNotice?: string | null;
 }
 
 type AuthMode = 'login' | 'signup';
@@ -86,6 +87,7 @@ function sanitizeSignupOtp(raw: string): string {
 export const AuthScreen: React.FC<AuthScreenProps> = ({
   onAuthSuccess,
   onOpenSafetyShield,
+  sessionExpiredNotice = null,
 }) => {
   const galleryInputRef = useRef<HTMLInputElement | null>(null);
   const cameraInputRef = useRef<HTMLInputElement | null>(null);
@@ -141,7 +143,14 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
     null
   );
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
-  const [noticeMsg, setNoticeMsg] = useState<string | null>(null);
+  const [noticeMsg, setNoticeMsg] = useState<string | null>(
+    () => sessionExpiredNotice || null
+  );
+  useEffect(() => {
+    if (sessionExpiredNotice) {
+      setNoticeMsg(sessionExpiredNotice);
+    }
+  }, [sessionExpiredNotice]);
   const [ipBlockedReason, setIpBlockedReason] = useState<string | null>(null);
   const [lockoutSeconds, setLockoutSeconds] = useState<number>(
     () => getLoginLockoutState().remainingSeconds

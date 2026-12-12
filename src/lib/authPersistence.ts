@@ -80,10 +80,15 @@ const memoryStore = new Map<string, string>();
 const backfilledKeysThisBoot = new Set<string>();
 let idbPromise: Promise<IDBDatabase | null> | null = null;
 let hydratePromise: Promise<boolean> | null = null;
+export const AUTH_SESSION_DEAD_EVENT = 'fdc:auth-session-dead';
+export const SESSION_EXPIRED_REDIRECT_MESSAGE =
+  'Session expired, please sign in again';
+
 let inFlightRestorePromise: Promise<{
   restored: boolean;
   offline: boolean;
   permanentlyRevoked: boolean;
+  sessionDead: boolean;
   hasBackup: boolean;
 }> | null = null;
 let lastRestoreAttemptAt = 0;
@@ -93,6 +98,7 @@ export interface RecoverAndSyncAuthResult {
   ok: boolean;
   accessToken: string | null;
   offline: boolean;
+  sessionDead?: boolean;
   errorMessage?: string;
 }
 
@@ -729,9 +735,60 @@ export async function readDurableBootstrapProfile(
 }
 
 export async function syncFromLatestNativeAuthTokens(): Promise<boolean> {
-  if (explicitSignOutActive || !nativeBridge?.getLatestTokens) return false;
+  if (explicitSignOutActive || !nativeBridge) return false;
   try {
-    const nativeTokens = await nativeBridge.getLatestTokens();
+    let nativeTokens: NativeAuthTokenSnapshot | null =
+      nativeBridge.getLatestTokens
+        ? await nativeBridge.getLatestTokens().catch(() => null)
+        : null;
+
+    if (!nativeTokens?.accessToken || !nativeTokens?.refreshToken) {
+      const [directJsonRaw, directAccess, directRefresh, directUid] =
+        await Promise.all([
+          nativeBridge
+            .getItem('fdc_latest_native_auth_tokens_v1')
+            .catch(() => null),
+          nativeBridge.getItem('access_token').catch(() => null),
+          nativeBridge.getItem('refresh_token').catch(() => null),
+          nativeBridge.getItem('user_id').catch(() => null),
+        ]);
+      if (directJsonRaw) {
+        try {
+          const parsed = JSON.parse(directJsonRaw) as {
+            userId?: string | null;
+            accessToken?: string | null;
+            refreshToken?: string | null;
+            expiresAtMs?: number;
+            updatedAtMs?: number;
+          };
+          if (parsed?.accessToken?.trim() && parsed?.refreshToken?.trim()) {
+            nativeTokens = {
+              userId: parsed.userId || null,
+              accessToken: parsed.accessToken.trim(),
+              refreshToken: parsed.refreshToken.trim(),
+              expiresAtMs:
+                typeof parsed.expiresAtMs === 'number' ? parsed.expiresAtMs : 0,
+              updatedAtMs:
+                typeof parsed.updatedAtMs === 'number' ? parsed.updatedAtMs : 0,
+            };
+          }
+        } catch {
+          // ignore malformed JSON
+        }
+      }
+      if (
+        (!nativeTokens?.accessToken || !nativeTokens?.refreshToken) &&
+        directAccess?.trim() &&
+        directRefresh?.trim()
+      ) {
+        nativeTokens = {
+          userId: directUid?.trim() || null,
+          accessToken: directAccess.trim(),
+          refreshToken: directRefresh.trim(),
+        };
+      }
+    }
+
     const nativeAccess = nativeTokens?.accessToken?.trim() || '';
     const nativeRefresh = nativeTokens?.refreshToken?.trim() || '';
     if (!nativeAccess || !nativeRefresh) return false;
@@ -849,6 +906,23 @@ export async function clearNativeAuthSessionBackup(): Promise<void> {
     memoryStore.delete(prevBackup.storageKey);
     safeLocalRemove(prevBackup.storageKey);
   }
+  try {
+    if (typeof window !== 'undefined' && window.localStorage) {
+      const keysToRemove: string[] = [];
+      for (let i = 0; i < window.localStorage.length; i += 1) {
+        const k = window.localStorage.key(i);
+        if (k && isSupabaseAuthTokenKey(k)) {
+          keysToRemove.push(k);
+        }
+      }
+      for (const k of keysToRemove) {
+        memoryStore.delete(k);
+        safeLocalRemove(k);
+      }
+    }
+  } catch {
+    // ignore localStorage enumeration failures
+  }
   memoryStore.clear();
   backfilledKeysThisBoot.clear();
   safeLocalRemove(PERMANENT_SESSION_BACKUP_KEY);
@@ -859,6 +933,9 @@ export async function clearNativeAuthSessionBackup(): Promise<void> {
     nativeBridge
       ? nativeBridge
           .removeItem(PERMANENT_SESSION_BACKUP_KEY)
+          .then(() => nativeBridge?.removeItem('fdc_latest_native_auth_tokens_v1'))
+          .then(() => nativeBridge?.removeItem('access_token'))
+          .then(() => nativeBridge?.removeItem('refresh_token'))
           .then(() => nativeBridge?.clear())
           .catch(() => undefined)
       : Promise.resolve(),
@@ -1005,29 +1082,79 @@ export function createHybridAuthStorage() {
   };
 }
 
+function isTransientNetworkOrServerError(err: {
+  message?: string;
+  status?: number;
+  name?: string;
+} | null | undefined): boolean {
+  if (!err) return false;
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    return true;
+  }
+  const msg = (err.message || '').toLowerCase();
+  if (
+    msg.includes('network') ||
+    msg.includes('failed to fetch') ||
+    msg.includes('fetch failed') ||
+    msg.includes('timeout') ||
+    msg.includes('timed out') ||
+    msg.includes('aborted') ||
+    msg.includes('load failed') ||
+    msg.includes('connection') ||
+    msg.includes('offline')
+  ) {
+    return true;
+  }
+  if (err.status && (err.status >= 500 || err.status === 429 || err.status === 0)) {
+    return true;
+  }
+  return false;
+}
+
 function isPermanentAccountRevokedError(err: {
   message?: string;
   status?: number;
 } | null): boolean {
   if (!err) return false;
+  if (isTransientNetworkOrServerError(err)) return false;
   const msg = (err.message || '').toLowerCase();
-  if (
-    msg.includes('network') ||
-    msg.includes('failed to fetch') ||
-    msg.includes('timeout') ||
-    msg.includes('aborted') ||
-    msg.includes('load failed')
-  ) {
-    return false;
-  }
-  if (err.status && (err.status >= 500 || err.status === 429)) return false;
   // Strictly limit permanent revocation to explicit server account deletion / ban.
-  // NEVER auto-logout on refresh-token rotation races, invalid_grant, or generic 404s.
   return (
     msg.includes('user_banned') ||
     msg.includes('user from sub claim in jwt does not exist') ||
     msg.includes('user_not_found')
   );
+}
+
+function isDeadAuthSessionError(err: {
+  message?: string;
+  status?: number;
+  name?: string;
+} | null | undefined): boolean {
+  if (!err) return false;
+  if (isTransientNetworkOrServerError(err)) return false;
+  if (isPermanentAccountRevokedError(err)) return true;
+  const name = (err.name || '').toLowerCase();
+  const msg = (err.message || '').toLowerCase();
+  if (name.includes('authsessionmissing')) return true;
+  if (
+    msg.includes('invalid refresh token') ||
+    msg.includes('refresh token not found') ||
+    msg.includes('refresh_token_not_found') ||
+    msg.includes('auth session missing') ||
+    msg.includes('authsessionmissingerror') ||
+    msg.includes('invalid_grant') ||
+    msg.includes('already used') ||
+    msg.includes('refresh_token_already_used') ||
+    msg.includes('session_not_found') ||
+    msg.includes('session not found') ||
+    msg.includes('token_revoked') ||
+    msg.includes('token revoked') ||
+    msg.includes('token has expired')
+  ) {
+    return true;
+  }
+  return err.status === 400 || err.status === 401 || err.status === 403;
 }
 
 /**
@@ -1042,6 +1169,7 @@ export async function restoreNativeAuthSessionBackup(
   restored: boolean;
   offline: boolean;
   permanentlyRevoked: boolean;
+  sessionDead: boolean;
   hasBackup: boolean;
 }> {
   if (explicitSignOutActive) {
@@ -1049,6 +1177,7 @@ export async function restoreNativeAuthSessionBackup(
       restored: false,
       offline: false,
       permanentlyRevoked: false,
+      sessionDead: false,
       hasBackup: false,
     };
   }
@@ -1064,6 +1193,7 @@ export async function restoreNativeAuthSessionBackup(
       restored: false,
       offline: typeof navigator !== 'undefined' && navigator.onLine === false,
       permanentlyRevoked: false,
+      sessionDead: false,
       hasBackup: backupExists,
     };
   }
@@ -1094,6 +1224,7 @@ export async function restoreNativeAuthSessionBackup(
             restored: true,
             offline: false,
             permanentlyRevoked: false,
+            sessionDead: false,
             hasBackup: true,
           };
         }
@@ -1135,6 +1266,7 @@ export async function restoreNativeAuthSessionBackup(
           restored: true,
           offline: false,
           permanentlyRevoked: false,
+          sessionDead: false,
           hasBackup: true,
         };
       }
@@ -1150,6 +1282,7 @@ export async function restoreNativeAuthSessionBackup(
         restored: false,
         offline,
         permanentlyRevoked: false,
+        sessionDead: !offline,
         hasBackup: false,
       };
     }
@@ -1159,6 +1292,7 @@ export async function restoreNativeAuthSessionBackup(
         restored: false,
         offline: true,
         permanentlyRevoked: false,
+        sessionDead: false,
         hasBackup: true,
       };
     }
@@ -1179,6 +1313,7 @@ export async function restoreNativeAuthSessionBackup(
           restored: true,
           offline: false,
           permanentlyRevoked: false,
+          sessionDead: false,
           hasBackup: true,
         };
       }
@@ -1196,6 +1331,7 @@ export async function restoreNativeAuthSessionBackup(
           restored: true,
           offline: false,
           permanentlyRevoked: false,
+          sessionDead: false,
           hasBackup: true,
         };
       }
@@ -1214,6 +1350,7 @@ export async function restoreNativeAuthSessionBackup(
           restored: true,
           offline: false,
           permanentlyRevoked: false,
+          sessionDead: false,
           hasBackup: true,
         };
       }
@@ -1221,17 +1358,29 @@ export async function restoreNativeAuthSessionBackup(
       const permanentlyRevoked =
         isPermanentAccountRevokedError(refreshRes.error) &&
         isPermanentAccountRevokedError(setRes.error);
+      const sessionDead =
+        permanentlyRevoked ||
+        isDeadAuthSessionError(refreshRes.error) ||
+        isDeadAuthSessionError(setRes.error);
       return {
         restored: false,
         offline: false,
         permanentlyRevoked,
+        sessionDead,
         hasBackup: true,
       };
-    } catch {
+    } catch (caught) {
+      const offline =
+        typeof navigator !== 'undefined' && navigator.onLine === false;
+      const errObj =
+        typeof caught === 'object' && caught !== null
+          ? (caught as { message?: string; status?: number; name?: string })
+          : { message: String(caught) };
       return {
         restored: false,
-        offline: typeof navigator !== 'undefined' && navigator.onLine === false,
+        offline,
         permanentlyRevoked: false,
+        sessionDead: !offline && isDeadAuthSessionError(errObj),
         hasBackup: true,
       };
     }
@@ -1257,6 +1406,7 @@ export async function recoverAndSyncAuthSession(
       ok: false,
       accessToken: null,
       offline: false,
+      sessionDead: false,
       errorMessage: 'Signed out.',
     };
   }
@@ -1286,7 +1436,7 @@ export async function recoverAndSyncAuthSession(
     // 1. Always adopt any newer tokens rotated in native Android SharedPreferences first
     //    and sync them into the live supabase-js client via setSession().
     await syncFromLatestNativeAuthTokens();
-    await restoreNativeAuthSessionBackup(auth, {
+    const firstRestore = await restoreNativeAuthSessionBackup(auth, {
       force: true,
       refreshIfExpiring: true,
     });
@@ -1318,6 +1468,7 @@ export async function recoverAndSyncAuthSession(
         ok: true,
         accessToken: sess.access_token,
         offline: false,
+        sessionDead: false,
       };
     }
 
@@ -1326,10 +1477,16 @@ export async function recoverAndSyncAuthSession(
         ok: false,
         accessToken: sess?.access_token ?? null,
         offline: true,
+        sessionDead: false,
         errorMessage: 'No internet connection.',
       };
     }
 
+    let refreshError: {
+      message?: string;
+      status?: number;
+      name?: string;
+    } | null = null;
     let refreshErrorMsg: string | undefined;
     try {
       const refreshRes = await auth.refreshSession();
@@ -1345,11 +1502,17 @@ export async function recoverAndSyncAuthSession(
           ok: true,
           accessToken: refreshRes.data.session.access_token,
           offline: false,
+          sessionDead: false,
         };
       }
+      refreshError = refreshRes.error;
       refreshErrorMsg =
         refreshRes.error?.message || 'Unable to refresh auth session.';
     } catch (err) {
+      refreshError =
+        typeof err === 'object' && err !== null
+          ? (err as { message?: string; status?: number; name?: string })
+          : { message: String(err) };
       refreshErrorMsg =
         err instanceof Error ? err.message : 'Unable to refresh auth session.';
     }
@@ -1358,7 +1521,7 @@ export async function recoverAndSyncAuthSession(
     // rotated the single-use refresh_token while WebView was asleep), re-adopt from
     // native Android storage and push into supabase-js via setSession().
     await syncFromLatestNativeAuthTokens();
-    await restoreNativeAuthSessionBackup(auth, {
+    const secondRestore = await restoreNativeAuthSessionBackup(auth, {
       force: true,
       refreshIfExpiring: false,
     });
@@ -1376,13 +1539,56 @@ export async function recoverAndSyncAuthSession(
         ok: true,
         accessToken: fallbackSess.access_token,
         offline: false,
+        sessionDead: false,
+      };
+    }
+
+    const offlineNow =
+      typeof navigator !== 'undefined' && navigator.onLine === false;
+    const isTransient =
+      offlineNow ||
+      secondRestore.offline ||
+      isTransientNetworkOrServerError(refreshError);
+    const isDeadSession =
+      !isTransient &&
+      (secondRestore.sessionDead ||
+        firstRestore.sessionDead ||
+        isDeadAuthSessionError(refreshError) ||
+        (!fallbackSess?.access_token && !secondRestore.hasBackup));
+
+    if (isDeadSession) {
+      const hadPriorAuthState = Boolean(
+        sess?.access_token ||
+          fallbackSess?.access_token ||
+          firstRestore.hasBackup ||
+          secondRestore.hasBackup
+      );
+      await clearNativeAuthSessionBackup().catch(() => undefined);
+      if (hadPriorAuthState && typeof window !== 'undefined') {
+        try {
+          window.dispatchEvent(
+            new CustomEvent(AUTH_SESSION_DEAD_EVENT, {
+              detail: { message: SESSION_EXPIRED_REDIRECT_MESSAGE },
+            })
+          );
+        } catch {
+          // ignore CustomEvent errors in older WebViews
+        }
+      }
+      return {
+        ok: false,
+        accessToken: null,
+        offline: false,
+        sessionDead: true,
+        errorMessage: SESSION_EXPIRED_REDIRECT_MESSAGE,
       };
     }
 
     return {
       ok: false,
       accessToken: fallbackSess?.access_token ?? sess?.access_token ?? null,
-      offline: typeof navigator !== 'undefined' && navigator.onLine === false,
+      offline: offlineNow || secondRestore.offline,
+      sessionDead: false,
       errorMessage: refreshErrorMsg,
     };
   };

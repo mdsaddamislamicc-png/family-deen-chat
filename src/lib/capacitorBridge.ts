@@ -2883,6 +2883,63 @@ export async function nativeAuthStorageClear(): Promise<void> {
   }
 }
 
+export async function persistNativeAuthTokensToPrefs(options: {
+  supabaseUrl?: string;
+  supabaseAnonKey?: string;
+  userId?: string | null;
+  accessToken?: string | null;
+  refreshToken?: string | null;
+  expiresAtSec?: number | null;
+}): Promise<void> {
+  if (!isNativeAndroidApk() || !isCapacitorPluginAvailable('ScreenSecurity')) {
+    return;
+  }
+  const accessToken = (options.accessToken || '').trim();
+  const refreshToken = (options.refreshToken || '').trim();
+  const userId = (options.userId || '').trim();
+  if (!accessToken || !refreshToken) return;
+
+  const expiresAtMs =
+    typeof options.expiresAtSec === 'number' &&
+    Number.isFinite(options.expiresAtSec)
+      ? options.expiresAtSec * 1000
+      : 0;
+
+  let latestPayload = '';
+  try {
+    latestPayload = JSON.stringify({
+      userId,
+      accessToken,
+      refreshToken,
+      expiresAtMs,
+      updatedAtMs: Date.now(),
+    });
+  } catch {
+    latestPayload = '';
+  }
+
+  await Promise.allSettled([
+    nativeAuthStorageSet('access_token', accessToken),
+    nativeAuthStorageSet('refresh_token', refreshToken),
+    ...(userId ? [nativeAuthStorageSet('user_id', userId)] : []),
+    ...(latestPayload
+      ? [nativeAuthStorageSet('fdc_latest_native_auth_tokens_v1', latestPayload)]
+      : []),
+  ]);
+
+  if (options.supabaseUrl && options.supabaseAnonKey && userId) {
+    await syncNativeCallWatcherSession({
+      enabled: true,
+      supabaseUrl: options.supabaseUrl,
+      supabaseAnonKey: options.supabaseAnonKey,
+      userId,
+      accessToken,
+      refreshToken,
+      expiresAtMs,
+    });
+  }
+}
+
 export interface NativeLatestAuthTokens {
   userId: string | null;
   accessToken: string | null;

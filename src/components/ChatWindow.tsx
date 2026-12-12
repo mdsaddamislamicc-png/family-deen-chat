@@ -3996,7 +3996,10 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
 
         setUploadingVoice(true);
         try {
-          await warmOrRefreshSupabaseSession(false);
+          const warmRes = await warmOrRefreshSupabaseSession(false);
+          if (warmRes.sessionDead) {
+            throw new Error('Session expired, please sign in again');
+          }
           let uploaded;
           try {
             uploaded = await uploadChatVoiceNoteToSupabase(
@@ -4009,7 +4012,9 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
             }
             const recovered = await warmOrRefreshSupabaseSession(true);
             if (!recovered.ok) {
-              throw uploadErr;
+              throw recovered.sessionDead
+                ? new Error('Session expired, please sign in again')
+                : uploadErr;
             }
             uploaded = await uploadChatVoiceNoteToSupabase(
               currentUser.id,
@@ -4130,7 +4135,10 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
     setShowAttachMenu(false);
 
     try {
-      await warmOrRefreshSupabaseSession(false);
+      const warmRes = await warmOrRefreshSupabaseSession(false);
+      if (warmRes.sessionDead) {
+        throw new Error('Session expired, please sign in again');
+      }
       let mediaPayload: ChatMediaPayload | undefined;
       if (pdfToSend) {
         setUploadingPdf(true);
@@ -4146,7 +4154,9 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
           }
           const recovered = await warmOrRefreshSupabaseSession(true);
           if (!recovered.ok) {
-            throw uploadErr;
+            throw recovered.sessionDead
+              ? new Error('Session expired, please sign in again')
+              : uploadErr;
           }
           uploadedPdf = await uploadChatPdfToSupabase(
             currentUser.id,

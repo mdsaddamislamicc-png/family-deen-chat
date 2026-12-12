@@ -14,6 +14,7 @@ import {
   nativeAuthStorageGet,
   nativeAuthStorageRemove,
   nativeAuthStorageSet,
+  persistNativeAuthTokensToPrefs,
 } from './capacitorBridge';
 
 const DEFAULT_SUPABASE_URL = 'https://phwjkqscarbeykadtsyj.supabase.co';
@@ -191,10 +192,25 @@ if (typeof window !== 'undefined') {
             {
               access_token: token,
               refresh_token: session.refresh_token,
+              expires_at: session.expires_at,
             },
             undefined,
             serializedSession
           );
+          if (
+            event === 'SIGNED_IN' ||
+            event === 'TOKEN_REFRESHED' ||
+            event === 'INITIAL_SESSION'
+          ) {
+            void persistNativeAuthTokensToPrefs({
+              supabaseUrl: SUPABASE_URL,
+              supabaseAnonKey: SUPABASE_ANON_KEY,
+              userId: session.user?.id ?? null,
+              accessToken: token,
+              refreshToken: session.refresh_token,
+              expiresAtSec: session.expires_at ?? null,
+            });
+          }
         }
         if (token) {
           void syncSupabaseRealtimeAuth(token).then(() => {
